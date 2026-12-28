@@ -65,18 +65,21 @@ impl governor_service_server::GovernorService for Engine {
     async fn acquire_batch(&self, r: Request<AcquireBatchRequest>) -> Rpc<AcquireBatchResponse> {
         let start = std::time::Instant::now();
         let r = r.into_inner();
-        let wait = match r.wait_mode() {
-            AcquireWaitMode::Wait => true,
-            AcquireWaitMode::NonBlocking => false,
-            _ => return Err(Status::invalid_argument("invalid wait mode")),
-        };
+        let mode = r.wait_mode();
         let ds = decode::demands(r.demands);
-        let grants = self
-            .governor
-            .acquire_batch(key(r.lease_id, r.fencing_token)?, &ds, wait)
-            .await
-            .map_err(Error::from)
-            .map_err(Status::from);
+        let grants = async {
+            let wait = match mode {
+                AcquireWaitMode::Wait => true,
+                AcquireWaitMode::NonBlocking => false,
+                _ => return Err(Status::invalid_argument("invalid wait mode")),
+            };
+            self.governor
+                .acquire_batch(key(r.lease_id, r.fencing_token)?, &ds, wait)
+                .await
+                .map_err(Error::from)
+                .map_err(Status::from)
+        }
+        .await;
         self.probes
             .rpc("governor", "acquire_batch", start, grants.as_ref().err());
         for d in ds {

@@ -9,6 +9,9 @@ use takt_sim::{Events, SimClock, SimDisk};
 use takt_storage::{Config, SnapshotProgress, Storage};
 use tokio::time::Instant;
 
+#[path = "seeds/random.rs"]
+mod random;
+
 fn digest(s: &mut ShardState) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(postcard::to_stdvec(&s.begin_cut().unwrap()).unwrap());
@@ -179,7 +182,12 @@ impl Node {
             if let Command::Complete { entity, token, .. } = &cmd {
                 assert!(self.completed.insert((*entity, token.attempt)));
             }
-            last = tx.stage(cmd).unwrap();
+            last = tx.stage(cmd).unwrap_or_else(|err| {
+                panic!(
+                    "seed {} tick {} stage error {err:?}",
+                    self.seed, self.clock.tick
+                )
+            });
         }
         self.commit(tx.into_delta_batch()).unwrap();
         self.check();
@@ -270,7 +278,7 @@ enum Event {
     Reconnect,
     Late(FencingToken),
 }
-async fn scenario(seed: u64) {
+async fn scenario(seed: u64, coverage: &mut random::Coverage) {
     let mut rng = StdRng::seed_from_u64(seed);
     let disk = SimDisk::default();
     let (store, s) = open(disk.clone());
@@ -502,15 +510,17 @@ async fn scenario(seed: u64) {
             .all(|p| p.used == 0 && p.waiting == [0; 3])
     );
     n.stage([Command::ReclaimJobs(3)]);
-    n.check();
+    random::exercise(&mut n, mid, &mut rng, coverage).await;
 }
 #[tokio::test(start_paused = true)]
 async fn single_node_seeds() {
+    let mut coverage = random::Coverage::default();
     if let Ok(v) = std::env::var("TAKT_SEED") {
-        scenario(v.parse().unwrap()).await;
+        scenario(v.parse().unwrap(), &mut coverage).await;
     } else {
         for seed in 0..1000 {
-            scenario(seed).await;
+            scenario(seed, &mut coverage).await;
         }
+        coverage.verify();
     }
 }

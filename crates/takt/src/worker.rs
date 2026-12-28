@@ -191,8 +191,7 @@ impl Builder {
         self
     }
     pub fn wal_max_bytes(mut self, n: u64) -> Self {
-        self.config.storage.max_wal_bytes = n;
-        self.config.storage.segment_bytes = self.config.storage.segment_bytes.min(n);
+        self.config.storage.set_wal_max_bytes(n);
         self
     }
     pub fn resource_pool(mut self, name: impl Into<String>, p: ResourcePoolPolicy) -> Self {

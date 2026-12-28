@@ -25,7 +25,60 @@ make generate
 git diff --exit-code -- sdks/go/gen
 ```
 
-Both Rust test runs passed 52 tests each, including the seed suite. Formatting, Clippy with warnings denied, the locked release build, the embedded example, Go race tests and vet passed. Regenerating both Go bindings produced no diff.
+At `4d9785c` both Rust test runs passed 52 tests each, including the seed suite. Formatting, Clippy with warnings denied, the locked release build, the embedded example, Go race tests and vet passed. Regenerating both Go bindings produced no diff.
+
+## Phase 1 review fixes and retest
+
+The review covered the single-node implementation at `4d9785c`. The following checks exercise the fixes on the same host. The earlier measurements below remain available for comparison.
+
+| Review item | Regression evidence |
+| --- | --- |
+| P0-1, lost completion ACKs | The [session test](../crates/takt-cluster/tests/session.rs) drops the receiver while the hub reads the second buffered completion. Both jobs succeed, both permits return, readiness stays true and another worker receives and completes a third job. The hub finalizes the entire committed batch before sending its first ACK. |
+| P0-2, recoverable pressure | The [actor test](../crates/takt-cluster/src/hub/tests.rs) fills a real 4 KiB WAL to the hard limit during dispatch, disconnect and shutdown. Snapshot publication unblocks dispatch, the interrupted lease is retried as attempt 2 and a cold restart recovers the final in-flight record. Busy and pressure use a 5 ms retry timer while the actor serves control calls and pumps snapshots. Errors requiring storage recovery still fence readiness. |
+| P0-2, deadlines and pool changes | A 1 ms timeout test forces the fenced reservation path on the head and a staged suffix using occupied lease IDs. All four subsequent dispatches receive matching cancels. A reservation failure discards the uncommitted overlay and closes earlier reservations. After a pool disappears on restart, the affected job kind or monitor kind/class waits for the head to be corrected or removed, or for configuration to be restored on restart. Cancelling the incompatible job resumes its queue. |
+| P1-3, small WALs | The daemon and embedded builder share one limit setter. Segment size is capped at one eighth and the snapshot threshold at one quarter of the WAL budget. The minimum budget is 512 bytes. Each encoded frame plus the 32-byte segment header must still fit one segment. Small segments reduce the batch width. The [storage test](../crates/takt-storage/tests/storage.rs) admits 100 jobs with 512-byte segments, publishes multiple automatic cuts, checks sealed segment reclamation and reopens all 100 jobs. |
+| P1-5, metrics | The [allocation test](../crates/takt-cluster/src/metrics/tests.rs) loads 70 kinds, warms the gauge cache and changes the clock. Across 100 further ticks it records zero allocations. The six overflow kinds contribute to the same `<other>` gauge. Scrapes reuse the registry. |
+| P2, stream and error handling | The credit test lowers the ceiling below the number of active leases. Invalid wait mode and missing token both increment the invalid-argument RPC counter. [Go protocol tests](../sdks/go/protocol_test.go) reject out-of-order, duplicate and empty frames and distinguish `ErrStoragePressure`, `ErrQuotaExhausted` and `ErrCapacity`. |
+
+### P1-4, randomized single-node simulation
+
+Each seed runs the directed scenario and [48 additional randomized steps](../crates/takt-sim/tests/seeds/random.rs). The simulated workers share four monitors covering policy, completion and both serial and parallel fixed intervals, plus independent jobs and emitted children. Candidate IDs are sorted before sampling. Steps include clock jumps, deadlines, out-of-order completions, retries, yield, cancellation, all three edit modes, resource calls, early release, circuit failures and restarts. Interrupted cuts stop before the encoder receives the end marker, with an acknowledged WAL mutation during capture. Other power losses tear an unacknowledged frame. Recovery compares the pre-crash digest, requeues interrupted work and checks stale completions. The simulator also compares each pool's occupancy to live reservations and call tickets after each step.
+
+The first run exposed a test assumption in seed 96. The recovery check now verifies that a missing deadline after draining workers corresponds to an exhausted retry budget before explicitly resetting that monitor. Every enabled monitor must advance and every job must finish within 100 simulated milliseconds of healing.
+
+| Random phase, seeds 0 through 999 | Observed count |
+| --- | ---: |
+| Interrupted snapshots / torn WAL writes | 1,974 / 973 |
+| Overlapping parallel dispatches / worker timeouts | 1,007 / 2,449 |
+| Open circuit observations / emitted batches / job cancellations | 2,762 / 407 / 1,589 |
+| Update attempts, idle / immediate cancel / keep in flight | 1,287 / 1,322 / 1,247 |
+
+The suite asserts nonzero coverage in every row. Reproduce the counters and individual cases with the following commands.
+
+```sh
+cargo test -p takt-sim --locked --test seeds -- --nocapture
+TAKT_SEED=96 cargo test -p takt-sim --locked --test seeds
+cargo test -p takt-cluster --locked --lib --test session
+cargo test -p takt-storage --locked small_wal_rotates
+```
+
+### Retest results
+
+Both locked Rust workspace runs passed 59 tests with zero failures and zero ignored, including the run with `PROPTEST_CASES=1024`. The 1,000-seed test took 119.31 s and 115.68 s respectively. With output capture disabled, proptest reported its fallback for locating regression files beside integration tests. Formatting, Clippy with warnings denied, the release workspace build, the zero-socket example, authenticated remote cancellation and the Governor test with zero extra polls across 10,000 unrelated operations passed.
+
+Go vet and race tests passed. An early concurrent run failed the 200 ms waiter deadline assertion once. The original assertion did not record the RPC status, so the exact cause is unconfirmed. The interceptor now handles an RPC deadline arriving before the Go context timer and distinguishes cancellation before and after the local deadline. A dedicated test simulates delayed timer delivery. The conformance assertion retains the same timeout and now records the status code on failure. The final release daemon run and six additional debug daemon runs each routed all 12 cancellations to the correct process and lease.
+
+```sh
+(cd sdks/go && TAKTD_BIN="$PWD/../../target/debug/taktd" go test -race -count=6 -v ./...)
+```
+
+The isolated readiness benchmark loaded 333,673 PolicyDriven monitors and 10,000 jobs after both test suites finished. The readiness predicate made zero allocations at both sizes. Every measured request stayed below 1 ms.
+
+| Retest path | Samples | p99 | Maximum | Route allocations per request |
+| --- | ---: | ---: | ---: | ---: |
+| Empty shard, Axum | 10,000 | 1.917 µs | 31.125 µs | 12 / 1,443 B |
+| Loaded shard, Axum | 10,000 | 0.583 µs | 10.541 µs | 12 / 1,443 B |
+| Loaded shard, loopback HTTP | 1,000 | 88.500 µs | 222.583 µs | Measured separately above |
 
 ## Implementation boundaries
 
@@ -57,7 +110,7 @@ cargo test -p takt-governor --locked unrelated_traffic_never_repolls
 cargo test -p takt-cluster --locked --test session
 ```
 
-### Readiness
+### Initial readiness measurement at `4d9785c`
 
 The release benchmark persists 333,673 PolicyDriven monitors and 10,000 jobs in a fresh directory and reopens that directory using the production Engine. It verifies the fixture and measures the actual Axum route against an empty shard and the loaded shard. The allocation-counter development dependency measures only the request thread. The predicate is measured separately from request construction, routing and response disposal. The route must complete on its first poll. Process-wide instrumentation was replaced after three unrelated allocations appeared in an empty-shard run. A persistent HTTP/1.1 connection measures the additional loopback cost. These timing samples are local measurements.
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -403,7 +404,7 @@ func cancelledWait(t *testing.T, c *Client) {
 			defer cancel()
 			_, err = i.Governor.AcquireBatch(wait, ds)
 			if !errors.Is(err, context.DeadlineExceeded) {
-				ready <- errors.New("wait deadline lost")
+				ready <- fmt.Errorf("wait deadline lost (RPC %v, context %v)", status.Code(err), wait.Err())
 				return Failed("deadline"), nil
 			}
 			ready <- nil

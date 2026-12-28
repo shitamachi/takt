@@ -214,53 +214,12 @@ impl Probes {
             self.0.batch.observe(n as f64);
         }
     }
-    pub(crate) fn tick(&self, s: &ShardState, hub: &WorkerSessionHub) {
-        let (sessions, used, total) = hub.stats();
-        self.set("takt_worker_sessions_active", shard(), sessions as u64);
-        let all = add(shard(), "kind", "<all>");
-        self.set("takt_worker_credits_used", all.clone(), used as u64);
-        self.set("takt_worker_credits_total", all.clone(), total);
-        let m = s.metrics().load();
-        for kind in s.metric_kinds() {
-            let (n, limit) = hub.slots(kind);
-            let l = add(shard(), "kind", kind);
-            self.set("takt_worker_credits_total", l.clone(), limit);
-            self.set("takt_worker_credits_used", l, n);
-        }
-        for (kind, counts, due, old) in s.monitor_totals() {
-            let all = add(shard(), "kind", kind);
-            self.set("takt_monitors_due", all.clone(), due as u64);
-            self.set(
-                "takt_monitors_oldest_overdue_seconds",
-                all.clone(),
-                old.map_or(0, |t| s.now().0.saturating_sub(t.0) / 1000),
-            );
-            for (i, n) in counts.into_iter().enumerate() {
-                self.set(
-                    "takt_monitors_total",
-                    add(all.clone(), "condition", i.to_string()),
-                    n as u64,
-                );
-            }
-        }
-        use JobPhase::*;
-        for p in [
-            Scheduled, Running, Cancelling, Succeeded, Skipped, Failed, Cancelled,
-        ] {
-            self.set(
-                "takt_jobs_total",
-                add(shard(), "phase", format!("{p:?}").to_lowercase()),
-                m.jobs_by_phase.get(&p).copied().unwrap_or_default() as u64,
-            );
-        }
-        for (hold, n) in [("failure", m.held_failures), ("terminal", m.held_terminals)] {
-            self.set("takt_jobs_held_total", add(shard(), "hold", hold), n as u64);
-        }
-        for (i, (g, n)) in s.budget().groups.iter().zip(m.budget_occupancy).enumerate() {
-            let l = add(shard(), "budget", i.to_string());
-            self.set("takt_admission_budget_unfinished", l.clone(), n as u64);
-            self.set("takt_admission_budget_limit", l, g.max_unfinished as u64);
-        }
+    fn gauge(&self, name: &str, labels: Labels) -> Gauge {
+        self.0
+            .gauges
+            .get(name)
+            .map(|f| f.get_or_create(&labels).clone())
+            .unwrap_or_default()
     }
     pub(crate) fn completed(&self, kind: &str, outcome: &str) {
         self.0
@@ -307,3 +266,131 @@ impl Probes {
             .observe(start.elapsed().as_secs_f64());
     }
 }
+
+// Only the owner thread mutates this cache. Cloned gauge handles share the
+// registry's atomics without holding a Family guard across turns or scrapes.
+pub(crate) struct ActorGauges {
+    sessions: Gauge,
+    credits: [Gauge; 2],
+    kinds: HashMap<String, [Gauge; 2]>,
+    monitors: HashMap<String, MonitorGauges>,
+    jobs: [(JobPhase, Gauge); 7],
+    held: [Gauge; 2],
+    budgets: Vec<[Gauge; 2]>,
+}
+struct MonitorGauges {
+    due: Gauge,
+    oldest: Gauge,
+    conditions: [Gauge; 16],
+}
+fn update(g: &Gauge, n: u64) {
+    let value = n.min(i64::MAX as u64) as i64;
+    if g.get() != value {
+        g.set(value);
+    }
+}
+fn credits(p: &Probes, kind: &str) -> [Gauge; 2] {
+    ["takt_worker_credits_used", "takt_worker_credits_total"]
+        .map(|name| p.gauge(name, add(shard(), "kind", kind)))
+}
+impl ActorGauges {
+    pub(crate) fn new(p: &Probes, s: &ShardState) -> Self {
+        use JobPhase::*;
+        Self {
+            sessions: p.gauge("takt_worker_sessions_active", shard()),
+            credits: credits(p, "<all>"),
+            kinds: HashMap::new(),
+            monitors: HashMap::new(),
+            jobs: [
+                Scheduled, Running, Cancelling, Succeeded, Skipped, Failed, Cancelled,
+            ]
+            .map(|phase| {
+                (
+                    phase,
+                    p.gauge(
+                        "takt_jobs_total",
+                        add(shard(), "phase", format!("{phase:?}").to_lowercase()),
+                    ),
+                )
+            }),
+            held: ["failure", "terminal"]
+                .map(|h| p.gauge("takt_jobs_held_total", add(shard(), "hold", h))),
+            budgets: (0..s.budget().groups.len())
+                .map(|i| {
+                    [
+                        "takt_admission_budget_unfinished",
+                        "takt_admission_budget_limit",
+                    ]
+                    .map(|name| p.gauge(name, add(shard(), "budget", i.to_string())))
+                })
+                .collect(),
+        }
+    }
+    pub(crate) fn tick(&mut self, p: &Probes, s: &ShardState, hub: &WorkerSessionHub) {
+        let (sessions, used, total) = hub.stats();
+        update(&self.sessions, sessions as u64);
+        let [u, t] = &self.credits;
+        update(u, used as u64);
+        update(t, total);
+        for kind in s.metric_kinds() {
+            if !self.kinds.contains_key(kind) {
+                self.kinds.insert(kind.to_owned(), credits(p, kind));
+            }
+            if let Some([u, t]) = self.kinds.get(kind) {
+                let (n, limit) = hub.slots(kind);
+                update(u, n);
+                update(t, limit);
+            }
+        }
+        for (kind, counts, due, old) in s.monitor_totals() {
+            if !self.monitors.contains_key(kind) {
+                let l = add(shard(), "kind", kind);
+                self.monitors.insert(
+                    kind.to_owned(),
+                    MonitorGauges {
+                        due: p.gauge("takt_monitors_due", l.clone()),
+                        oldest: p.gauge("takt_monitors_oldest_overdue_seconds", l.clone()),
+                        conditions: std::array::from_fn(|i| {
+                            p.gauge(
+                                "takt_monitors_total",
+                                add(l.clone(), "condition", i.to_string()),
+                            )
+                        }),
+                    },
+                );
+            }
+            if let Some(g) = self.monitors.get(kind) {
+                update(&g.due, due as u64);
+                update(
+                    &g.oldest,
+                    old.map_or(0, |t| s.now().0.saturating_sub(t.0) / 1000),
+                );
+                for (g, n) in g.conditions.iter().zip(counts) {
+                    update(g, n as u64);
+                }
+            }
+        }
+        let m = s.metrics().load();
+        for (phase, g) in &self.jobs {
+            update(
+                g,
+                m.jobs_by_phase.get(phase).copied().unwrap_or_default() as u64,
+            );
+        }
+        let [failures, terminals] = &self.held;
+        update(failures, m.held_failures as u64);
+        update(terminals, m.held_terminals as u64);
+        for (([used, limit], g), n) in self
+            .budgets
+            .iter()
+            .zip(&s.budget().groups)
+            .zip(m.budget_occupancy)
+        {
+            update(used, n as u64);
+            update(limit, g.max_unfinished as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

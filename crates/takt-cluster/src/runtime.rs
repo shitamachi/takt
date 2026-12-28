@@ -41,6 +41,7 @@ pub struct LocalConsensus {
     pub(crate) term: u64,
     store: Storage<LocalDisk>,
     pub(crate) probes: Probes,
+    pub(crate) batch_limit: usize,
 }
 impl ConsensusPort for LocalConsensus {
     fn state(&self) -> &ShardState {
@@ -125,6 +126,10 @@ impl LocalConsensus {
             state,
             term,
             probes,
+            // Reserve frame/header headroom on small WALs. The writer still
+            // checks the exact encoded length, including variable progress.
+            batch_limit: (cfg.storage.segment_bytes.saturating_sub(128) / 256).clamp(1, 64)
+                as usize,
         };
         // Cold start is the only time the hub has no in-memory lease index.
         let lost: Vec<_> = port
@@ -140,7 +145,18 @@ impl LocalConsensus {
             )
             .collect();
         let retry_at = now();
-        for chunk in lost.chunks(64) {
+        for chunk in lost.chunks(port.batch_limit) {
+            // Recovery runs before the actor can pump snapshots. If a crash
+            // interrupted compaction at the hard limit, make room here first.
+            if port.store.snapshot_due() {
+                loop {
+                    match port.store.pump(&mut port.state)? {
+                        SnapshotProgress::Idle | SnapshotProgress::Published(_) => break,
+                        SnapshotProgress::Capturing => (),
+                        _ => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            }
             port.transact(|tx| {
                 for &entity in chunk {
                     tx.stage(Command::RecoverInFlight { entity, retry_at })?;
@@ -242,7 +258,7 @@ impl Engine {
     pub async fn shutdown(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.call(move |a| {
-            a.stopping = Some(tx);
+            a.stop(tx);
             Ok(())
         })
         .await?;
@@ -283,6 +299,9 @@ pub(crate) struct Actor {
     pub quiescing: bool,
 }
 impl Actor {
+    pub(crate) fn stop(&mut self, done: oneshot::Sender<()>) {
+        self.stopping = Some(done);
+    }
     fn pump(&mut self) -> Option<Instant> {
         if self.snap_start.is_none() && self.port.store.snapshot_due() {
             self.snap_start = Some(Instant::now());
@@ -323,34 +342,58 @@ impl Actor {
         }
         None
     }
+    fn schedule(&mut self) -> Result<Option<Instant>> {
+        self.expire()?;
+        let time = now().max(self.port.state.now());
+        self.port.state.advance_clock(time);
+        if self.hub.stats().1 == 0
+            && let Some(done) = self.drain.take()
+        {
+            let _ = done.send(());
+        }
+        let mut wake = self.hub.next_timer();
+        if !self.quiescing && self.dispatch && self.hub.has_credit() {
+            if self.dispatch_batch(time)? {
+                return Ok(Some(Instant::now()));
+            }
+            if let Some(t) = self.port.state.next_wake_at() {
+                let deadline = Instant::now()
+                    + Duration::from_millis(t.0.saturating_sub(time.0).min(86_400_000));
+                wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
+            }
+        }
+        Ok(wake)
+    }
     async fn run(&mut self, mut rx: mpsc::Receiver<Task>) {
+        let mut gauges = metrics::ActorGauges::new(&self.port.probes, &self.port.state);
+        let mut retry = None;
         while self.port.probes.is_ready() && self.stopping.is_none() {
             let snap = self.pump();
-            if self.expire().is_err() {
+            if !self.port.probes.is_ready() {
                 break;
             }
-            let time = now().max(self.port.state.now());
-            self.port.state.advance_clock(time);
-            let mut wake = snap.into_iter().chain(self.hub.next_timer()).min();
-            if self.hub.stats().1 == 0
-                && let Some(done) = self.drain.take()
-            {
-                let _ = done.send(());
-            }
-            if !self.quiescing && self.dispatch && self.hub.has_credit() {
-                match self.dispatch_batch(time) {
-                    Ok(true) => wake = Some(Instant::now()),
-                    Ok(false) => {
-                        if let Some(t) = self.port.state.next_wake_at() {
-                            let deadline = Instant::now()
-                                + Duration::from_millis(t.0.saturating_sub(time.0).min(86_400_000));
-                            wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
-                        }
+            // Keep serving the mailbox and pumping snapshot chunks while the
+            // writer is full. An expired deadline must not cause a busy loop.
+            let schedule = if retry.is_some_and(|t| Instant::now() < t) {
+                retry
+            } else {
+                retry = None;
+                match self.schedule() {
+                    Ok(next) => next,
+                    Err(_) if !self.port.probes.is_ready() => break,
+                    Err(e) => {
+                        let delay = match e {
+                            Error::Governor(GovError::Fenced) => 1,
+                            Error::Storage(e) if e.retryable() => 5,
+                            _ => 100,
+                        };
+                        retry = Some(Instant::now() + Duration::from_millis(delay));
+                        retry
                     }
-                    Err(_) => break,
                 }
-            }
-            self.port.probes.tick(&self.port.state, &self.hub);
+            };
+            let wake = snap.into_iter().chain(schedule).min();
+            gauges.tick(&self.port.probes, &self.port.state, &self.hub);
             tokio::select! {
                 task = rx.recv() => if let Some(f) = task { f(self) } else { break },
                 result = self.waits.join_next(), if !self.waits.is_empty() => {

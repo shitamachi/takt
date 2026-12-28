@@ -4,7 +4,7 @@ use super::{
 };
 use engine_frame::Payload as E;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::Duration,
 };
 use takt_core::{self as c, ClassId, Command, Entity, KindId, StageResult, Timestamp, TxOverlay};
@@ -82,6 +82,8 @@ pub struct WorkerSessionHub {
     deadlines: BTreeSet<(Instant, u64)>,
     parked: HashMap<KindId, HashSet<Blocked>>,
     pending: HashMap<Entity, (Blocked, tokio::task::AbortHandle)>,
+    invalid: HashMap<Entity, Blocked>,
+    interrupted: VecDeque<Flight>,
     budget: HashSet<Blocked>,
     credits: u64,
     capacity: u64,
@@ -148,6 +150,9 @@ impl WorkerSessionHub {
 }
 impl Actor {
     pub(crate) fn wake_entity(&mut self, entity: Entity) {
+        if let Some(b) = self.hub.invalid.remove(&entity) {
+            self.unblock(b);
+        }
         if let Some((b, handle)) = self.hub.pending.remove(&entity) {
             handle.abort();
             self.unblock(b);
@@ -170,18 +175,21 @@ impl Actor {
             self.unblock(b);
         }
     }
-    fn credit(&mut self, sid: u64, delta: i64) -> Result<()> {
+    fn credit(&mut self, sid: u64, delta: i64) {
         let h = &mut self.hub;
-        let s = h.sessions.get_mut(&sid).ok_or(CoreError::StaleLease)?;
+        let Some(s) = h.sessions.get_mut(&sid) else {
+            return;
+        };
         let before = s.credit;
         s.credit = if s.draining {
             0
         } else {
-            (i64::from(s.credit) + delta).clamp(0, i64::from(s.max) - s.active.len() as i64) as u32
+            (i64::from(s.credit) + delta)
+                .clamp(0, (i64::from(s.max) - s.active.len() as i64).max(0)) as u32
         };
         h.credits = h.credits - u64::from(before) + u64::from(s.credit);
         if (before == 0) == (s.credit == 0) {
-            return Ok(());
+            return;
         }
         let mut wake = Vec::new();
         for name in &s.kinds {
@@ -205,7 +213,6 @@ impl Actor {
         for b in wake {
             self.unblock(b);
         }
-        Ok(())
     }
     fn register(
         &mut self,
@@ -252,7 +259,7 @@ impl Actor {
         }
         self.hub.capacity += u64::from(s.max);
         self.hub.sessions.insert(sid, s);
-        self.credit(sid, r.max_credits.into())?;
+        self.credit(sid, r.max_credits.into());
         Ok(sid)
     }
     fn timeout(&mut self, f: Flight) -> Result<()> {
@@ -276,7 +283,7 @@ impl Actor {
             return Ok(());
         };
         s.draining = true;
-        self.credit(sid, 0)?;
+        self.credit(sid, 0);
         let s = self.hub.sessions.remove(&sid).ok_or(Error::Closed)?;
         self.hub.workers.remove(&s.worker);
         for k in &s.kinds {
@@ -291,35 +298,43 @@ impl Actor {
         self.hub.capacity -= u64::from(s.max);
         self.hub.heartbeat.remove(&(s.until, sid));
         // Close every resource lease before the first disk barrier.
-        let mut interrupted = Vec::with_capacity(s.active.len());
         for id in s.active {
             if let Some(f) = self.hub.pop(id) {
                 self.gov.close(f.key);
                 if !f.retired {
-                    interrupted.push(f);
+                    self.hub.interrupted.push_back(f);
                 }
             }
         }
-        let at = now();
-        for chunk in interrupted.chunks(64) {
+        self.flush_interrupted()
+    }
+    // The stream is gone, but the durable leases still need a transition.
+    // Retain the uncommitted suffix under WAL pressure for the next turn.
+    fn flush_interrupted(&mut self) -> Result<()> {
+        let mut limit = self.port.batch_limit;
+        while !self.hub.interrupted.is_empty() {
+            let n = limit.min(self.hub.interrupted.len());
+            let at = now();
             let result = self.port.transact(|tx| {
-                for f in chunk {
-                    tx.stage(Command::Complete {
+                for f in self.hub.interrupted.iter().take(n) {
+                    match tx.stage(Command::Complete {
                         entity: f.entity,
                         token: f.key.token,
                         outcome: c::Outcome::Deferred(at),
-                    })?;
+                    }) {
+                        // A control mutation may have retired this attempt during backoff.
+                        Ok(_) | Err(CoreError::StaleLease) => (),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 Ok(StageResult::Applied)
             });
-            if let Err(e) = result {
-                // The session has already gone away. Force startup recovery
-                // rather than leave a live shard with ownerless dispatches.
-                self.port.probes.ready(false);
-                return Err(e);
+            if matches!(result, Err(Error::Storage(StorageError::TooLarge))) && n > 1 {
+                limit = n / 2;
+                continue;
             }
-        }
-        if !interrupted.is_empty() {
+            result?;
+            self.hub.interrupted.drain(..n);
             self.budget_changed();
         }
         Ok(())
@@ -357,6 +372,7 @@ impl Actor {
         Ok(())
     }
     pub(crate) fn expire(&mut self) -> Result<()> {
+        self.flush_interrupted()?;
         let at = Instant::now();
         while let Some(&(until, sid)) = self.hub.heartbeat.first()
             && until <= at
@@ -414,25 +430,32 @@ impl Actor {
             commits.push((f, label, w.credit_replenish));
         }
         let pos = self.port.commit(tx.into_delta_batch())?;
-        for (f, label, replenish) in commits {
+        // Nothing fallible between the durability barrier and retiring the
+        // entire batch. A closed output must not strand a committed suffix.
+        for &(f, label, replenish) in &commits {
             self.gov.close(f.key);
             self.hub.pop(f.key.id);
-            self.credit(sid, replenish.into())?;
+            self.credit(sid, replenish.into());
             if let Some(label) = label {
                 self.port
                     .probes
                     .completed(self.port.state.metric_kind(f.kind), label);
             }
-            self.hub
-                .sessions
-                .get(&sid)
-                .ok_or(Error::Closed)?
+        }
+        self.budget_changed();
+        let session = self.hub.sessions.get(&sid).ok_or(Error::Closed)?;
+        for (f, label, _) in commits {
+            if session
                 .send(E::CompleteAck(EngineCompleteAck {
                     lease_id: f.key.id,
                     position: label.map(|_| pos),
-                }))?;
+                }))
+                .is_err()
+            {
+                self.disconnect(sid)?;
+                return Err(Error::Closed);
+            }
         }
-        self.budget_changed();
         Ok(())
     }
     fn receive(&mut self, sid: u64, frames: Vec<W>) -> Result<bool> {
@@ -454,16 +477,17 @@ impl Actor {
                         server_time_ms: now().0,
                     }))?;
                 }
-                W::GrantCredits(g) => self.credit(sid, g.additional_credits.into())?,
+                W::GrantCredits(g) => self.credit(sid, g.additional_credits.into()),
                 W::Drain(_) => {
                     s.draining = true;
-                    self.credit(sid, 0)?;
+                    self.credit(sid, 0);
                 }
                 W::Complete(w) => {
                     let mut batch = vec![w];
                     if batch.first().is_some_and(simple) {
-                        while let Some(W::Complete(w)) =
-                            frames.next_if(|p| matches!(p,W::Complete(w) if simple(w)))
+                        while batch.len() < self.port.batch_limit
+                            && let Some(W::Complete(w)) =
+                                frames.next_if(|p| matches!(p,W::Complete(w) if simple(w)))
                         {
                             batch.push(w);
                         }
@@ -545,7 +569,17 @@ impl Actor {
         d.deadline_ms = time.0.saturating_add(spec.timeout_ms);
         let id = self.hub.next()?;
         let key = LeaseKey { id, token };
-        if let Some(w) = self.gov.reserve(key, until, &spec.resources)? {
+        let reservation = match self.gov.reserve(key, until, &spec.resources) {
+            Err(GovError::Invalid) => {
+                // Persisted work may refer to a removed or downsized pool.
+                // Editing/removing the head or restarting re-evaluates this group.
+                self.block(b);
+                self.hub.invalid.insert(entity, b);
+                return Ok(true);
+            }
+            other => other?,
+        };
+        if let Some(w) = reservation {
             self.block(b);
             let handle = self.waits.spawn(async move {
                 w.wait().await;
@@ -571,7 +605,7 @@ impl Actor {
             let free = self.hub.sessions.get(&sid).map_or(0, |s| s.credit);
             for m in state
                 .due_group(k, class, time)
-                .take(free.min(64) as usize)
+                .take((free as usize).min(self.port.batch_limit))
                 .skip(1)
             {
                 if m.exec_spec != exec || Instant::now() >= until {
@@ -583,11 +617,13 @@ impl Actor {
                 };
                 let id = self.hub.next()?;
                 let key = LeaseKey { id, token };
-                if !matches!(self.gov.reserve(key, until, &[]), Ok(None)) {
+                if let Err(e) = self.gov.reserve(key, until, &[]) {
+                    // The suffix is already staged. Discard the overlay and
+                    // retry with a fresh deadline, never commit an unowned lease.
                     for (f, _) in batch {
                         self.gov.close(f.key);
                     }
-                    return Err(Error::Closed);
+                    return Err(e.into());
                 }
                 let mut d = monitor_frame(m);
                 d.kind = view::kind(state, k)?;
@@ -629,7 +665,7 @@ impl Actor {
                 count.0 += width as u64;
             }
         }
-        self.credit(sid, -(width as i64))?;
+        self.credit(sid, -(width as i64));
         for (_, d) in batch {
             if self
                 .hub
@@ -707,3 +743,6 @@ impl Engine {
         Ok(ReceiverStream::new(rx))
     }
 }
+
+#[cfg(test)]
+mod tests;

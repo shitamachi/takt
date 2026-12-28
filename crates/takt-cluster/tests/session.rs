@@ -93,7 +93,16 @@ fn config(dir: &tempfile::TempDir) -> Config {
     }
 }
 async fn submit(e: &Engine, i: u128, timeout_ms: u64) -> LogPosition {
-    let j = JobSpec {
+    let j = job(i, timeout_ms);
+    e.submit_job(Request::new(SubmitJobRequest { spec: Some(j) }))
+        .await
+        .unwrap()
+        .into_inner()
+        .position
+        .unwrap()
+}
+fn job(i: u128, timeout_ms: u64) -> JobSpec {
+    JobSpec {
         id: takt_core::Uuid::from_u128(i).to_string(),
         namespace: "test".into(),
         idempotency_key: i.to_string(),
@@ -115,13 +124,7 @@ async fn submit(e: &Engine, i: u128, timeout_ms: u64) -> LogPosition {
             ..Default::default()
         }),
         ..Default::default()
-    };
-    e.submit_job(Request::new(SubmitJobRequest { spec: Some(j) }))
-        .await
-        .unwrap()
-        .into_inner()
-        .position
-        .unwrap()
+    }
 }
 async fn summary(e: &Engine, id: &str) -> JobSummary {
     e.get_job(Request::new(GetJobRequest {
@@ -248,7 +251,12 @@ async fn timeout_is_final_and_late_completion_only_returns_credit() {
 async fn due_group_and_buffered_completions_share_durable_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open(config(&dir)).await.unwrap();
-    for i in 1..=4 {
+    monitors(&e, 4, 5000).await;
+    verify_batch(&e).await;
+    e.shutdown().await.unwrap();
+}
+async fn monitors(e: &Engine, count: u128, timeout_ms: u64) {
+    for i in 1..=count {
         let m = MonitorSpec {
             id: takt_core::Uuid::from_u128(i).to_string(),
             enabled: true,
@@ -257,7 +265,7 @@ async fn due_group_and_buffered_completions_share_durable_boundaries() {
                 ..Default::default()
             }),
             execution: Some(ExecutionSpec {
-                timeout_ms: 5000,
+                timeout_ms,
                 max_failures: 1,
                 backoff: Some(execution_spec::Backoff::Fixed(FixedBackoff {})),
                 ..Default::default()
@@ -279,7 +287,9 @@ async fn due_group_and_buffered_completions_share_durable_boundaries() {
         .await
         .unwrap();
     }
-    let mut s = Stream::credits(&e, "batch", 3).await;
+}
+async fn verify_batch(e: &Engine) {
+    let mut s = Stream::credits(e, "batch", 3).await;
     let ds = [s.dispatch().await, s.dispatch().await, s.dispatch().await];
     let index = ds[0].fencing_token.unwrap().log_index;
     assert!(
@@ -301,5 +311,160 @@ async fn due_group_and_buffered_completions_share_durable_boundaries() {
     assert_eq!(last.fencing_token.unwrap().log_index, index + 2);
     s.complete(&last, 1).await;
     assert!(matches!(s.recv().await, E::CompleteAck(_)));
+}
+
+#[tokio::test]
+async fn lost_ack_retires_the_entire_durable_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.pools.get_mut("cpu").unwrap().concurrency = 2;
+    let e = Engine::open(cfg).await.unwrap();
+    for i in 1..=2 {
+        submit(&e, i, 5000).await;
+    }
+    let (send, input) = mpsc::channel::<WorkerFrame>(4);
+    send.try_send(WorkerFrame {
+        payload: Some(W::Register(WorkerRegister {
+            worker_id: "lost".into(),
+            kinds: vec!["job".into()],
+            max_credits: 2,
+            ..Default::default()
+        })),
+    })
+    .unwrap();
+    // Drop the output exactly when the hub polls the second buffered result,
+    // so out.closed() cannot win the select before the batch is accepted.
+    let (close, mut drop_on_second) = tokio::sync::oneshot::channel();
+    let mut seen = 0;
+    let frames = e
+        .session_stream(ReceiverStream::new(input).map(move |frame| {
+            if matches!(frame.payload, Some(W::Complete(_))) {
+                seen += 1;
+                if seen == 2 {
+                    drop(drop_on_second.try_recv().unwrap());
+                }
+            }
+            Ok(frame)
+        }))
+        .await
+        .unwrap();
+    let mut s = Stream { send, frames };
+    assert!(matches!(s.recv().await, E::Registered(_)));
+    let ds = [s.dispatch().await, s.dispatch().await];
+    for d in &ds {
+        s.complete(d, 1).await;
+    }
+    assert!(close.send(s.frames).is_ok());
+    timeout(LONG, s.send.closed()).await.unwrap();
+    assert!(e.probes.is_ready());
+    assert_eq!(e.governor.usage()[0].used, 0);
+    for d in &ds {
+        assert_eq!(summary(&e, &d.entity_id).await.phase(), JobPhase::Succeeded);
+    }
+    let mut next = Stream::start(&e, "healthy").await;
+    submit(&e, 3, 5000).await;
+    let d = next.dispatch().await;
+    next.complete(&d, 1).await;
+    assert!(matches!(next.recv().await, E::CompleteAck(_)));
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_pool_isolated_until_control_plane_cancels_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let e = Engine::open(cfg.clone()).await.unwrap();
+    submit(&e, 1, 5000).await;
+    let mut j = job(2, 5000);
+    j.execution.as_mut().unwrap().resources.clear();
+    e.submit_job(Request::new(SubmitJobRequest {
+        spec: Some(j.clone()),
+    }))
+    .await
+    .unwrap();
+    e.shutdown().await.unwrap();
+    cfg.pools.clear();
+    let e = Engine::open(cfg).await.unwrap();
+    let mut s = Stream::start(&e, "healthy").await;
+    s.quiet().await;
+    let before = e.governor.evaluations();
+    assert!(e.probes.is_ready());
+    let id = job(1, 5000).id;
+    assert_eq!(summary(&e, &id).await.phase(), JobPhase::Scheduled);
+    assert_eq!(before, e.governor.evaluations());
+    e.cancel_job(Request::new(CancelJobRequest {
+        id,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let d = s.dispatch().await;
+    assert_eq!(d.entity_id, j.id);
+    s.complete(&d, 1).await;
+    assert!(matches!(s.recv().await, E::CompleteAck(_)));
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn short_deadlines_and_fenced_reservations_retry_without_losing_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(config(&dir)).await.unwrap();
+    monitors(&e, 4, 1).await;
+    // Force the same Fenced branch as a deadline crossing, once on the
+    // first reservation and once after staging the second item on retry.
+    for id in [2, 4] {
+        e.governor
+            .reserve(
+                takt_governor::LeaseKey {
+                    id,
+                    token: takt_core::FencingToken {
+                        shard: takt_core::ShardId(1),
+                        term: 1,
+                        log_index: 1,
+                        attempt: takt_core::AttemptId(1),
+                    },
+                },
+                tokio::time::Instant::now() + LONG,
+                &[],
+            )
+            .unwrap();
+    }
+    let mut s = Stream::credits(&e, "fast", 4).await;
+    let mut dispatched = std::collections::HashSet::new();
+    let mut cancelled = std::collections::HashSet::new();
+    while cancelled.len() < 4 {
+        match s.recv().await {
+            E::Dispatch(d) => {
+                assert!(dispatched.insert(d.lease_id));
+            }
+            E::Cancel(c) => {
+                assert!(cancelled.insert(c.lease_id));
+            }
+            _ => panic!("unexpected frame"),
+        }
+    }
+    assert_eq!(dispatched, cancelled);
+    assert!(e.probes.is_ready());
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_acquire_mode_and_missing_fence_are_counted() {
+    use governor_service_server::GovernorService;
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(config(&dir)).await.unwrap();
+    for wait_mode in [0, AcquireWaitMode::Wait as i32] {
+        assert_eq!(
+            e.acquire_batch(Request::new(AcquireBatchRequest {
+                wait_mode,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    assert!(e.probes.render().contains("takt_rpc_requests_total{service=\"governor\",method=\"acquire_batch\",code=\"InvalidArgument\"} 2"));
     e.shutdown().await.unwrap();
 }

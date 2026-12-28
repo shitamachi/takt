@@ -3,6 +3,7 @@ package takt
 import (
 	"context"
 	"errors"
+	"time"
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
 	"google.golang.org/grpc"
@@ -13,13 +14,14 @@ import (
 )
 
 var (
-	ErrConflict       = errors.New("conflicting identity or revision")
-	ErrQuotaExhausted = errors.New("quota exhausted")
-	ErrCapacity       = errors.New("capacity exhausted")
-	ErrOccupied       = errors.New("exclusive key occupied")
-	ErrFenced         = errors.New("stale execution")
-	ErrSession        = errors.New("worker session closed")
-	ErrInvalid        = errors.New("invalid configuration or input")
+	ErrConflict        = errors.New("conflicting identity or revision")
+	ErrQuotaExhausted  = errors.New("quota exhausted")
+	ErrStoragePressure = errors.New("storage admission pressure")
+	ErrCapacity        = errors.New("capacity exhausted")
+	ErrOccupied        = errors.New("exclusive key occupied")
+	ErrFenced          = errors.New("stale execution")
+	ErrSession         = errors.New("worker session closed")
+	ErrInvalid         = errors.New("invalid configuration or input")
 )
 
 type DeferredError struct {
@@ -38,6 +40,15 @@ func intercept(ctx context.Context, method string, req, reply any, cc *grpc.Clie
 		return ctx.Err()
 	}
 	switch status.Code(err) {
+	case codes.DeadlineExceeded:
+		return context.DeadlineExceeded
+	case codes.Canceled:
+		// Tonic can deliver a timeout as Canceled before Go runs the
+		// context timer. Only classify it as a timeout past our deadline.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return context.Canceled
 	case codes.AlreadyExists, codes.Aborted:
 		return ErrConflict
 	case codes.FailedPrecondition:
@@ -54,8 +65,13 @@ func intercept(ctx context.Context, method string, req, reply any, cc *grpc.Clie
 		}
 		for _, raw := range trailer.Get("takt-admission-bin") {
 			var hint v1.AdmissionHint
-			if proto.Unmarshal([]byte(raw), &hint) == nil && hint.Cause == v1.AdmissionCause_ADMISSION_CAUSE_QUOTA {
-				return ErrQuotaExhausted
+			if proto.Unmarshal([]byte(raw), &hint) == nil {
+				switch hint.Cause {
+				case v1.AdmissionCause_ADMISSION_CAUSE_QUOTA:
+					return ErrQuotaExhausted
+				case v1.AdmissionCause_ADMISSION_CAUSE_STORAGE:
+					return ErrStoragePressure
+				}
 			}
 		}
 		return ErrCapacity

@@ -61,6 +61,7 @@ func (w Worker) Run(ctx context.Context) error {
 	active := map[uint64]context.CancelFunc{}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	registered := false
 	drain := ctx.Done()
 	for {
 		var send *v1.WorkerFrame
@@ -78,13 +79,17 @@ func (w Worker) Run(ctx context.Context) error {
 			send = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: v}}
 		case e := <-events:
 			if e.err != nil {
-				if e.err == io.EOF && drain == nil && len(active) == 0 {
+				if registered && e.err == io.EOF && drain == nil && len(active) == 0 {
 					return nil
 				}
 				return ErrSession
 			}
+			if !validFrame(e.frame, registered) {
+				return ErrSession
+			}
 			switch p := e.frame.Payload.(type) {
 			case *v1.EngineFrame_Registered:
+				registered = true
 				interval := time.Duration(p.Registered.HeartbeatIntervalMs) * time.Millisecond
 				if interval <= 0 {
 					return ErrSession
@@ -124,5 +129,22 @@ func (w Worker) Run(ctx context.Context) error {
 		if send != nil && stream.Send(send) != nil {
 			return ErrSession
 		}
+	}
+}
+
+func validFrame(f *v1.EngineFrame, registered bool) bool {
+	switch p := f.GetPayload().(type) {
+	case *v1.EngineFrame_Registered:
+		return !registered && p != nil && p.Registered != nil
+	case *v1.EngineFrame_Dispatch:
+		return registered && p != nil && p.Dispatch != nil
+	case *v1.EngineFrame_Cancel:
+		return registered && p != nil && p.Cancel != nil
+	case *v1.EngineFrame_CompleteAck:
+		return registered && p != nil && p.CompleteAck != nil
+	case *v1.EngineFrame_HeartbeatAck:
+		return registered && p != nil && p.HeartbeatAck != nil
+	default:
+		return false
 	}
 }

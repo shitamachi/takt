@@ -61,6 +61,14 @@ pub struct Config {
     pub budget: BudgetConfig,
     pub queue_depth: usize,
 }
+impl Config {
+    /// Keep multiple sealed segments reclaimable before admission closes at 75%.
+    pub fn set_wal_max_bytes(&mut self, n: u64) {
+        self.max_wal_bytes = n;
+        self.segment_bytes = self.segment_bytes.min(n / 8).max(64);
+        self.snapshot_threshold_bytes = self.snapshot_threshold_bytes.min(n / 4).max(64);
+    }
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -106,7 +114,8 @@ impl<D: WalIo> Storage<D> {
         shard: ShardId,
         config: Config,
     ) -> Result<(Self, ShardState)> {
-        if config.segment_bytes < 64
+        if config.max_wal_bytes < 8 * 64
+            || config.segment_bytes < 64
             || config.queue_depth == 0
             || config.max_wal_bytes < config.segment_bytes
         {

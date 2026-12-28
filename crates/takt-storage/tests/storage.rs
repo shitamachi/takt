@@ -541,3 +541,35 @@ fn recovery_reads_snapshot_once_and_checks_compressed_digest() {
         Err(StorageError::Corrupted)
     ));
 }
+#[test]
+fn small_wal_rotates_and_publishes_while_admitting_jobs() {
+    let d = SimDisk::default();
+    let mut cfg = Config::default();
+    cfg.set_wal_max_bytes(511);
+    assert!(matches!(open(&d, cfg), Err(StorageError::Invalid)));
+    let mut cfg = Config::default();
+    cfg.set_wal_max_bytes(4096);
+    assert_eq!(
+        (cfg.segment_bytes, cfg.snapshot_threshold_bytes),
+        (512, 1024)
+    );
+    let (mut store, mut s) = open(&d, cfg.clone()).unwrap();
+    init(&store, &mut s);
+    let mut cuts = 0;
+    for i in 1..=100 {
+        append(&store, &mut s, submit(i)).unwrap();
+        if store.snapshot_due() {
+            let before = store.used_wal_bytes();
+            assert!(before < cfg.max_wal_bytes * 3 / 4);
+            assert!(d.list_dir(Path::new(WAL)).unwrap().len() > 1);
+            assert_eq!(publish(&mut store, &mut s).unwrap(), s.index());
+            assert!(store.used_wal_bytes() < before);
+            cuts += 1;
+        }
+    }
+    assert!(cuts > 5);
+    drop(store);
+    d.crash();
+    let (_, s) = open(&d, cfg).unwrap();
+    assert_eq!(s.jobs().len(), 100);
+}

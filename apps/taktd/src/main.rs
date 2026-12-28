@@ -95,8 +95,7 @@ async fn run() -> Result<()> {
     };
     let mut storage = takt_storage::Config::default();
     if let Some(n) = s.wal_max_bytes {
-        storage.max_wal_bytes = n;
-        storage.segment_bytes = storage.segment_bytes.min(n);
+        storage.set_wal_max_bytes(n);
     }
     if let Some(n) = s.job_capacity {
         storage.budget.capacity = n;

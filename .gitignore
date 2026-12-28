@@ -1,0 +1,13 @@
+/target/
+/.data/
+*.profraw
+*.profdata
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
+ui/node_modules/
+ui/dist/
+sdks/go/bin/

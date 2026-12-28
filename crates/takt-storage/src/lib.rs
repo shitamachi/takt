@@ -229,3 +229,5 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     }
     Ok(v)
 }
+
+pub mod raft;

@@ -1,0 +1,211 @@
+use super::*;
+use crate::rpc::auth;
+use prost::Message;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+
+impl Cluster {
+    fn leader(&self) -> (u64, String, u64) {
+        let t = self.routes.load();
+        let id = t.shards.first().map_or(0, |s| s.leader_node_id);
+        let addr = t
+            .nodes
+            .iter()
+            .find(|n| n.node_id == id)
+            .map(|n| n.client_addr.clone())
+            .unwrap_or_default();
+        (id, addr, t.epoch)
+    }
+    pub(crate) fn redirect(&self) -> Status {
+        let (leader_node_id, leader_addr, topology_epoch) = self.leader();
+        let mut status = Status::failed_precondition("not leader");
+        let redirect = LeaderRedirect {
+            shard_id: 1,
+            leader_node_id,
+            leader_addr,
+            topology_epoch,
+        };
+        status.metadata_mut().insert_bin(
+            "takt-redirect-bin",
+            tonic::metadata::MetadataValue::from_bytes(&redirect.encode_to_vec()),
+        );
+        status
+    }
+    pub(crate) fn forward<T>(
+        &self,
+        request: &mut Request<T>,
+    ) -> Result<control_service_client::ControlServiceClient<Channel>, Status> {
+        let (leader, _, _) = self.leader();
+        if !self.forwarding
+            || leader == self.id
+            || request.metadata().contains_key("x-takt-forward-hop")
+        {
+            return Err(self.redirect());
+        }
+        request.metadata_mut().insert(
+            "x-takt-forward-hop",
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        let channel = self.clients.get(&leader).ok_or_else(|| self.redirect())?;
+        Ok(
+            control_service_client::ControlServiceClient::new(channel.clone())
+                .max_decoding_message_size(takt_proto::OUTPUT),
+        )
+    }
+    pub(crate) async fn read_index(&self) -> Result<(), Status> {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            self.raft
+                .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+        )
+        .await
+        .map_err(|_| Status::unavailable("no quorum"))?
+        .map_err(|_| self.redirect())?;
+        Ok(())
+    }
+    async fn transfer(&self, id: u64) -> Result<(), Status> {
+        if !self.serving() {
+            return Err(self.redirect());
+        }
+        if self.id == id || !self.clients.contains_key(&id) {
+            return Err(Status::invalid_argument("invalid target"));
+        }
+        self.raft
+            .trigger()
+            .transfer_leader(id)
+            .await
+            .map_err(|_| Status::unavailable("transfer failed"))?;
+        let mut changes = self.changes.subscribe();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.leader().0 != id {
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| Status::unavailable("offline"))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("transfer pending"))?
+    }
+}
+impl Engine {
+    pub async fn transfer_before_drain(&self) {
+        if let Some(c) = &self.cluster
+            && c.serving()
+        {
+            let target = {
+                let metrics = c.raft.metrics();
+                let m = metrics.borrow_watched();
+                m.replication.as_ref().and_then(|r| {
+                    r.iter()
+                        .filter(|(id, _)| **id != c.id)
+                        .max_by_key(|(id, v)| (*v, std::cmp::Reverse(**id)))
+                        .map(|(id, _)| *id)
+                })
+            };
+            if let Some(id) = target {
+                let _ = c.transfer(id).await;
+            }
+        }
+    }
+    pub(crate) fn topology_routes(
+        &self,
+        routes: tonic::service::Routes,
+        keys: crate::Auth,
+    ) -> tonic::service::Routes {
+        use axum::{
+            extract::Request as HttpRequest,
+            middleware::{self, Next},
+        };
+        let Some(c) = self.cluster.clone() else {
+            return routes;
+        };
+        let svc = Discovery {
+            cluster: c.clone(),
+            keys,
+        };
+        let mut routes = routes.add_service(cluster_service_server::ClusterServiceServer::new(svc));
+        let layer = middleware::from_fn(move |req: HttpRequest, next: Next| {
+            let cluster = c.clone();
+            async move {
+                let mut response = next.run(req).await;
+                response
+                    .headers_mut()
+                    .insert("x-takt-topology-epoch", cluster.epoch().into());
+                response
+            }
+        });
+        *routes.axum_router_mut() = std::mem::take(routes.axum_router_mut()).layer(layer);
+        routes
+    }
+}
+#[derive(Clone)]
+struct Discovery {
+    cluster: Arc<Cluster>,
+    keys: crate::Auth,
+}
+impl Discovery {
+    fn check<T>(&self, r: &Request<T>, admin: bool) -> Result<(), Status> {
+        use tonic::service::Interceptor;
+        let check = |key| {
+            let mut copy = Request::new(());
+            *copy.metadata_mut() = r.metadata().clone();
+            auth(key).call(copy).map(drop)
+        };
+        let result = check(self.keys.control.clone());
+        if result.is_err() && !admin {
+            return check(self.keys.worker.clone());
+        }
+        result
+    }
+}
+type Rpc<T> = Result<Response<T>, Status>;
+#[tonic::async_trait]
+impl cluster_service_server::ClusterService for Discovery {
+    async fn get_topology(&self, r: Request<Empty>) -> Rpc<ClusterTopology> {
+        self.check(&r, false)?;
+        Ok(Response::new((*self.cluster.routes.load_full()).clone()))
+    }
+    type WatchTopologyStream = ReceiverStream<Result<ClusterTopology, Status>>;
+    async fn watch_topology(
+        &self,
+        r: Request<WatchTopologyRequest>,
+    ) -> Rpc<Self::WatchTopologyStream> {
+        self.check(&r, false)?;
+        let c = self.cluster.clone();
+        let mut changes = c.changes.subscribe();
+        let (tx, rx) = mpsc::channel(4);
+        let mut last = r.into_inner().since_epoch;
+        tokio::spawn(async move {
+            loop {
+                let epoch = *changes.borrow_and_update();
+                if epoch > last {
+                    let top = c.routes.load_full();
+                    last = top.epoch;
+                    if tx.send(Ok((*top).clone())).await.is_err() {
+                        break;
+                    }
+                }
+                tokio::select! {_=tx.closed()=>break,_=c.cancel.cancelled()=>break,r=changes.changed()=>if r.is_err(){break}}
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+    async fn transfer_leadership(&self, r: Request<TransferLeadershipRequest>) -> Rpc<Empty> {
+        self.check(&r, true)?;
+        let r = r.into_inner();
+        crate::selector(r.shard_id)?;
+        self.cluster.transfer(r.target_node_id).await?;
+        Ok(Response::new(Empty {}))
+    }
+    async fn add_node(&self, _: Request<AddNodeRequest>) -> Rpc<ClusterTopology> {
+        Err(Status::unimplemented("static membership"))
+    }
+    async fn remove_node(&self, _: Request<RemoveNodeRequest>) -> Rpc<ClusterTopology> {
+        Err(Status::unimplemented("static membership"))
+    }
+    async fn drain_node(&self, _: Request<DrainNodeRequest>) -> Rpc<ClusterTopology> {
+        Err(Status::unimplemented("static membership"))
+    }
+}

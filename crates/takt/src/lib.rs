@@ -1,6 +1,8 @@
 //! The embedded and remote front ends share one worker loop and handler ABI.
 #![forbid(unsafe_code)]
+mod routing;
 mod worker;
+pub use routing::{RemoteClient, RoutedControl};
 pub use takt_cluster::{Config as EmbeddedConfig, Engine};
 pub use takt_core::Bytes;
 pub use takt_governor::{
@@ -23,6 +25,8 @@ pub enum Error {
     Connection,
     #[error("invalid configuration")]
     Invalid,
+    #[error("not leader")]
+    NotLeader { epoch: u64, addr: String },
     #[error("RPC failed ({0:?})")]
     Rpc(tonic::Code),
     #[error("admission refused ({0:?})")]
@@ -37,6 +41,12 @@ pub enum Error {
 impl From<Status> for Error {
     fn from(s: Status) -> Self {
         use prost::Message;
+        if let Some(h) = routing::hint(&s) {
+            return Self::NotLeader {
+                epoch: h.topology_epoch,
+                addr: h.leader_addr,
+            };
+        }
         if s.code() == tonic::Code::ResourceExhausted {
             let bytes =
                 |name: &'static str| s.metadata().get_bin(name).and_then(|v| v.to_bytes().ok());
@@ -66,37 +76,17 @@ impl tonic::service::Interceptor for Bearer {
     }
 }
 pub type Connection = InterceptedService<Channel, Bearer>;
-async fn connect(endpoint: Endpoint, token: Option<String>) -> Result<Connection> {
+fn bearer(token: Option<String>) -> Result<Bearer> {
     let mut token: Option<tonic::metadata::AsciiMetadataValue> = token
         .map(|t| format!("Bearer {t}").parse().map_err(|_| Error::Invalid))
         .transpose()?;
     if let Some(v) = token.as_mut() {
         v.set_sensitive(true);
     }
-    Ok(InterceptedService::new(
-        endpoint.connect().await.map_err(|_| Error::Connection)?,
-        Bearer(token),
-    ))
+    Ok(Bearer(token))
 }
 fn endpoint(s: impl Into<String>) -> Result<Endpoint> {
     Endpoint::from_shared(s.into()).map_err(|_| Error::Invalid)
-}
-#[derive(Clone)]
-pub struct RemoteClient(ControlServiceClient<Connection>);
-impl RemoteClient {
-    pub async fn connect(addr: impl Into<String>) -> Result<Self> {
-        Self::with_endpoint(endpoint(addr)?, None).await
-    }
-    pub async fn with_endpoint(ep: Endpoint, token: Option<String>) -> Result<Self> {
-        Ok(Self(
-            ControlServiceClient::new(connect(ep, token).await?)
-                .max_decoding_message_size(takt_proto::OUTPUT)
-                .max_encoding_message_size(takt_proto::INPUT),
-        ))
-    }
-    pub fn control(&self) -> ControlServiceClient<Connection> {
-        self.0.clone()
-    }
 }
 pub struct EmbeddedEngine {
     local: Engine,
@@ -106,6 +96,9 @@ pub struct EmbeddedEngine {
 impl EmbeddedEngine {
     pub fn builder() -> Builder {
         Builder::default()
+    }
+    fn routed(&self) -> &Engine {
+        &self.local
     }
     pub fn control(&self) -> &Engine {
         &self.local
@@ -137,7 +130,7 @@ macro_rules! api {
                 policy: SchedulePolicy,
             ) -> Result<wire::MutationReceipt> {
                 Ok(self
-                    .control()
+                    .routed()
                     .put_policy(Request::new(wire::PutPolicyRequest {
                         policy: Some(policy),
                         shard_id: 1,
@@ -156,7 +149,7 @@ macro_rules! api {
                 mode: wire::UpdateMode,
             ) -> Result<wire::MutationReceipt> {
                 Ok(self
-                    .control()
+                    .routed()
                     .upsert_monitor(Request::new(wire::UpsertMonitorRequest {
                         spec: Some(spec),
                         expected_revision,
@@ -167,14 +160,14 @@ macro_rules! api {
             }
             pub async fn submit_job(&self, spec: JobSpec) -> Result<wire::MutationReceipt> {
                 Ok(self
-                    .control()
+                    .routed()
                     .submit_job(Request::new(wire::SubmitJobRequest { spec: Some(spec) }))
                     .await?
                     .into_inner())
             }
             pub async fn cancel_job(&self, id: impl Into<String>) -> Result<wire::MutationReceipt> {
                 Ok(self
-                    .control()
+                    .routed()
                     .cancel_job(Request::new(wire::CancelJobRequest {
                         id: id.into(),
                         ..Default::default()
@@ -184,7 +177,7 @@ macro_rules! api {
             }
             pub async fn job(&self, id: impl Into<String>) -> Result<wire::JobView> {
                 Ok(self
-                    .control()
+                    .routed()
                     .get_job(Request::new(wire::GetJobRequest {
                         id: id.into(),
                         ..Default::default()

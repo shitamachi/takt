@@ -2,6 +2,7 @@
 //! for disk and no state lock is shared with RPC, metrics or readiness readers.
 #![forbid(unsafe_code)]
 mod control;
+pub mod ha;
 mod hub;
 mod metrics;
 mod rpc;

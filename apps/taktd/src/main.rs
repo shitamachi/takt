@@ -21,6 +21,7 @@ struct Settings {
     tls_cert: Option<String>,
     tls_key: Option<String>,
     tls_ca: Option<String>,
+    cluster: Option<takt_cluster::ha::ClusterConfig>,
     pools: BTreeMap<String, ResourcePoolPolicy>,
 }
 fn settings() -> Result<(Settings, bool)> {
@@ -70,12 +71,18 @@ async fn run() -> Result<()> {
     let grpc = s.grpc_addr.unwrap_or(([127, 0, 0, 1], 7233).into());
     let http = s.http_addr.unwrap_or(([127, 0, 0, 1], 7234).into());
     let mut server = Server::builder();
+    let mut peer_tls = None;
     match (s.tls_cert, s.tls_key, s.tls_ca) {
         (Some(cert), Some(key), Some(ca)) => {
             let read = |p: String| fs::read(p).map_err(|_| "cannot read TLS files");
-            let tls = ServerTlsConfig::new()
-                .identity(Identity::from_pem(read(cert)?, read(key)?))
-                .client_ca_root(Certificate::from_pem(read(ca)?));
+            let identity = Identity::from_pem(read(cert)?, read(key)?);
+            let ca = Certificate::from_pem(read(ca)?);
+            peer_tls = Some(
+                tonic::transport::ClientTlsConfig::new()
+                    .identity(identity.clone())
+                    .ca_certificate(ca.clone()),
+            );
+            let tls = ServerTlsConfig::new().identity(identity).client_ca_root(ca);
             server = server
                 .tls_config(tls)
                 .map_err(|_| "invalid TLS configuration")?;
@@ -112,9 +119,12 @@ async fn run() -> Result<()> {
     let http = TcpListener::bind(http)
         .await
         .map_err(|_| "HTTP bind failed")?;
-    let engine = Engine::open(cfg)
-        .await
-        .map_err(|_| "engine startup failed")?;
+    let engine = if let Some(cluster) = s.cluster {
+        Engine::open_ha(cfg, cluster, peer_tls).await
+    } else {
+        Engine::open(cfg).await
+    }
+    .map_err(|_| "engine startup failed")?;
     println!(
         "grpc={} http={}",
         grpc.local_addr().map_err(|_| "gRPC address")?,
@@ -124,6 +134,7 @@ async fn run() -> Result<()> {
     let result = tokio::select! {
         _ = async {
             signal().await;
+            engine.transfer_before_drain().await;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), engine.drain()).await;
         } => Ok(()),
         _ = server.add_routes(routes).serve_with_incoming(TcpListenerStream::new(grpc))=>Err("gRPC stopped"),

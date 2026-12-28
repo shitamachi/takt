@@ -14,16 +14,18 @@ import (
 )
 
 type Config struct {
+	Seeds                              []string
 	Address, ControlToken, WorkerToken string
 	TLS                                *tls.Config
 	AllowInsecure                      bool
 }
 type Client struct {
 	v1.ControlServiceClient
-	conn *grpc.ClientConn
+	conn   *grpc.ClientConn
+	routes *routes
 }
 
-func NewClient(c Config) (*Client, error) {
+func dial(c Config) (*grpc.ClientConn, error) {
 	var cred credentials.TransportCredentials
 	if c.TLS != nil {
 		cred = credentials.NewTLS(c.TLS)
@@ -36,7 +38,7 @@ func NewClient(c Config) (*Client, error) {
 	}
 	conn, err := grpc.NewClient(c.Address, grpc.WithTransportCredentials(cred), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(8<<20), grpc.MaxCallSendMsgSize(512<<10)), grpc.WithChainUnaryInterceptor(intercept, func(ctx context.Context, m string, req, resp any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, o ...grpc.CallOption) error {
 		token := c.WorkerToken
-		if strings.HasPrefix(m, "/takt.v1.ControlService/") {
+		if strings.HasPrefix(m, "/takt.v1.ControlService/") || (strings.HasPrefix(m, "/takt.v1.ClusterService/") && c.ControlToken != "") {
 			token = c.ControlToken
 		}
 		return invoke(authorize(ctx, token), m, req, resp, cc, o...)
@@ -46,7 +48,7 @@ func NewClient(c Config) (*Client, error) {
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	return &Client{v1.NewControlServiceClient(conn), conn}, nil
+	return conn, nil
 }
 func authorize(ctx context.Context, t string) context.Context {
 	if t == "" {
@@ -54,8 +56,10 @@ func authorize(ctx context.Context, t string) context.Context {
 	}
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+t)
 }
-func (c *Client) Close() error                    { return c.conn.Close() }
-func (c *Client) Pools() v1.GovernorServiceClient { return v1.NewGovernorServiceClient(c.conn) }
+func (c *Client) Close() error { return c.routes.close() }
+func (c *Client) Pools() v1.GovernorServiceClient {
+	return v1.NewGovernorServiceClient(c.routes.current())
+}
 func (c *Client) Submit(ctx context.Context, j Job) (*v1.MutationReceipt, error) {
 	return c.SubmitJob(ctx, &v1.SubmitJobRequest{Spec: j.JobSpec})
 }

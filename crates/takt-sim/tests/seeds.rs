@@ -98,81 +98,7 @@ impl Node {
         let m = s.metrics().load();
         assert_eq!(m.index, self.ack);
         assert_eq!(*m, *replay.metrics().load());
-        let mut owners = HashSet::new();
-        let mut due = Vec::new();
-        let mut occupancy = 0;
-        let mut failures = 0;
-        let mut terminals = 0;
-        for j in s.jobs() {
-            if j.unfinished() {
-                occupancy += 1;
-            }
-            if j.owns_key()
-                && let Some(k) = &j.exclusive_key
-            {
-                assert!(owners.insert(k));
-                assert_eq!(s.owner(k), Some(j.id));
-            }
-            if let JobState::Scheduled { due_at } = j.state {
-                due.push(due_at);
-            }
-            if j.held_failure() {
-                failures += 1;
-            }
-            if matches!(
-                j.state,
-                JobState::Terminal {
-                    hold: RetentionHold::UntilTerminalAck,
-                    ..
-                }
-            ) {
-                terminals += 1;
-            }
-        }
-        for mon in s.monitors() {
-            occupancy += mon.leases();
-            due.extend(mon.next_due);
-        }
-        assert_eq!(m.held_failures, failures);
-        assert_eq!(m.held_terminals, terminals);
-        assert_eq!(m.unfinished, occupancy);
-        assert_eq!(m.budget_occupancy[0], occupancy);
-        assert_eq!(m.budget_occupancy[1..], [0; 63]);
-        for status in [
-            MonitorStatus::Enabled,
-            MonitorStatus::Paused,
-            MonitorStatus::Deleted,
-        ] {
-            assert_eq!(
-                m.monitors_by_status
-                    .get(&status)
-                    .copied()
-                    .unwrap_or_default(),
-                s.monitors().filter(|v| v.status == status).count()
-            );
-        }
-        for i in 0..16 {
-            assert_eq!(
-                m.monitors_by_kind_condition.get(KindId(0), i),
-                s.monitors().filter(|v| v.condition == i).count()
-            );
-        }
-        use JobPhase::*;
-        for phase in [
-            Scheduled, Running, Cancelling, Succeeded, Skipped, Failed, Cancelled,
-        ] {
-            assert_eq!(
-                m.jobs_by_phase.get(&phase).copied().unwrap_or_default(),
-                s.jobs().filter(|v| v.phase() == phase).count()
-            );
-        }
-        due.retain(|t| *t <= s.now());
-        assert_eq!(m.due_count, due.len());
-        assert_eq!(m.oldest_due_ms, due.into_iter().min());
-        let quota = s.quota("q").cloned().unwrap_or_default();
-        assert_eq!(quota.total, self.spent);
-        assert_eq!(quota.lanes.values().sum::<u64>(), self.spent);
-        assert!(quota.total <= 4 && quota.lanes.values().all(|n| *n <= 2));
+        conservation(s, self.spent);
         assert!(self.gov.usage().iter().all(|p| p.used <= p.limit));
     }
     fn stage(&mut self, commands: impl IntoIterator<Item = Command>) -> StageResult {
@@ -524,3 +450,85 @@ async fn single_node_seeds() {
         coverage.verify();
     }
 }
+
+fn conservation(s: &ShardState, spent: u64) {
+    let m = s.metrics().load();
+    let mut owners = HashSet::new();
+    let mut due = Vec::new();
+    let mut occupancy = 0;
+    let mut failures = 0;
+    let mut terminals = 0;
+    for j in s.jobs() {
+        if j.unfinished() {
+            occupancy += 1;
+        }
+        if j.owns_key()
+            && let Some(k) = &j.exclusive_key
+        {
+            assert!(owners.insert(k));
+            assert_eq!(s.owner(k), Some(j.id));
+        }
+        if let JobState::Scheduled { due_at } = j.state {
+            due.push(due_at);
+        }
+        if j.held_failure() {
+            failures += 1;
+        }
+        if matches!(
+            j.state,
+            JobState::Terminal {
+                hold: RetentionHold::UntilTerminalAck,
+                ..
+            }
+        ) {
+            terminals += 1;
+        }
+    }
+    for mon in s.monitors() {
+        occupancy += mon.leases();
+        due.extend(mon.next_due);
+    }
+    assert_eq!(m.held_failures, failures);
+    assert_eq!(m.held_terminals, terminals);
+    assert_eq!(m.unfinished, occupancy);
+    assert_eq!(m.budget_occupancy[0], occupancy);
+    assert_eq!(m.budget_occupancy[1..], [0; 63]);
+    for status in [
+        MonitorStatus::Enabled,
+        MonitorStatus::Paused,
+        MonitorStatus::Deleted,
+    ] {
+        assert_eq!(
+            m.monitors_by_status
+                .get(&status)
+                .copied()
+                .unwrap_or_default(),
+            s.monitors().filter(|v| v.status == status).count()
+        );
+    }
+    for i in 0..16 {
+        assert_eq!(
+            m.monitors_by_kind_condition.get(KindId(0), i),
+            s.monitors().filter(|v| v.condition == i).count()
+        );
+    }
+    use JobPhase::*;
+    for phase in [
+        Scheduled, Running, Cancelling, Succeeded, Skipped, Failed, Cancelled,
+    ] {
+        assert_eq!(
+            m.jobs_by_phase.get(&phase).copied().unwrap_or_default(),
+            s.jobs().filter(|v| v.phase() == phase).count()
+        );
+    }
+    due.retain(|t| *t <= s.now());
+    assert_eq!(m.due_count, due.len());
+    assert_eq!(m.oldest_due_ms, due.into_iter().min());
+    let quota = s.quota("q").cloned().unwrap_or_default();
+    assert_eq!(quota.total, spent);
+    assert_eq!(quota.lanes.values().sum::<u64>(), spent);
+    assert!(quota.total <= 4 && quota.lanes.values().all(|n| *n <= 2));
+}
+
+#[path = "seeds/ha.rs"]
+mod ha;

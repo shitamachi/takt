@@ -20,3 +20,6 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 sha2 = "0.10"
 zstd-native = "0.5"
 tempfile = "3"
+openraft.workspace = true
+futures-util.workspace = true
+tokio.workspace = true

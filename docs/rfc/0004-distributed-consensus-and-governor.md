@@ -169,3 +169,15 @@ Because Takt has native Raft consensus:
 ### Local timer implementation
 
 Phase 1 uses Tokio's shared timer wheel for exact waiter deadlines in place of a second timer heap. Each waiter subscribes to one blocking pool and its lease lifetime. No periodic sweep runs. A per-pool ordered map permits immediate removal of cancelled waiters, including those in the middle of the queue.
+
+### Phase 2a static membership
+
+Use one static voter map and one explicitly designated bootstrap node.
+There is no metadata group in this phase. Only a fresh designated node
+may initialize the group. Every member must have its own persistent volume.
+The elected term and leader availability determine the topology epoch.
+OpenRaft applies its initial blank before the actor recovers older leases
+in batches of at most 64. This bound preserves the core transaction limit.
+The internal endpoint multiplexes typed RPC methods by cluster and shard.
+Deny non-loopback plaintext peers. Use a dedicated mutual TLS trust root
+for replication, separate from public client credentials.

@@ -195,6 +195,8 @@ struct MonitorCounts {
     deadlines: Deadlines,
 }
 pub struct ShardState {
+    active: std::collections::BTreeSet<Entity>,
+    pub(crate) committed_now: Timestamp,
     pub(crate) definitions: Vec<Option<Box<Definition>>>,
     kind_names: Vec<String>,
     class_names: Vec<String>,
@@ -233,6 +235,8 @@ impl ShardState {
         let mut classes = Map::default();
         classes.insert(String::new(), ClassId(0));
         Ok(Self {
+            active: Default::default(),
+            committed_now: Timestamp(0),
             definitions: Vec::new(),
             kind_names: Vec::new(),
             class_names: vec![String::new()],
@@ -471,7 +475,23 @@ impl ShardState {
             self.deadline(t, n);
         }
     }
+    pub fn active(&self) -> impl ExactSizeIterator<Item = Entity> + '_ {
+        self.active.iter().copied()
+    }
+    pub fn committed_now(&self) -> Timestamp {
+        self.committed_now
+    }
+    pub fn apply_marker(&mut self, term: u64, index: u64) {
+        self.term = term;
+        self.index = index;
+        self.publish();
+    }
     fn put_monitor(&mut self, m: Monitor) {
+        if m.in_flight.is_some() {
+            self.active.insert(Entity::Monitor(m.id));
+        } else if !self.active.is_empty() {
+            self.active.remove(&Entity::Monitor(m.id));
+        }
         let i = *self.ids.entry(m.id).or_insert(self.monitors.len());
         if let Some(old) = self.monitors.get(i).cloned() {
             self.save_monitor(i, &old);
@@ -486,6 +506,13 @@ impl ShardState {
         }
     }
     fn job_stats(&mut self, j: &Job, n: isize, dispatch: bool) {
+        if j.started_at.is_some() {
+            if n > 0 {
+                self.active.insert(Entity::Job(j.id));
+            } else {
+                self.active.remove(&Entity::Job(j.id));
+            }
+        }
         adjust(&mut self.counters.jobs_by_phase, j.phase(), n);
         if j.held_failure() {
             self.counters.held_failures = self.counters.held_failures.saturating_add_signed(n);
@@ -639,6 +666,7 @@ impl ShardState {
     }
     /// Single-owner protocol: apply the next bound batch only after its durable ACK.
     pub fn apply_batch(&mut self, b: &CommittedDelta) {
+        self.committed_now = b.now;
         self.term = b.term;
         self.tick(b.now);
         for c in &b.changes {

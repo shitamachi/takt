@@ -923,3 +923,19 @@ message DrainNodeRequest {
 message RemoveNodeRequest {
   uint64 node_id = 1;
 }
+
+// Private replication protocol. Never expose this service on the public port.
+service RaftInternalService {
+  rpc AppendEntries(RaftEnvelope) returns (RaftEnvelope);
+  rpc Vote(RaftEnvelope) returns (RaftEnvelope);
+  rpc PreVote(RaftEnvelope) returns (RaftEnvelope);
+  rpc TransferLeader(RaftEnvelope) returns (RaftEnvelope);
+  rpc InstallSnapshot(stream RaftEnvelope) returns (RaftEnvelope);
+}
+message RaftEnvelope {
+  string cluster_id = 1;
+  uint32 shard_id = 2;
+  bytes message = 3;
+  uint64 offset = 4;
+  bytes chunk = 5;
+}

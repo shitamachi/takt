@@ -9,6 +9,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+openraft.workspace = true
+serde.workspace = true
+postcard.workspace = true
+futures-executor.workspace = true
+arc-swap.workspace = true
+tokio-util.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 takt-core.workspace = true
 takt-governor.workspace = true
 takt-storage.workspace = true
@@ -22,6 +30,5 @@ prometheus-client.workspace = true
 axum.workspace = true
 subtle.workspace = true
 [dev-dependencies]
-tempfile.workspace = true
 allocation-counter = "0.8"
 tower = {version="0.5",features=["util"]}

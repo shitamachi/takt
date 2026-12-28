@@ -26,13 +26,13 @@ fn field<const N: usize>(b: &[u8], start: usize) -> Result<[u8; N]> {
         .and_then(|s| s.try_into().ok())
         .ok_or(Corrupted)
 }
-fn u32_at(b: &[u8], off: usize) -> Result<u32> {
+pub(crate) fn u32_at(b: &[u8], off: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(field(b, off)?))
 }
-fn u64_at(b: &[u8], off: usize) -> Result<u64> {
+pub(crate) fn u64_at(b: &[u8], off: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(field(b, off)?))
 }
-fn segment(shard: ShardId, index: u64, created: u64) -> Vec<u8> {
+pub(crate) fn segment(shard: ShardId, index: u64, created: u64) -> Vec<u8> {
     let mut h = b"TKSG\x01\x00\x00\x00".to_vec();
     h.extend(shard.0.to_le_bytes());
     let mut suffix = index.to_le_bytes().to_vec();
@@ -82,6 +82,9 @@ fn encode(d: &CommittedDelta, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
     out.resize(start + HEADER, 0);
     postcard::to_io(&(d.term(), EntryRef::Normal(d)), &mut *out).map_err(|_| TooLarge)?;
+    finalize(out, start, d.index())
+}
+pub(crate) fn finalize(out: &mut [u8], start: usize, index: u64) -> Result<()> {
     let body = out.get(start + HEADER..).ok_or(Invalid)?;
     if body.len() > MAX {
         return Err(TooLarge);
@@ -96,7 +99,7 @@ fn encode(d: &CommittedDelta, out: &mut Vec<u8>) -> Result<()> {
     prefix
         .get_mut(8..)
         .ok_or(Invalid)?
-        .copy_from_slice(&d.index().to_le_bytes());
+        .copy_from_slice(&index.to_le_bytes());
     let mut h = out.get_mut(start..start + HEADER).ok_or(Invalid)?;
     use std::io::Write;
     h.write_all(&prefix)?;
@@ -105,11 +108,11 @@ fn encode(d: &CommittedDelta, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn valid_header(h: &[u8]) -> bool {
+pub(crate) fn valid_header(h: &[u8]) -> bool {
     h.starts_with(b"TKFR") && h.get(..16).is_some_and(|b| Ok(crc32c(b)) == u32_at(h, 16))
 }
 // Search across the damaged region too: a corrupted length can swallow later frames.
-fn later_frame(bytes: &[u8]) -> bool {
+pub(crate) fn later_frame(bytes: &[u8]) -> bool {
     bytes.windows(HEADER).enumerate().skip(1).any(|(i, h)| {
         if !valid_header(h) {
             return false;

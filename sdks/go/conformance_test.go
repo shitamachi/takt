@@ -38,7 +38,7 @@ func eventually(t *testing.T, f func() bool) {
 	}
 	t.Fatal("condition timed out")
 }
-func launch(t *testing.T) (*Client, string, string) {
+func daemon(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs("../..")
 	must(t, err)
@@ -51,6 +51,11 @@ func launch(t *testing.T) (*Client, string, string) {
 			t.Fatalf("build failed %v %s", err, out)
 		}
 	}
+	return binary
+}
+func launch(t *testing.T) (*Client, string, string) {
+	t.Helper()
+	binary := daemon(t)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.toml")
 	must(t, os.WriteFile(cfg, []byte(`grpc_addr="127.0.0.1:0"

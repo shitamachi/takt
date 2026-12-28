@@ -12,7 +12,7 @@ pub struct Auth {
     pub control: Option<String>,
     pub worker: Option<String>,
 }
-fn auth(token: Option<String>) -> impl tonic::service::Interceptor + Clone {
+pub(crate) fn auth(token: Option<String>) -> impl tonic::service::Interceptor + Clone {
     let expected = token.map(|s| Arc::new(format!("Bearer {s}")));
     move |r: Request<()>| {
         if let Some(key) = &expected
@@ -37,10 +37,22 @@ impl Engine {
         let governor = governor_service_server::GovernorServiceServer::new(self.clone())
             .max_decoding_message_size(INPUT)
             .max_encoding_message_size(OUTPUT);
-        let worker_auth = auth(keys.worker);
-        Routes::new(InterceptedService::new(control, auth(keys.control)))
+        let cluster = self.cluster.clone();
+        let mut check = auth(keys.worker.clone());
+        let worker_auth = move |r: Request<()>| {
+            use tonic::service::Interceptor;
+            let r = check.call(r)?;
+            if let Some(c) = &cluster
+                && !c.serving()
+            {
+                return Err(c.redirect());
+            }
+            Ok(r)
+        };
+        let routes = Routes::new(InterceptedService::new(control, auth(keys.control.clone())))
             .add_service(InterceptedService::new(worker, worker_auth.clone()))
-            .add_service(InterceptedService::new(governor, worker_auth))
+            .add_service(InterceptedService::new(governor, worker_auth));
+        self.topology_routes(routes, keys)
     }
 }
 type Rpc<T> = Result<Response<T>, Status>;

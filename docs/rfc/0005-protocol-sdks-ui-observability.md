@@ -236,3 +236,14 @@ stream. The aggregate counts a stream once, while the per-kind capacity is the
 number of slots accessible to that kind. No raw labels from worker registration
 are exported. Snapshot stage timings overlap because capture and compression
 run concurrently.
+
+### Phase 2a transport binding
+
+RaftInternalService uses distinct methods for Vote, PreVote, AppendEntries,
+TransferLeader and client-streamed InstallSnapshot. Each envelope carries
+the cluster and shard selectors and a private postcard-encoded OpenRaft
+message. Snapshot chunks use a typed offset and a bounded byte field.
+Public topology and redirect messages carry advertised client addresses.
+Clients retry explicit pre-execution redirects. Ambiguous transport failures
+are retryable only for reads and idempotent submissions. Worker streams
+re-register directly with the elected leader. Resource tickets never migrate.

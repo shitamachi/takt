@@ -39,12 +39,28 @@ impl Engine {
         result
     }
 }
+// Explicit redirects occur before executing the request. Never retry an
+// ambiguous forwarded mutation, and never forward a worker session.
+macro_rules! route {
+    ($engine:ident,$request:ident,$method:ident,$eventual:expr) => {
+        if let Some(cluster) = &$engine.cluster
+            && !$eventual
+        {
+            if !cluster.serving() {
+                let mut request = $request;
+                return cluster.forward(&mut request)?.$method(request).await;
+            }
+            cluster.read_index().await?;
+        }
+    };
+}
 #[tonic::async_trait]
 impl control_service_server::ControlService for Engine {
     async fn put_policy(
         &self,
         request: Request<PutPolicyRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, put_policy, false);
         let r = request.into_inner();
         self.control_rpc("put_policy", move |a| {
             selector(r.shard_id)?;
@@ -59,6 +75,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ListPoliciesRequest>,
     ) -> std::result::Result<Response<ListPoliciesResponse>, Status> {
+        route!(
+            self,
+            request,
+            list_policies,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("list_policies", move |a| {
             let s = &a.port.state;
@@ -80,6 +102,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<UpsertMonitorRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, upsert_monitor, false);
         let r = request.into_inner();
         self.control_rpc("upsert_monitor", move |a| {
             let spec = r.spec.as_ref().ok_or(Invalid)?;
@@ -99,6 +122,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<DeleteMonitorRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, delete_monitor, false);
         let r = request.into_inner();
         self.control_rpc("delete_monitor", move |a| {
             let id = monitor(&r.id)?;
@@ -115,6 +139,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetMonitorRequest>,
     ) -> std::result::Result<Response<MonitorDetail>, Status> {
+        route!(
+            self,
+            request,
+            get_monitor,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_monitor", move |a| {
             let s = &a.port.state;
@@ -127,6 +157,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetMonitorsRequest>,
     ) -> std::result::Result<Response<GetMonitorsResponse>, Status> {
+        route!(
+            self,
+            request,
+            get_monitors,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_monitors", move |a| {
             let s = &a.port.state;
@@ -148,6 +184,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ListMonitorsRequest>,
     ) -> std::result::Result<Response<ListMonitorsResponse>, Status> {
+        route!(
+            self,
+            request,
+            list_monitors,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("list_monitors", move |a| {
             let s = &a.port.state;
@@ -185,6 +227,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<SubmitJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, submit_job, false);
         let r = request.into_inner();
         self.control_rpc("submit_job", move |a| {
             let spec = r.spec.ok_or(Invalid)?;
@@ -200,6 +243,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<CancelJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, cancel_job, false);
         let r = request.into_inner();
         self.control_rpc("cancel_job", move |a| {
             let id = job(&r.id)?;
@@ -213,6 +257,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<AcknowledgeJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, acknowledge_failure, false);
         let r = request.into_inner();
         self.control_rpc("acknowledge_failure", move |a| {
             a.port.command(Command::AcknowledgeFailure(job(&r.id)?))
@@ -223,6 +268,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<AcknowledgeJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        route!(self, request, acknowledge_terminal, false);
         let r = request.into_inner();
         self.control_rpc("acknowledge_terminal", move |a| {
             a.port.command(Command::AcknowledgeTerminal(job(&r.id)?))
@@ -233,6 +279,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ReclaimJobsRequest>,
     ) -> std::result::Result<Response<ReclaimJobsResponse>, Status> {
+        route!(self, request, reclaim_jobs, false);
         let r = request.into_inner();
         self.control_rpc("reclaim_jobs", move |a| {
             selector(r.shard_id)?;
@@ -256,6 +303,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetJobRequest>,
     ) -> std::result::Result<Response<JobView>, Status> {
+        route!(
+            self,
+            request,
+            get_job,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_job", move |a| {
             let s = &a.port.state;
@@ -272,6 +325,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetJobRequest>,
     ) -> std::result::Result<Response<JobInputView>, Status> {
+        route!(
+            self,
+            request,
+            get_job_input,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_job_input", move |a| {
             let s = &a.port.state;
@@ -284,6 +343,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetFailedExclusiveRequest>,
     ) -> std::result::Result<Response<JobInputView>, Status> {
+        route!(
+            self,
+            request,
+            get_failed_exclusive,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_failed_exclusive", move |a| {
             let s = &a.port.state;
@@ -302,6 +367,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ListJobsRequest>,
     ) -> std::result::Result<Response<ListJobsResponse>, Status> {
+        route!(
+            self,
+            request,
+            list_jobs,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("list_jobs", move |a| {
             let s = &a.port.state;
@@ -340,6 +411,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetRequestInput>,
     ) -> std::result::Result<Response<RequestView>, Status> {
+        route!(
+            self,
+            request,
+            get_request,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_request", move |a| {
             let s = &a.port.state;
@@ -357,6 +434,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ListRequestsInput>,
     ) -> std::result::Result<Response<ListRequestsResponse>, Status> {
+        route!(
+            self,
+            request,
+            list_requests,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("list_requests", move |a| {
             let s = &a.port.state;
@@ -395,6 +478,12 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetQuotaUsageRequest>,
     ) -> std::result::Result<Response<GetQuotaUsageResponse>, Status> {
+        route!(
+            self,
+            request,
+            get_quota_usage,
+            request.get_ref().consistency() == Consistency::Eventual
+        );
         let r = request.into_inner();
         self.control_rpc("get_quota_usage", move |a| {
             let s = &a.port.state;
@@ -427,6 +516,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<GetAdmissionBudgetsRequest>,
     ) -> std::result::Result<Response<GetAdmissionBudgetsResponse>, Status> {
+        route!(self, request, get_admission_budgets, false);
         let r = request.into_inner();
         self.control_rpc("get_admission_budgets", move |a| {
             let s = &a.port.state;
@@ -474,6 +564,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<SetDispatchRequest>,
     ) -> std::result::Result<Response<SetDispatchResponse>, Status> {
+        route!(self, request, set_dispatch, false);
         let r = request.into_inner();
         self.control_rpc("set_dispatch", move |a| {
             let s = &a.port.state;
@@ -490,6 +581,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         r: Request<TriggerSnapshotRequest>,
     ) -> std::result::Result<Response<TriggerSnapshotResponse>, Status> {
+        route!(self, r, trigger_snapshot, false);
         let start = std::time::Instant::now();
         let result = async {
             selector(r.into_inner().shard_id)?;

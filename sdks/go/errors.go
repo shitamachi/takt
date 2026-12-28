@@ -52,6 +52,9 @@ func intercept(ctx context.Context, method string, req, reply any, cc *grpc.Clie
 	case codes.AlreadyExists, codes.Aborted:
 		return ErrConflict
 	case codes.FailedPrecondition:
+		if hint := redirect(trailer); hint != nil {
+			return hint
+		}
 		if method == v1.ControlService_SubmitJob_FullMethodName {
 			return ErrOccupied
 		}

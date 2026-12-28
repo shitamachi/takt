@@ -21,10 +21,10 @@ fn pack<T: serde::Serialize>(v: &T) -> Result<Vec<u8>> {
     postcard::to_stdvec(v).map_err(|_| TooLarge)
 }
 
-struct Sink<F> {
-    file: F,
-    hash: Sha256,
-    len: u64,
+pub(crate) struct Sink<F> {
+    pub(crate) file: F,
+    pub(crate) hash: Sha256,
+    pub(crate) len: u64,
 }
 impl<F: WalFile> Write for Sink<F> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -46,7 +46,7 @@ pub enum SnapshotProgress {
     Publishing,
     Published(u64),
 }
-enum Part {
+pub(crate) enum Part {
     Chunk(SnapshotChunk),
     End,
 }
@@ -189,47 +189,8 @@ fn write<D: WalIo>(
     let mut file = s.disk.open_or_create(&tmp)?;
     file.truncate(0)?;
     let start = std::time::Instant::now();
-    let mut enc = zstd_native::Encoder::new(
-        Sink {
-            file,
-            hash: Sha256::new(),
-            len: 0,
-        },
-        3,
-    );
-    let mut hash = Sha256::new();
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend(h.shard.0.to_le_bytes());
-    bytes.extend(h.term.to_le_bytes());
-    bytes.extend(h.index.to_le_bytes());
-    bytes.extend(0u32.to_le_bytes()); // empty standalone membership
-    let header = pack(&h)?;
-    bytes.extend((header.len() as u32).to_le_bytes());
-    bytes.extend(header);
-    hash.update(&bytes);
-    enc.write_all(&bytes)?;
-    let mut remaining = h.records;
-    while let Part::Chunk(chunk) = rx.recv().map_err(|_| Interrupted)? {
-        remaining = remaining.checked_sub(chunk.len()).ok_or(Interrupted)?;
-        bytes.clear();
-        postcard::to_io(&chunk, &mut bytes).map_err(|_| TooLarge)?;
-        if bytes.len() > LIMIT {
-            return Err(TooLarge);
-        }
-        let size = (bytes.len() as u32).to_le_bytes();
-        hash.update(size);
-        hash.update(&bytes);
-        enc.write_all(&size)?;
-        enc.write_all(&bytes)?;
-    }
-    if remaining != 0 {
-        return Err(Interrupted);
-    }
-    hash.update([0; 4]);
-    enc.write_all(&[0; 4])?;
-    let plain = hash.finalize();
-    enc.write_all(&plain)?;
-    let mut sink = enc.finish()?;
+    let (mut sink, plain) = compress(file, &h, || rx.recv().map_err(|_| Interrupted), &[])?;
+
     s.compress_ns
         .store(start.elapsed().as_nanos() as u64, Ordering::Release);
     let publish = std::time::Instant::now();
@@ -325,29 +286,46 @@ pub(crate) fn recover<D: WalIo>(s: &Shared<D>) -> Result<ShardState> {
         .disk
         .open(&dir.join(name(term, index)))
         .map_err(|_| Corrupted)?;
+    restore(&file, s.shard, term, index, (len, compressed, plain), &[])
+}
+pub(crate) fn restore(
+    file: &impl WalFile,
+    shard: ShardId,
+    term: u64,
+    index: u64,
+    checks: (u64, [u8; 32], [u8; 32]),
+    membership: &[u8],
+) -> Result<ShardState> {
+    let (len, compressed, plain) = checks;
     if file.len()? != len {
         return Err(Corrupted);
     }
     let mut dec = zstd_native::Decoder::new(HashingReader {
-        inner: Reader(&file, 0),
+        inner: Reader(file, 0),
         hash: Sha256::new(),
     });
     let prefix = take::<30>(&mut dec)?;
     let mut p = prefix.as_slice();
     if take::<6>(&mut p)? != *MAGIC
-        || u32::from_le_bytes(take(&mut p)?) != s.shard.0
+        || u32::from_le_bytes(take(&mut p)?) != shard.0
         || u64::from_le_bytes(take(&mut p)?) != term
         || u64::from_le_bytes(take(&mut p)?) != index
-        || take::<4>(&mut p)? != [0; 4]
+        || u32::from_le_bytes(take(&mut p)?) as usize != membership.len()
     {
         return Err(Corrupted);
     }
     let mut hash = Sha256::new();
     hash.update(prefix);
+    let mut actual = vec![0; membership.len()];
+    dec.read_exact(&mut actual)?;
+    if actual != membership {
+        return Err(Corrupted);
+    }
+    hash.update(actual);
     let mut b = Vec::new();
     block(&mut dec, &mut hash, &mut b)?;
     let h: CutHeader = decode(&b)?;
-    if h.shard != s.shard || h.index != index || h.term != term {
+    if h.shard != shard || h.index != index || h.term != term {
         return Err(Corrupted);
     }
     let count = h.monitors;
@@ -374,4 +352,54 @@ pub(crate) fn recover<D: WalIo>(s: &Shared<D>) -> Result<ShardState> {
         return Err(Corrupted);
     }
     Ok(state)
+}
+
+pub(crate) fn compress<F: WalFile>(
+    file: F,
+    h: &CutHeader,
+    mut next: impl FnMut() -> Result<Part>,
+    membership: &[u8],
+) -> Result<(Sink<F>, [u8; 32])> {
+    let mut enc = zstd_native::Encoder::new(
+        Sink {
+            file,
+            hash: Sha256::new(),
+            len: 0,
+        },
+        3,
+    );
+    let mut hash = Sha256::new();
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend(h.shard.0.to_le_bytes());
+    bytes.extend(h.term.to_le_bytes());
+    bytes.extend(h.index.to_le_bytes());
+    bytes.extend((membership.len() as u32).to_le_bytes());
+    bytes.extend(membership);
+    let header = pack(h)?;
+    bytes.extend((header.len() as u32).to_le_bytes());
+    bytes.extend(header);
+    hash.update(&bytes);
+    enc.write_all(&bytes)?;
+    let mut remaining = h.records;
+    while let Part::Chunk(chunk) = next()? {
+        remaining = remaining.checked_sub(chunk.len()).ok_or(Interrupted)?;
+        bytes.clear();
+        postcard::to_io(&chunk, &mut bytes).map_err(|_| TooLarge)?;
+        if bytes.len() > LIMIT {
+            return Err(TooLarge);
+        }
+        let size = (bytes.len() as u32).to_le_bytes();
+        hash.update(size);
+        hash.update(&bytes);
+        enc.write_all(&size)?;
+        enc.write_all(&bytes)?;
+    }
+    if remaining != 0 {
+        return Err(Interrupted);
+    }
+    hash.update([0; 4]);
+    enc.write_all(&[0; 4])?;
+    let plain = hash.finalize();
+    enc.write_all(&plain)?;
+    Ok((enc.finish()?, plain.into()))
 }

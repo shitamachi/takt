@@ -209,6 +209,7 @@ impl Restore {
         s.term = header.term;
         s.index = header.index;
         s.now = header.now;
+        s.committed_now = header.now;
         s.reserve_monitors(header.monitors.min(1_000_000));
         Ok(Self(s))
     }

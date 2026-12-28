@@ -8055,6 +8055,82 @@ func (x *RemoveNodeRequest) GetNodeId() uint64 {
 	return 0
 }
 
+type RaftEnvelope struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ClusterId     string                 `protobuf:"bytes,1,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	ShardId       uint32                 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Message       []byte                 `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	Offset        uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	Chunk         []byte                 `protobuf:"bytes,5,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RaftEnvelope) Reset() {
+	*x = RaftEnvelope{}
+	mi := &file_takt_v1_takt_proto_msgTypes[108]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RaftEnvelope) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RaftEnvelope) ProtoMessage() {}
+
+func (x *RaftEnvelope) ProtoReflect() protoreflect.Message {
+	mi := &file_takt_v1_takt_proto_msgTypes[108]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RaftEnvelope.ProtoReflect.Descriptor instead.
+func (*RaftEnvelope) Descriptor() ([]byte, []int) {
+	return file_takt_v1_takt_proto_rawDescGZIP(), []int{108}
+}
+
+func (x *RaftEnvelope) GetClusterId() string {
+	if x != nil {
+		return x.ClusterId
+	}
+	return ""
+}
+
+func (x *RaftEnvelope) GetShardId() uint32 {
+	if x != nil {
+		return x.ShardId
+	}
+	return 0
+}
+
+func (x *RaftEnvelope) GetMessage() []byte {
+	if x != nil {
+		return x.Message
+	}
+	return nil
+}
+
+func (x *RaftEnvelope) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *RaftEnvelope) GetChunk() []byte {
+	if x != nil {
+		return x.Chunk
+	}
+	return nil
+}
+
 var File_takt_v1_takt_proto protoreflect.FileDescriptor
 
 const file_takt_v1_takt_proto_rawDesc = "" +
@@ -8643,7 +8719,14 @@ const file_takt_v1_takt_proto_rawDesc = "" +
 	"\x10DrainNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\x04R\x06nodeId\",\n" +
 	"\x11RemoveNodeRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\x04R\x06nodeId*\x87\x01\n" +
+	"\anode_id\x18\x01 \x01(\x04R\x06nodeId\"\x90\x01\n" +
+	"\fRaftEnvelope\x12\x1d\n" +
+	"\n" +
+	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12\x19\n" +
+	"\bshard_id\x18\x02 \x01(\rR\ashardId\x12\x18\n" +
+	"\amessage\x18\x03 \x01(\fR\amessage\x12\x16\n" +
+	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12\x14\n" +
+	"\x05chunk\x18\x05 \x01(\fR\x05chunk*\x87\x01\n" +
 	"\x0eAdmissionCause\x12\x1f\n" +
 	"\x1bADMISSION_CAUSE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15ADMISSION_CAUSE_QUOTA\x10\x01\x12\x1c\n" +
@@ -8768,7 +8851,13 @@ const file_takt_v1_takt_proto_rawDesc = "" +
 	"\aAddNode\x12\x17.takt.v1.AddNodeRequest\x1a\x18.takt.v1.ClusterTopology\x12@\n" +
 	"\tDrainNode\x12\x19.takt.v1.DrainNodeRequest\x1a\x18.takt.v1.ClusterTopology\x12B\n" +
 	"\n" +
-	"RemoveNode\x12\x1a.takt.v1.RemoveNodeRequest\x1a\x18.takt.v1.ClusterTopologyB7Z5github.com/shitamachi/takt/sdks/go/gen/takt/v1;taktv1b\x06proto3"
+	"RemoveNode\x12\x1a.takt.v1.RemoveNodeRequest\x1a\x18.takt.v1.ClusterTopology2\xc6\x02\n" +
+	"\x13RaftInternalService\x12=\n" +
+	"\rAppendEntries\x12\x15.takt.v1.RaftEnvelope\x1a\x15.takt.v1.RaftEnvelope\x124\n" +
+	"\x04Vote\x12\x15.takt.v1.RaftEnvelope\x1a\x15.takt.v1.RaftEnvelope\x127\n" +
+	"\aPreVote\x12\x15.takt.v1.RaftEnvelope\x1a\x15.takt.v1.RaftEnvelope\x12>\n" +
+	"\x0eTransferLeader\x12\x15.takt.v1.RaftEnvelope\x1a\x15.takt.v1.RaftEnvelope\x12A\n" +
+	"\x0fInstallSnapshot\x12\x15.takt.v1.RaftEnvelope\x1a\x15.takt.v1.RaftEnvelope(\x01B7Z5github.com/shitamachi/takt/sdks/go/gen/takt/v1;taktv1b\x06proto3"
 
 var (
 	file_takt_v1_takt_proto_rawDescOnce sync.Once
@@ -8783,7 +8872,7 @@ func file_takt_v1_takt_proto_rawDescGZIP() []byte {
 }
 
 var file_takt_v1_takt_proto_enumTypes = make([]protoimpl.EnumInfo, 16)
-var file_takt_v1_takt_proto_msgTypes = make([]protoimpl.MessageInfo, 110)
+var file_takt_v1_takt_proto_msgTypes = make([]protoimpl.MessageInfo, 111)
 var file_takt_v1_takt_proto_goTypes = []any{
 	(AdmissionCause)(0),                 // 0: takt.v1.AdmissionCause
 	(Consistency)(0),                    // 1: takt.v1.Consistency
@@ -8909,8 +8998,9 @@ var file_takt_v1_takt_proto_goTypes = []any{
 	(*AddNodeRequest)(nil),              // 121: takt.v1.AddNodeRequest
 	(*DrainNodeRequest)(nil),            // 122: takt.v1.DrainNodeRequest
 	(*RemoveNodeRequest)(nil),           // 123: takt.v1.RemoveNodeRequest
-	nil,                                 // 124: takt.v1.QuotaPoolUsage.LanesEntry
-	nil,                                 // 125: takt.v1.WorkerRegister.LabelsEntry
+	(*RaftEnvelope)(nil),                // 124: takt.v1.RaftEnvelope
+	nil,                                 // 125: takt.v1.QuotaPoolUsage.LanesEntry
+	nil,                                 // 126: takt.v1.WorkerRegister.LabelsEntry
 }
 var file_takt_v1_takt_proto_depIdxs = []int32{
 	0,   // 0: takt.v1.AdmissionHint.cause:type_name -> takt.v1.AdmissionCause
@@ -8981,7 +9071,7 @@ var file_takt_v1_takt_proto_depIdxs = []int32{
 	19,  // 65: takt.v1.ListRequestsResponse.position:type_name -> takt.v1.LogPosition
 	47,  // 66: takt.v1.ListRequestsResponse.requests:type_name -> takt.v1.RequestView
 	1,   // 67: takt.v1.GetQuotaUsageRequest.consistency:type_name -> takt.v1.Consistency
-	124, // 68: takt.v1.QuotaPoolUsage.lanes:type_name -> takt.v1.QuotaPoolUsage.LanesEntry
+	125, // 68: takt.v1.QuotaPoolUsage.lanes:type_name -> takt.v1.QuotaPoolUsage.LanesEntry
 	19,  // 69: takt.v1.GetQuotaUsageResponse.position:type_name -> takt.v1.LogPosition
 	73,  // 70: takt.v1.GetQuotaUsageResponse.pools:type_name -> takt.v1.QuotaPoolUsage
 	19,  // 71: takt.v1.GetAdmissionBudgetsResponse.position:type_name -> takt.v1.LogPosition
@@ -8998,7 +9088,7 @@ var file_takt_v1_takt_proto_depIdxs = []int32{
 	91,  // 82: takt.v1.EngineFrame.cancel:type_name -> takt.v1.EngineCancel
 	93,  // 83: takt.v1.EngineFrame.complete_ack:type_name -> takt.v1.EngineCompleteAck
 	87,  // 84: takt.v1.EngineFrame.heartbeat_ack:type_name -> takt.v1.EngineHeartbeatAck
-	125, // 85: takt.v1.WorkerRegister.labels:type_name -> takt.v1.WorkerRegister.LabelsEntry
+	126, // 85: takt.v1.WorkerRegister.labels:type_name -> takt.v1.WorkerRegister.LabelsEntry
 	18,  // 86: takt.v1.EngineDispatch.fencing_token:type_name -> takt.v1.FencingToken
 	12,  // 87: takt.v1.EngineDispatch.entity_kind:type_name -> takt.v1.EntityKind
 	18,  // 88: takt.v1.WorkerComplete.fencing_token:type_name -> takt.v1.FencingToken
@@ -9063,42 +9153,52 @@ var file_takt_v1_takt_proto_depIdxs = []int32{
 	121, // 147: takt.v1.ClusterService.AddNode:input_type -> takt.v1.AddNodeRequest
 	122, // 148: takt.v1.ClusterService.DrainNode:input_type -> takt.v1.DrainNodeRequest
 	123, // 149: takt.v1.ClusterService.RemoveNode:input_type -> takt.v1.RemoveNodeRequest
-	48,  // 150: takt.v1.ControlService.PutPolicy:output_type -> takt.v1.MutationReceipt
-	51,  // 151: takt.v1.ControlService.ListPolicies:output_type -> takt.v1.ListPoliciesResponse
-	48,  // 152: takt.v1.ControlService.UpsertMonitor:output_type -> takt.v1.MutationReceipt
-	48,  // 153: takt.v1.ControlService.DeleteMonitor:output_type -> takt.v1.MutationReceipt
-	41,  // 154: takt.v1.ControlService.GetMonitor:output_type -> takt.v1.MonitorDetail
-	56,  // 155: takt.v1.ControlService.GetMonitors:output_type -> takt.v1.GetMonitorsResponse
-	58,  // 156: takt.v1.ControlService.ListMonitors:output_type -> takt.v1.ListMonitorsResponse
-	48,  // 157: takt.v1.ControlService.SubmitJob:output_type -> takt.v1.MutationReceipt
-	48,  // 158: takt.v1.ControlService.CancelJob:output_type -> takt.v1.MutationReceipt
-	48,  // 159: takt.v1.ControlService.AcknowledgeFailure:output_type -> takt.v1.MutationReceipt
-	48,  // 160: takt.v1.ControlService.AcknowledgeTerminal:output_type -> takt.v1.MutationReceipt
-	63,  // 161: takt.v1.ControlService.ReclaimJobs:output_type -> takt.v1.ReclaimJobsResponse
-	65,  // 162: takt.v1.ControlService.GetJob:output_type -> takt.v1.JobView
-	46,  // 163: takt.v1.ControlService.GetJobInput:output_type -> takt.v1.JobInputView
-	46,  // 164: takt.v1.ControlService.GetFailedExclusive:output_type -> takt.v1.JobInputView
-	68,  // 165: takt.v1.ControlService.ListJobs:output_type -> takt.v1.ListJobsResponse
-	47,  // 166: takt.v1.ControlService.GetRequest:output_type -> takt.v1.RequestView
-	71,  // 167: takt.v1.ControlService.ListRequests:output_type -> takt.v1.ListRequestsResponse
-	74,  // 168: takt.v1.ControlService.GetQuotaUsage:output_type -> takt.v1.GetQuotaUsageResponse
-	77,  // 169: takt.v1.ControlService.GetAdmissionBudgets:output_type -> takt.v1.GetAdmissionBudgetsResponse
-	79,  // 170: takt.v1.ControlService.SetDispatch:output_type -> takt.v1.SetDispatchResponse
-	81,  // 171: takt.v1.ControlService.TriggerSnapshot:output_type -> takt.v1.TriggerSnapshotResponse
-	83,  // 172: takt.v1.WorkerService.Session:output_type -> takt.v1.EngineFrame
-	107, // 173: takt.v1.GovernorService.AcquireBatch:output_type -> takt.v1.AcquireBatchResponse
-	16,  // 174: takt.v1.GovernorService.ReleaseResource:output_type -> takt.v1.Empty
-	16,  // 175: takt.v1.GovernorService.ReportCall:output_type -> takt.v1.Empty
-	112, // 176: takt.v1.GovernorService.GetPoolPolicies:output_type -> takt.v1.GetPoolPoliciesResponse
-	115, // 177: takt.v1.GovernorService.GetPoolUsage:output_type -> takt.v1.GetPoolUsageResponse
-	119, // 178: takt.v1.ClusterService.GetTopology:output_type -> takt.v1.ClusterTopology
-	119, // 179: takt.v1.ClusterService.WatchTopology:output_type -> takt.v1.ClusterTopology
-	16,  // 180: takt.v1.ClusterService.TransferLeadership:output_type -> takt.v1.Empty
-	119, // 181: takt.v1.ClusterService.AddNode:output_type -> takt.v1.ClusterTopology
-	119, // 182: takt.v1.ClusterService.DrainNode:output_type -> takt.v1.ClusterTopology
-	119, // 183: takt.v1.ClusterService.RemoveNode:output_type -> takt.v1.ClusterTopology
-	150, // [150:184] is the sub-list for method output_type
-	116, // [116:150] is the sub-list for method input_type
+	124, // 150: takt.v1.RaftInternalService.AppendEntries:input_type -> takt.v1.RaftEnvelope
+	124, // 151: takt.v1.RaftInternalService.Vote:input_type -> takt.v1.RaftEnvelope
+	124, // 152: takt.v1.RaftInternalService.PreVote:input_type -> takt.v1.RaftEnvelope
+	124, // 153: takt.v1.RaftInternalService.TransferLeader:input_type -> takt.v1.RaftEnvelope
+	124, // 154: takt.v1.RaftInternalService.InstallSnapshot:input_type -> takt.v1.RaftEnvelope
+	48,  // 155: takt.v1.ControlService.PutPolicy:output_type -> takt.v1.MutationReceipt
+	51,  // 156: takt.v1.ControlService.ListPolicies:output_type -> takt.v1.ListPoliciesResponse
+	48,  // 157: takt.v1.ControlService.UpsertMonitor:output_type -> takt.v1.MutationReceipt
+	48,  // 158: takt.v1.ControlService.DeleteMonitor:output_type -> takt.v1.MutationReceipt
+	41,  // 159: takt.v1.ControlService.GetMonitor:output_type -> takt.v1.MonitorDetail
+	56,  // 160: takt.v1.ControlService.GetMonitors:output_type -> takt.v1.GetMonitorsResponse
+	58,  // 161: takt.v1.ControlService.ListMonitors:output_type -> takt.v1.ListMonitorsResponse
+	48,  // 162: takt.v1.ControlService.SubmitJob:output_type -> takt.v1.MutationReceipt
+	48,  // 163: takt.v1.ControlService.CancelJob:output_type -> takt.v1.MutationReceipt
+	48,  // 164: takt.v1.ControlService.AcknowledgeFailure:output_type -> takt.v1.MutationReceipt
+	48,  // 165: takt.v1.ControlService.AcknowledgeTerminal:output_type -> takt.v1.MutationReceipt
+	63,  // 166: takt.v1.ControlService.ReclaimJobs:output_type -> takt.v1.ReclaimJobsResponse
+	65,  // 167: takt.v1.ControlService.GetJob:output_type -> takt.v1.JobView
+	46,  // 168: takt.v1.ControlService.GetJobInput:output_type -> takt.v1.JobInputView
+	46,  // 169: takt.v1.ControlService.GetFailedExclusive:output_type -> takt.v1.JobInputView
+	68,  // 170: takt.v1.ControlService.ListJobs:output_type -> takt.v1.ListJobsResponse
+	47,  // 171: takt.v1.ControlService.GetRequest:output_type -> takt.v1.RequestView
+	71,  // 172: takt.v1.ControlService.ListRequests:output_type -> takt.v1.ListRequestsResponse
+	74,  // 173: takt.v1.ControlService.GetQuotaUsage:output_type -> takt.v1.GetQuotaUsageResponse
+	77,  // 174: takt.v1.ControlService.GetAdmissionBudgets:output_type -> takt.v1.GetAdmissionBudgetsResponse
+	79,  // 175: takt.v1.ControlService.SetDispatch:output_type -> takt.v1.SetDispatchResponse
+	81,  // 176: takt.v1.ControlService.TriggerSnapshot:output_type -> takt.v1.TriggerSnapshotResponse
+	83,  // 177: takt.v1.WorkerService.Session:output_type -> takt.v1.EngineFrame
+	107, // 178: takt.v1.GovernorService.AcquireBatch:output_type -> takt.v1.AcquireBatchResponse
+	16,  // 179: takt.v1.GovernorService.ReleaseResource:output_type -> takt.v1.Empty
+	16,  // 180: takt.v1.GovernorService.ReportCall:output_type -> takt.v1.Empty
+	112, // 181: takt.v1.GovernorService.GetPoolPolicies:output_type -> takt.v1.GetPoolPoliciesResponse
+	115, // 182: takt.v1.GovernorService.GetPoolUsage:output_type -> takt.v1.GetPoolUsageResponse
+	119, // 183: takt.v1.ClusterService.GetTopology:output_type -> takt.v1.ClusterTopology
+	119, // 184: takt.v1.ClusterService.WatchTopology:output_type -> takt.v1.ClusterTopology
+	16,  // 185: takt.v1.ClusterService.TransferLeadership:output_type -> takt.v1.Empty
+	119, // 186: takt.v1.ClusterService.AddNode:output_type -> takt.v1.ClusterTopology
+	119, // 187: takt.v1.ClusterService.DrainNode:output_type -> takt.v1.ClusterTopology
+	119, // 188: takt.v1.ClusterService.RemoveNode:output_type -> takt.v1.ClusterTopology
+	124, // 189: takt.v1.RaftInternalService.AppendEntries:output_type -> takt.v1.RaftEnvelope
+	124, // 190: takt.v1.RaftInternalService.Vote:output_type -> takt.v1.RaftEnvelope
+	124, // 191: takt.v1.RaftInternalService.PreVote:output_type -> takt.v1.RaftEnvelope
+	124, // 192: takt.v1.RaftInternalService.TransferLeader:output_type -> takt.v1.RaftEnvelope
+	124, // 193: takt.v1.RaftInternalService.InstallSnapshot:output_type -> takt.v1.RaftEnvelope
+	155, // [155:194] is the sub-list for method output_type
+	116, // [116:155] is the sub-list for method input_type
 	116, // [116:116] is the sub-list for extension type_name
 	116, // [116:116] is the sub-list for extension extendee
 	0,   // [0:116] is the sub-list for field type_name
@@ -9172,9 +9272,9 @@ func file_takt_v1_takt_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_takt_v1_takt_proto_rawDesc), len(file_takt_v1_takt_proto_rawDesc)),
 			NumEnums:      16,
-			NumMessages:   110,
+			NumMessages:   111,
 			NumExtensions: 0,
-			NumServices:   4,
+			NumServices:   5,
 		},
 		GoTypes:           file_takt_v1_takt_proto_goTypes,
 		DependencyIndexes: file_takt_v1_takt_proto_depIdxs,

@@ -14,6 +14,7 @@ macro_rules! redact {
  })*}
 }
 redact!(
+    RaftEnvelope,
     FencingToken,
     WorkPayload,
     EngineDispatch,

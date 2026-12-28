@@ -39,6 +39,8 @@ fn series(r: &mut Registry, name: &str) -> Histograms {
 }
 struct Metrics {
     ready: AtomicBool,
+    joined: AtomicBool,
+    cache: arc_swap::ArcSwapOption<String>,
     registry: Registry,
     gauges: HashMap<&'static str, Gauges>,
     gov: Governor,
@@ -62,13 +64,16 @@ fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
     labels
 }
 impl Probes {
-    pub(crate) fn new(gov: &Governor) -> Self {
+    pub(crate) fn new(gov: &Governor, ha: bool) -> Self {
         let mut registry = Registry::default();
         let mut gauges = HashMap::new();
         for name in [
             "takt_build_info",
             "takt_shard_role",
             "takt_raft_term",
+            "takt_raft_snapshot_installs",
+            "takt_raft_snapshot_index",
+            "takt_raft_purged_index",
             "takt_raft_commit_index",
             "takt_raft_applied_index",
             "takt_wal_bytes_used",
@@ -111,6 +116,8 @@ impl Probes {
         r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
         let probes = Self(Arc::new(Metrics {
             ready: AtomicBool::new(false),
+            joined: AtomicBool::new(true),
+            cache: Default::default(),
             registry,
             gauges,
             gov: gov.clone(),
@@ -128,7 +135,7 @@ impl Probes {
             "takt_build_info",
             vec![
                 ("version", env!("CARGO_PKG_VERSION").into()),
-                ("mode", "standalone".into()),
+                ("mode", if ha { "raft" } else { "standalone" }.into()),
             ],
             1,
         );
@@ -147,7 +154,7 @@ impl Probes {
         self.0.ready.store(v, Ordering::Release);
     }
     pub fn readiness(&self) -> StatusCode {
-        if self.is_ready() {
+        if self.is_ready() && self.0.joined.load(Ordering::Acquire) {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
@@ -174,7 +181,16 @@ impl Probes {
             )
             .with_state(self.clone())
     }
+    pub(crate) fn publish(&self) {
+        self.0.cache.store(Some(Arc::new(self.collect_metrics())));
+    }
     pub fn render(&self) -> String {
+        if let Some(c) = self.0.cache.load_full() {
+            return (*c).clone();
+        }
+        self.collect_metrics()
+    }
+    fn collect_metrics(&self) -> String {
         for u in self.0.gov.usage() {
             let l = vec![("pool", u.name)];
             self.set("takt_governor_pool_used", l.clone(), u.used.into());
@@ -394,3 +410,47 @@ impl ActorGauges {
 
 #[cfg(test)]
 mod tests;
+
+impl Probes {
+    pub(crate) fn raft(&self, m: &openraft::RaftMetrics<takt_storage::raft::Types>, installs: u64) {
+        self.0.joined.store(
+            m.last_applied.is_some() && m.current_leader.is_some(),
+            Ordering::Release,
+        );
+        let role = match m.state {
+            openraft::ServerState::Leader => "leader",
+            openraft::ServerState::Candidate => "candidate",
+            openraft::ServerState::Follower => "follower",
+            _ => "learner",
+        };
+        for name in ["standalone", "leader", "follower", "candidate", "learner"] {
+            self.set(
+                "takt_shard_role",
+                add(shard(), "role", name),
+                u64::from(name == role),
+            );
+        }
+        self.set("takt_raft_term", shard(), m.current_term);
+        self.set(
+            "takt_raft_commit_index",
+            shard(),
+            m.local_committed.map_or(0, |i| i.index),
+        );
+        self.set(
+            "takt_raft_applied_index",
+            shard(),
+            m.last_applied.map_or(0, |i| i.index),
+        );
+        self.set("takt_raft_snapshot_installs", shard(), installs);
+        self.set(
+            "takt_raft_snapshot_index",
+            shard(),
+            m.snapshot.map_or(0, |i| i.index),
+        );
+        self.set(
+            "takt_raft_purged_index",
+            shard(),
+            m.purged.map_or(0, |i| i.index),
+        );
+    }
+}

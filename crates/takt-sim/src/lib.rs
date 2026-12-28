@@ -44,3 +44,65 @@ impl<T> Events<T> {
         Some(e)
     }
 }
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use std::collections::BTreeSet;
+/// Virtual link ticks. Independent directed links have independent random
+/// streams, so scheduling order on another link cannot change this trace.
+pub struct SimNetwork {
+    seed: u64,
+    links: BTreeMap<(u64, u64), StdRng>,
+    blocked: BTreeSet<(u64, u64)>,
+    pub delay: u64,
+    pub jitter: u64,
+    pub loss_per_mille: u16,
+    pub duplicates_per_mille: u16,
+}
+impl SimNetwork {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            links: Default::default(),
+            blocked: Default::default(),
+            delay: 1,
+            jitter: 5,
+            loss_per_mille: 0,
+            duplicates_per_mille: 0,
+        }
+    }
+    pub fn cut(&mut self, from: u64, to: u64) {
+        self.blocked.insert((from, to));
+    }
+    pub fn partition(&mut self, a: u64, b: u64) {
+        self.cut(a, b);
+        self.cut(b, a);
+    }
+    pub fn isolate(&mut self, id: u64, peers: impl IntoIterator<Item = u64>) {
+        for p in peers {
+            if p != id {
+                self.partition(id, p)
+            }
+        }
+    }
+    pub fn heal(&mut self) {
+        self.blocked.clear();
+        self.loss_per_mille = 0;
+        self.duplicates_per_mille = 0;
+    }
+    /// Schedule each copy independently. A later packet can arrive first.
+    pub fn delays(&mut self, src: u64, dst: u64) -> Vec<u64> {
+        if self.blocked.contains(&(src, dst)) {
+            return Vec::new();
+        }
+        let r = self.links.entry((src, dst)).or_insert_with(|| {
+            StdRng::seed_from_u64(self.seed ^ src.rotate_left(37) ^ dst.rotate_left(19))
+        });
+        if r.random_range(0..1000) < self.loss_per_mille {
+            return Vec::new();
+        }
+        let copies = 1 + usize::from(r.random_range(0..1000) < self.duplicates_per_mille);
+        (0..copies)
+            .map(|_| self.delay.saturating_add(r.random_range(0..=self.jitter)))
+            .collect()
+    }
+}

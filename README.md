@@ -6,15 +6,15 @@ Takt is a pure-Rust scheduling engine built for workloads that combine:
 
 - **High-density stateful periodic monitors** (100k–10M+ targets with phase-aligned cadences, completion-driven loops, and declarative outcome-driven state machines — without generating tombstone runs on every tick),
 - **Transactional one-off and fan-out jobs** (atomic page expansion, idempotent request receipts, windowed hierarchical quotas, exclusive admission keys, and bounded checkpoints),
-- **Off-WAL distributed resource governance** (event-driven concurrency pools, token-bucket rate limiters, circuit breakers, and atomic multi-resource invocation grants),
-- **Native distributed high availability and horizontal sharding** (pure-Rust segmented binary WAL + async streaming Zstd snapshots + Multi-Raft consensus via `openraft`, requiring zero external databases or shared-volume storage).
+- **Leader-local resource governance** (event-driven concurrency pools, token-bucket rate limiters, circuit breakers, and atomic multi-resource invocation grants),
+- **Single-shard high availability** with a segmented binary WAL, streaming Zstd snapshots and three OpenRaft voters on independent disks.
 
 ## Engine surfaces
 
 - **Embedded Rust API** (`crates/takt`): Run Takt directly inside any Tokio Rust service with zero network overhead.
-- **Standalone & Distributed Daemon** (`apps/taktd` + `apps/takt-cli`): Single static pure-Rust binary supporting single-node mode and Multi-Raft clusters.
+- **Standalone & Distributed Daemon** (`apps/taktd` + `apps/takt-cli`): Run standalone or with a static Raft voter set.
 - **Official Go SDK** (`sdks/go`): Topology-aware control client, governor client, and credit-based bidirectional gRPC stream worker.
-- **Web Console & Observability** (`ui/` + `observability/`): Modern embedded read/operator console plus static OpenMetrics, Prometheus rules, and Grafana dashboards.
+- **Observability** exposes readiness and OpenMetrics. The operator console and dashboards are planned for Phase 3.
 
 ## Engineering RFC Suite
 
@@ -33,7 +33,7 @@ Authoritative wire contract: [`proto/takt/v1/takt.proto`](proto/takt/v1/takt.pro
 
 ## Status
 
-**Phase 1 is ready for review.** See the [single-node verification report](docs/phase1.md) for SDKs, configuration, conformance tests, simulation and benchmarks. The [Phase 0 record](docs/phase0.md) covers the underlying core and storage. Multi-node consensus, topology-based routing and UI are future [milestones](AGENTS.md).
+**Phase 2a is ready for review.** The [HA report](docs/phase2a.md) covers static membership, direct Worker sessions, automatic failover and reproduction. See the [Phase 1 report](docs/phase1.md) for standalone and embedded operation and the [Phase 0 report](docs/phase0.md) for core and storage. Horizontal sharding and distributed pool ownership remain in Phase 2b.
 
 Run the embedded example with `cargo run --locked -p takt --example embedded`. Start a standalone loopback daemon with `cargo run --locked -p taktd` and inspect it from another terminal with `cargo run --locked -p takt-cli -- inspect`.
 

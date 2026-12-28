@@ -162,6 +162,7 @@ impl GovernorClient {
         Ok(())
     }
 }
+#[derive(Clone)]
 struct Worker {
     handlers: Handlers,
     id: String,
@@ -215,21 +216,35 @@ impl Builder {
 }
 pub struct RemoteWorker {
     worker: Worker,
-    endpoint: Result<Endpoint>,
+    endpoint: Result<Vec<Endpoint>>,
     token: Option<String>,
 }
 impl RemoteWorker {
     pub fn builder(addr: impl Into<String>) -> Self {
         Self {
             worker: Worker::default(),
-            endpoint: endpoint(addr),
+            endpoint: endpoint(addr).map(|ep| vec![ep]),
             token: None,
         }
     }
     pub fn with_endpoint(ep: Endpoint) -> Self {
         Self {
             worker: Worker::default(),
-            endpoint: Ok(ep),
+            endpoint: Ok(vec![ep]),
+            token: None,
+        }
+    }
+    pub fn with_endpoints(endpoints: Vec<Endpoint>) -> Self {
+        Self {
+            worker: Worker::default(),
+            endpoint: Ok(endpoints),
+            token: None,
+        }
+    }
+    pub fn seeds(seeds: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            worker: Worker::default(),
+            endpoint: seeds.into_iter().map(endpoint).collect(),
             token: None,
         }
     }
@@ -238,11 +253,51 @@ impl RemoteWorker {
         self
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
-        let conn = connect(self.endpoint?, self.token).await?;
-        self.worker
-            .start(Transport::Remote(conn), stop)
-            .await?
-            .await
+        let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
+        let mut attempt = 0;
+        loop {
+            let conn = routes.current();
+            if !routes.ha() {
+                return self
+                    .worker
+                    .start(Transport::Remote(conn), stop)
+                    .await?
+                    .await;
+            }
+            let run = async {
+                self.worker
+                    .clone()
+                    .start(Transport::Remote(conn.clone()), stop.clone())
+                    .await?
+                    .await
+            };
+            let result = tokio::select! {
+                r=run=>r,
+                _=routes.watch(conn.clone())=>Err(Error::Interrupted),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(Error::NotLeader { epoch, addr }) => {
+                    routes.accept(epoch, &addr);
+                }
+                Err(
+                    Error::Interrupted
+                    | Error::Connection
+                    | Error::Rpc(
+                        tonic::Code::Unavailable
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Unknown
+                        | tonic::Code::FailedPrecondition,
+                    ),
+                ) => {}
+                Err(e) => return Err(e),
+            }
+            tokio::select! {
+                _=stop.cancelled()=>return Ok(()),
+                _=routes.retry(attempt)=>{}
+            }
+            attempt = attempt.saturating_add(1);
+        }
     }
 }
 macro_rules! registration {

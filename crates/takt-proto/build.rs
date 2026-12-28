@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptors = protox::compile([path], ["../../proto"])?;
     tonic_prost_build::configure()
         .skip_debug([
+            ".takt.v1.RaftEnvelope",
             ".takt.v1.FencingToken",
             ".takt.v1.WorkPayload",
             ".takt.v1.EngineDispatch",

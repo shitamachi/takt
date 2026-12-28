@@ -1,0 +1,514 @@
+use super::*;
+use crate::{
+    WalFile, WalIo,
+    io::{atomic, read_file},
+    wal,
+};
+use openraft::{
+    EntryPayload, RaftLogReader,
+    storage::{IOFlushed, LogState, RaftLogStorage},
+};
+use std::{
+    collections::BTreeMap,
+    io::IoSlice,
+    ops::{Bound, RangeBounds},
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+use takt_core::ShardId;
+use tokio::sync::oneshot;
+
+#[derive(Serialize, Deserialize, Default)]
+struct HardState {
+    identity: [u8; 32],
+    vote: Option<Vote>,
+    committed: Option<Id>,
+    purged: Option<Id>,
+}
+#[derive(Serialize, Deserialize)]
+enum Payload {
+    Normal(Proposal),
+    Membership(Vec<u8>),
+    Blank,
+}
+fn frame(e: Entry) -> io::Result<Vec<u8>> {
+    let p = match e.payload {
+        EntryPayload::Normal(v) => Payload::Normal(v),
+        EntryPayload::Blank => Payload::Blank,
+        EntryPayload::Membership(v) => Payload::Membership(pack(&v)?),
+    };
+    let mut bytes = vec![0; 24];
+    postcard::to_io(&(e.log_id.leader_id.term, p), &mut bytes).map_err(|_| bad())?;
+    wal::finalize(&mut bytes, 0, e.log_id.index).map_err(disk)?;
+    Ok(bytes)
+}
+fn parse(index: u64, b: &[u8]) -> io::Result<Entry> {
+    let (term, p): (u64, Payload) = crate::decode(b).map_err(disk)?;
+    let payload = match p {
+        Payload::Normal(v) => EntryPayload::Normal(v),
+        Payload::Blank => EntryPayload::Blank,
+        Payload::Membership(v) => EntryPayload::Membership(crate::decode(&v).map_err(disk)?),
+    };
+    Ok(Entry {
+        log_id: Id::new(
+            openraft::alias::CommittedLeaderIdOf::<Types>::new(term),
+            index,
+        ),
+        payload,
+    })
+}
+struct Slot {
+    id: Id,
+    first: u64,
+    offset: u64,
+    size: usize,
+}
+struct Journal<D: WalIo> {
+    disk: D,
+    dir: PathBuf,
+    _lock: D::File,
+    hard: HardState,
+    limit: u64,
+    slots: BTreeMap<u64, Slot>,
+    segments: BTreeMap<u64, u64>,
+}
+impl<D: WalIo> Journal<D> {
+    fn open(d: D, root: &Path, identity: &[u8], limit: u64) -> io::Result<Self> {
+        if !(512..=1 << 30).contains(&limit) {
+            return Err(bad());
+        }
+        d.create_dir(root)?;
+        let mut lock = d.open_or_create(&root.join("node.lock"))?;
+        lock.try_lock().map_err(disk)?;
+        let token = encode(&("takt-ha-v1", identity))?;
+        if lock.is_empty()? {
+            lock.write_vectored_all(&[IoSlice::new(&token)])?;
+            lock.sync_data()?;
+            d.sync_dir(root)?;
+        } else if read_file(&lock, 65536).map_err(disk)? != token {
+            return Err(bad());
+        }
+        let dir = root.join("shards/shard-00000001");
+        for path in [
+            root.join("shards"),
+            dir.clone(),
+            dir.join("wal"),
+            dir.join("snapshots"),
+        ] {
+            d.create_dir(&path)?;
+        }
+        use sha2::Digest;
+        let identity: [u8; 32] = sha2::Sha256::digest(&token).into();
+        if d.list_dir(&dir)?.iter().any(|s| s == "shard.meta.pending") {
+            d.remove(&dir.join("shard.meta.pending"))?;
+            d.sync_dir(&dir)?;
+        }
+        let hard = match d.open(&dir.join("shard.meta")) {
+            Ok(f) => checked(&read_file(&f, 65536).map_err(disk)?)?,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && d.list_dir(&dir.join("wal"))?.is_empty()
+                    && d.list_dir(&dir.join("snapshots"))?.is_empty() =>
+            {
+                let state = HardState {
+                    identity,
+                    ..Default::default()
+                };
+                atomic(&d, &dir, "shard.meta", &encode(&state)?).map_err(disk)?;
+                state
+            }
+            Err(e) => return Err(e),
+        };
+        if hard.identity != identity {
+            return Err(bad());
+        }
+        let mut j = Self {
+            disk: d,
+            dir,
+            _lock: lock,
+            hard,
+            limit,
+            slots: BTreeMap::new(),
+            segments: BTreeMap::new(),
+        };
+        j.recover()?;
+        Ok(j)
+    }
+    fn path(&self, first: u64) -> PathBuf {
+        self.dir.join("wal").join(format!("{first:016}.seg"))
+    }
+    fn save(&self) -> io::Result<()> {
+        atomic(&self.disk, &self.dir, "shard.meta", &encode(&self.hard)?).map_err(disk)
+    }
+    fn last(&self) -> Option<Id> {
+        self.slots
+            .last_key_value()
+            .map(|(_, v)| v.id)
+            .or(self.hard.purged)
+    }
+    fn next(&self) -> u64 {
+        self.last().map_or(0, |v| v.index.saturating_add(1))
+    }
+    fn recover(&mut self) -> io::Result<()> {
+        let dir = self.dir.join("wal");
+        let mut files = vec![];
+        for file in self.disk.list_dir(&dir)? {
+            if file.ends_with(".pending") {
+                self.disk.remove(&dir.join(file))?;
+                self.disk.sync_dir(&dir)?;
+                continue;
+            }
+            let first = file
+                .strip_suffix(".seg")
+                .ok_or_else(bad)?
+                .parse::<u64>()
+                .map_err(|_| bad())?;
+            files.push(first);
+        }
+        files.sort_unstable();
+        for (i, &first) in files.iter().enumerate() {
+            let mut f = self.disk.open(&self.path(first))?;
+            let b = read_file(&f, 1 << 30).map_err(disk)?;
+            if b.get(..32)
+                != Some(
+                    wal::segment(ShardId(1), first, wal::u64_at(&b, 24).map_err(disk)?).as_slice(),
+                )
+            {
+                return Err(bad());
+            }
+            let mut at = 32;
+            let mut index = first;
+            while let Some(rest) = b.get(at..).filter(|b| !b.is_empty()) {
+                let Some((size, body)) = valid(rest) else {
+                    if self.hard.committed.is_some_and(|c| index <= c.index)
+                        || i + 1 != files.len()
+                        || rest.len() > (4 << 20) + 24
+                        || wal::later_frame(rest)
+                    {
+                        return Err(bad());
+                    }
+                    f.truncate(at as u64)?;
+                    f.sync_data()?;
+                    break;
+                };
+                if wal::u64_at(rest, 8).map_err(disk)? != index {
+                    return Err(bad());
+                }
+                if self.hard.purged.is_none_or(|v| index > v.index) {
+                    if index != self.next() {
+                        return Err(bad());
+                    }
+                    let id = parse(index, body)?.log_id;
+                    self.slots.insert(
+                        index,
+                        Slot {
+                            id,
+                            first,
+                            offset: at as u64,
+                            size,
+                        },
+                    );
+                }
+                at += size;
+                index = index.checked_add(1).ok_or_else(bad)?;
+            }
+            self.segments.insert(first, at as u64);
+        }
+        if self.hard.committed.is_some_and(|id| {
+            id.index >= self.next() || self.slots.get(&id.index).is_some_and(|s| s.id != id)
+        }) {
+            return Err(bad());
+        }
+        // A crash between durable purge and unlink must never cause the next
+        // entry after a snapshot to be appended across an index gap.
+        if let Some(id) = self.hard.purged {
+            self.cleanup(id)?;
+        }
+        Ok(())
+    }
+    fn append(&mut self, entries: Vec<Entry>) -> io::Result<()> {
+        let mut active: Option<(u64, D::File)> = None;
+        for e in entries {
+            let id = e.log_id;
+            if id.index != self.next() {
+                return Err(bad());
+            }
+            let b = frame(e)?;
+            let size = b.len();
+            let (first, offset) = match self.segments.last_key_value() {
+                Some((&first, &len)) if len + size as u64 <= self.limit && first <= id.index => {
+                    (first, len)
+                }
+                _ => {
+                    if let Some((_, mut f)) = active.take() {
+                        f.sync_data()?;
+                    }
+                    let path = self.path(id.index);
+                    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+                    atomic(
+                        &self.disk,
+                        &self.dir.join("wal"),
+                        name,
+                        &wal::segment(ShardId(1), id.index, 0),
+                    )
+                    .map_err(disk)?;
+                    (id.index, 32)
+                }
+            };
+            if active.is_none() {
+                active = Some((first, self.disk.open(&self.path(first))?));
+            }
+            let (_, f) = active.as_mut().ok_or_else(bad)?;
+            f.write_vectored_all(&[IoSlice::new(&b)])?;
+            self.segments.insert(first, offset + size as u64);
+            self.slots.insert(
+                id.index,
+                Slot {
+                    id,
+                    first,
+                    offset,
+                    size,
+                },
+            );
+        }
+        if let Some((_, mut f)) = active {
+            f.sync_data()?;
+        }
+        Ok(())
+    }
+    fn read(&self, s: &Slot) -> io::Result<Entry> {
+        let f = self.disk.open(&self.path(s.first))?;
+        let mut b = vec![0; s.size];
+        std::io::Read::read_exact(&mut wal::Reader(&f, s.offset), &mut b)?;
+        let (_, body) = valid(&b).ok_or_else(bad)?;
+        if wal::u64_at(&b, 8).map_err(disk)? != s.id.index {
+            return Err(bad());
+        }
+        let e = parse(s.id.index, body)?;
+        if e.log_id != s.id {
+            return Err(bad());
+        }
+        Ok(e)
+    }
+    fn remove(&mut self, first: u64) -> io::Result<()> {
+        self.disk.remove(&self.path(first))?;
+        self.disk.sync_dir(&self.dir.join("wal"))?;
+        self.segments.remove(&first);
+        Ok(())
+    }
+    fn truncate(&mut self, keep: Option<Id>) -> io::Result<()> {
+        let from = keep.map_or(0, |l| l.index.saturating_add(1));
+        if self.hard.committed.is_some_and(|v| v.index >= from) {
+            return Err(bad());
+        }
+        while let Some((&f, _)) = self.segments.last_key_value().filter(|(i, _)| **i >= from) {
+            self.remove(f)?;
+        }
+        if let Some(s) = self.slots.get(&from)
+            && s.first < from
+        {
+            let mut f = self.disk.open(&self.path(s.first))?;
+            f.truncate(s.offset)?;
+            f.sync_data()?;
+            self.segments.insert(s.first, s.offset);
+        }
+        self.slots.split_off(&from);
+        Ok(())
+    }
+    fn purge(&mut self, id: Id) -> io::Result<()> {
+        if self.hard.purged.is_some_and(|v| v.index >= id.index) {
+            return Ok(());
+        }
+        self.hard.purged = Some(id);
+        self.save()?;
+        self.slots = self.slots.split_off(&id.index.saturating_add(1));
+        self.cleanup(id)
+    }
+    fn cleanup(&mut self, id: Id) -> io::Result<()> {
+        let keep = self.slots.first_key_value().map(|(_, s)| s.first);
+        while let Some((&f, _)) = self
+            .segments
+            .first_key_value()
+            .filter(|(i, _)| Some(**i) != keep && **i <= id.index)
+        {
+            self.remove(f)?;
+        }
+        Ok(())
+    }
+}
+fn valid(b: &[u8]) -> Option<(usize, &[u8])> {
+    if !wal::valid_header(b) {
+        return None;
+    }
+    let size = wal::u32_at(b, 4).ok()? as usize;
+    if size > 4 << 20 {
+        return None;
+    }
+    let body = b.get(24..24 + size)?;
+    (crc32c::crc32c(body) == wal::u32_at(b, 20).ok()?).then_some((24 + size, body))
+}
+type Task<D> = Box<dyn FnOnce(&mut Journal<D>) -> bool + Send>;
+#[derive(Clone)]
+pub struct TaktLogStore<D: WalIo>(mpsc::Sender<Task<D>>);
+impl<D: WalIo> TaktLogStore<D> {
+    pub fn open(d: D, root: &Path, identity: &[u8], segment_bytes: u64) -> io::Result<Self> {
+        let mut journal = Journal::open(d, root, identity, segment_bytes)?;
+        let (tx, rx) = mpsc::channel::<Task<D>>();
+        std::thread::Builder::new()
+            .name("takt-raft-wal".into())
+            .spawn(move || {
+                for task in rx {
+                    if !task(&mut journal) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self(tx))
+    }
+    async fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Journal<D>) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Box::new(move |j| {
+                let result = f(j);
+                let ok = result.is_ok();
+                let _ = tx.send(result);
+                ok
+            }))
+            .map_err(|_| bad())?;
+        rx.await.map_err(|_| bad())?
+    }
+}
+impl<D: WalIo> RaftLogReader<Types> for TaktLogStore<D> {
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        self.call(|j| Ok(j.hard.vote)).await
+    }
+    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + fmt::Debug + Send>(
+        &mut self,
+        range: R,
+    ) -> io::Result<Vec<Entry>> {
+        let bounds: (Bound<u64>, Bound<u64>) =
+            (range.start_bound().cloned(), range.end_bound().cloned());
+        self.call(move |j| j.slots.range(bounds).map(|(_, s)| j.read(s)).collect())
+            .await
+    }
+}
+impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
+    type LogReader = Self;
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+    async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
+        self.call(|j| {
+            Ok(LogState {
+                last_purged_log_id: j.hard.purged,
+                last_log_id: j.last(),
+            })
+        })
+        .await
+    }
+    async fn save_vote(&mut self, v: &Vote) -> io::Result<()> {
+        let vote = *v;
+        self.call(move |j| {
+            j.hard.vote = Some(vote);
+            j.save()
+        })
+        .await
+    }
+    async fn save_committed(&mut self, c: Option<Id>) -> io::Result<()> {
+        self.call(move |j| {
+            if j.hard.committed == c {
+                return Ok(());
+            }
+            j.hard.committed = c;
+            j.save()
+        })
+        .await
+    }
+    async fn read_committed(&mut self) -> io::Result<Option<Id>> {
+        self.call(|j| Ok(j.hard.committed)).await
+    }
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = Entry> + Send,
+        I::IntoIter: Send,
+    {
+        let entries = entries.into_iter().collect();
+        self.call(move |j| j.append(entries)).await?;
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+    async fn truncate_after(&mut self, last: Option<Id>) -> io::Result<()> {
+        self.call(move |j| j.truncate(last)).await
+    }
+    async fn purge(&mut self, id: Id) -> io::Result<()> {
+        self.call(move |j| j.purge(id)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::SimDisk;
+
+    fn entry(index: u64, term: u64) -> Entry {
+        Entry {
+            log_id: Id::new(
+                openraft::alias::CommittedLeaderIdOf::<Types>::new(term),
+                index,
+            ),
+            payload: EntryPayload::Blank,
+        }
+    }
+    fn open(d: SimDisk) -> io::Result<Journal<SimDisk>> {
+        Journal::open(d, Path::new("replica"), b"test", 512)
+    }
+    #[test]
+    fn durable_vote_segment_rotation_conflict_and_install_gap() {
+        let d = SimDisk::default();
+        let mut j = open(d.clone()).unwrap();
+        j.hard.vote = Some(Vote::new(4, 1));
+        j.save().unwrap();
+        j.append((0..60).map(|i| entry(i, 3)).collect()).unwrap();
+        assert!(j.segments.len() > 1);
+        j.hard.committed = Some(entry(21, 3).log_id);
+        j.save().unwrap();
+        assert!(j.truncate(Some(entry(20, 3).log_id)).is_err());
+        j.truncate(Some(entry(25, 3).log_id)).unwrap();
+        j.append(vec![entry(26, 4)]).unwrap();
+        j.purge(entry(20, 3).log_id).unwrap();
+        let mut j = open(d.durable_image()).unwrap();
+        assert_eq!(j.slots.len(), 6);
+        assert_eq!(j.last(), Some(entry(26, 4).log_id));
+        assert_eq!(j.hard.vote, Some(Vote::new(4, 1)));
+        // A snapshot can skip the entire local log. Crash after the metadata
+        // barrier, before deleting the now-obsolete segments.
+        j.hard.purged = Some(entry(100, 4).log_id);
+        j.save().unwrap();
+        let mut j = open(j.disk.durable_image()).unwrap();
+        assert!(j.segments.is_empty());
+        j.append(vec![entry(101, 4)]).unwrap();
+        assert_eq!(
+            open(j.disk.durable_image()).unwrap().last(),
+            Some(entry(101, 4).log_id)
+        );
+    }
+    #[test]
+    fn committed_crc_corruption_is_never_a_torn_tail() {
+        let d = SimDisk::default();
+        let mut j = open(d.clone()).unwrap();
+        j.append(vec![entry(0, 0), entry(1, 1)]).unwrap();
+        j.hard.committed = j.last();
+        j.save().unwrap();
+        let img = d.durable_image();
+        img.flip(&j.path(0), j.slots.get(&1).unwrap().offset as usize + 24)
+            .unwrap();
+        assert!(open(img).is_err());
+        let img = d.durable_image();
+        img.flip(&j.dir.join("shard.meta"), 0).unwrap();
+        assert!(open(img).is_err());
+    }
+}

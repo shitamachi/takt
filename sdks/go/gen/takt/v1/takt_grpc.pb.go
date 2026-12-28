@@ -1573,3 +1573,255 @@ var ClusterService_ServiceDesc = grpc.ServiceDesc{
 	},
 	Metadata: "takt/v1/takt.proto",
 }
+
+const (
+	RaftInternalService_AppendEntries_FullMethodName   = "/takt.v1.RaftInternalService/AppendEntries"
+	RaftInternalService_Vote_FullMethodName            = "/takt.v1.RaftInternalService/Vote"
+	RaftInternalService_PreVote_FullMethodName         = "/takt.v1.RaftInternalService/PreVote"
+	RaftInternalService_TransferLeader_FullMethodName  = "/takt.v1.RaftInternalService/TransferLeader"
+	RaftInternalService_InstallSnapshot_FullMethodName = "/takt.v1.RaftInternalService/InstallSnapshot"
+)
+
+// RaftInternalServiceClient is the client API for RaftInternalService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Private replication protocol. Never expose this service on the public port.
+type RaftInternalServiceClient interface {
+	AppendEntries(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	Vote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	PreVote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	TransferLeader(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	InstallSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[RaftEnvelope, RaftEnvelope], error)
+}
+
+type raftInternalServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewRaftInternalServiceClient(cc grpc.ClientConnInterface) RaftInternalServiceClient {
+	return &raftInternalServiceClient{cc}
+}
+
+func (c *raftInternalServiceClient) AppendEntries(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_AppendEntries_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) Vote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_Vote_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) PreVote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_PreVote_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) TransferLeader(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_TransferLeader_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) InstallSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[RaftEnvelope, RaftEnvelope], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RaftInternalService_ServiceDesc.Streams[0], RaftInternalService_InstallSnapshot_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[RaftEnvelope, RaftEnvelope]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RaftInternalService_InstallSnapshotClient = grpc.ClientStreamingClient[RaftEnvelope, RaftEnvelope]
+
+// RaftInternalServiceServer is the server API for RaftInternalService service.
+// All implementations must embed UnimplementedRaftInternalServiceServer
+// for forward compatibility.
+//
+// Private replication protocol. Never expose this service on the public port.
+type RaftInternalServiceServer interface {
+	AppendEntries(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	Vote(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	PreVote(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	TransferLeader(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	InstallSnapshot(grpc.ClientStreamingServer[RaftEnvelope, RaftEnvelope]) error
+	mustEmbedUnimplementedRaftInternalServiceServer()
+}
+
+// UnimplementedRaftInternalServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedRaftInternalServiceServer struct{}
+
+func (UnimplementedRaftInternalServiceServer) AppendEntries(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method AppendEntries not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) Vote(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method Vote not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) PreVote(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreVote not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) TransferLeader(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method TransferLeader not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) InstallSnapshot(grpc.ClientStreamingServer[RaftEnvelope, RaftEnvelope]) error {
+	return status.Error(codes.Unimplemented, "method InstallSnapshot not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) mustEmbedUnimplementedRaftInternalServiceServer() {}
+func (UnimplementedRaftInternalServiceServer) testEmbeddedByValue()                             {}
+
+// UnsafeRaftInternalServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to RaftInternalServiceServer will
+// result in compilation errors.
+type UnsafeRaftInternalServiceServer interface {
+	mustEmbedUnimplementedRaftInternalServiceServer()
+}
+
+func RegisterRaftInternalServiceServer(s grpc.ServiceRegistrar, srv RaftInternalServiceServer) {
+	// If the following call panics, it indicates UnimplementedRaftInternalServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&RaftInternalService_ServiceDesc, srv)
+}
+
+func _RaftInternalService_AppendEntries_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).AppendEntries(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_AppendEntries_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).AppendEntries(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_Vote_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).Vote(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_Vote_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).Vote(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_PreVote_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).PreVote(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_PreVote_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).PreVote(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_TransferLeader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).TransferLeader(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_TransferLeader_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).TransferLeader(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_InstallSnapshot_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(RaftInternalServiceServer).InstallSnapshot(&grpc.GenericServerStream[RaftEnvelope, RaftEnvelope]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RaftInternalService_InstallSnapshotServer = grpc.ClientStreamingServer[RaftEnvelope, RaftEnvelope]
+
+// RaftInternalService_ServiceDesc is the grpc.ServiceDesc for RaftInternalService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var RaftInternalService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "takt.v1.RaftInternalService",
+	HandlerType: (*RaftInternalServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "AppendEntries",
+			Handler:    _RaftInternalService_AppendEntries_Handler,
+		},
+		{
+			MethodName: "Vote",
+			Handler:    _RaftInternalService_Vote_Handler,
+		},
+		{
+			MethodName: "PreVote",
+			Handler:    _RaftInternalService_PreVote_Handler,
+		},
+		{
+			MethodName: "TransferLeader",
+			Handler:    _RaftInternalService_TransferLeader_Handler,
+		},
+	},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "InstallSnapshot",
+			Handler:       _RaftInternalService_InstallSnapshot_Handler,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "takt/v1/takt.proto",
+}

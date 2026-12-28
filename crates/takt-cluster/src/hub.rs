@@ -149,6 +149,28 @@ impl WorkerSessionHub {
     }
 }
 impl Actor {
+    pub(crate) fn fence_sessions(&mut self) {
+        self.waits.abort_all();
+        let mut old = std::mem::take(&mut self.hub);
+        self.hub.serial = old.serial;
+        for f in old.owners.values() {
+            self.gov.close(f.key);
+        }
+        for (_, b) in old.invalid.drain() {
+            self.unblock(b)
+        }
+        for (_, (b, _)) in old.pending.drain() {
+            self.unblock(b)
+        }
+        for (_, groups) in old.parked.drain() {
+            for b in groups {
+                self.unblock(b)
+            }
+        }
+        for b in old.budget.drain() {
+            self.unblock(b)
+        }
+    }
     pub(crate) fn wake_entity(&mut self, entity: Entity) {
         if let Some(b) = self.hub.invalid.remove(&entity) {
             self.unblock(b);
@@ -221,7 +243,7 @@ impl Actor {
         stop: tokio::sync::oneshot::Sender<()>,
     ) -> Result<u64> {
         selector(r.shard_id)?;
-        if self.quiescing {
+        if self.quiescing || self.port.raft.as_ref().is_some_and(|r| !r.shared.serving()) {
             return Err(Error::Closed);
         }
         if !(1..=4096).contains(&r.max_credits)

@@ -39,7 +39,8 @@ pub trait ConsensusPort {
 pub struct LocalConsensus {
     pub(crate) state: ShardState,
     pub(crate) term: u64,
-    store: Storage<LocalDisk>,
+    store: Option<Storage<LocalDisk>>,
+    pub(crate) raft: Option<ha::RaftConsensus>,
     pub(crate) probes: Probes,
     pub(crate) batch_limit: usize,
 }
@@ -58,9 +59,13 @@ impl ConsensusPort for LocalConsensus {
             return Err(CoreError::Conflict.into());
         }
         if !batch.is_empty() {
+            if let Some(raft) = &mut self.raft {
+                raft.commit(&mut self.state, batch)?;
+                return Ok(view::position(&self.state));
+            }
+            let store = self.store.as_ref().ok_or(Error::Closed)?;
             let delta = Arc::new(batch);
-            let result = self
-                .store
+            let result = store
                 .writer
                 .submit(delta.clone())
                 .and_then(|ack| ack.wait());
@@ -71,7 +76,7 @@ impl ConsensusPort for LocalConsensus {
                 return Err(e.into());
             }
             self.state.apply_batch(&delta);
-            self.probes.committed(&self.state, &self.store);
+            self.probes.committed(&self.state, store);
         }
         Ok(view::position(&self.state))
     }
@@ -122,7 +127,8 @@ impl LocalConsensus {
         )?;
         let term = state.term().checked_add(1).ok_or(CoreError::Invalid)?;
         let mut port = Self {
-            store,
+            store: Some(store),
+            raft: None,
             state,
             term,
             probes,
@@ -132,25 +138,15 @@ impl LocalConsensus {
                 as usize,
         };
         // Cold start is the only time the hub has no in-memory lease index.
-        let lost: Vec<_> = port
-            .state
-            .monitors()
-            .filter(|m| m.in_flight.is_some())
-            .map(|m| Entity::Monitor(m.id))
-            .chain(
-                port.state
-                    .jobs()
-                    .filter(|j| j.started_at.is_some())
-                    .map(|j| Entity::Job(j.id)),
-            )
-            .collect();
+        let lost: Vec<_> = port.state.active().collect();
         let retry_at = now();
         for chunk in lost.chunks(port.batch_limit) {
             // Recovery runs before the actor can pump snapshots. If a crash
             // interrupted compaction at the hard limit, make room here first.
-            if port.store.snapshot_due() {
+            let store = port.store.as_mut().ok_or(Error::Closed)?;
+            if store.snapshot_due() {
                 loop {
-                    match port.store.pump(&mut port.state)? {
+                    match store.pump(&mut port.state)? {
                         SnapshotProgress::Idle | SnapshotProgress::Published(_) => break,
                         SnapshotProgress::Capturing => (),
                         _ => std::thread::sleep(Duration::from_millis(1)),
@@ -164,7 +160,8 @@ impl LocalConsensus {
                 Ok(StageResult::Applied)
             })?;
         }
-        port.probes.committed(&port.state, &port.store);
+        port.probes
+            .committed(&port.state, port.store.as_ref().ok_or(Error::Closed)?);
         Ok(port)
     }
 }
@@ -173,16 +170,24 @@ type Task = Box<dyn FnOnce(&mut Actor) + Send>;
 pub struct Engine {
     tx: mpsc::Sender<Task>,
     pub governor: Governor,
+    pub(crate) cluster: Option<Arc<ha::Cluster>>,
     pub probes: Probes,
 }
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Self> {
+        Self::start(cfg, None).await
+    }
+    pub(crate) async fn start(
+        cfg: Config,
+        replica: Option<(ShardState, ha::RaftConsensus)>,
+    ) -> Result<Self> {
         let governor = Governor::new(cfg.pools.clone())?;
-        let probes = Probes::new(&governor);
+        let probes = Probes::new(&governor, replica.is_some());
         let (tx, rx) = mpsc::channel(1024);
         let (start, ready) = oneshot::channel();
         let engine = Self {
             tx,
+            cluster: replica.as_ref().map(|(_, r)| r.shared.clone()),
             governor: governor.clone(),
             probes: probes.clone(),
         };
@@ -193,7 +198,21 @@ impl Engine {
                     .enable_time()
                     .build()
                     .map_err(|_| Error::Closed)
-                    .and_then(|rt| Ok((rt, LocalConsensus::open(&cfg, probes.clone())?)));
+                    .and_then(|rt| {
+                        let port = if let Some((state, raft)) = replica {
+                            LocalConsensus {
+                                state,
+                                raft: Some(raft),
+                                term: 0,
+                                store: None,
+                                probes: probes.clone(),
+                                batch_limit: 64,
+                            }
+                        } else {
+                            LocalConsensus::open(&cfg, probes.clone())?
+                        };
+                        Ok((rt, port))
+                    });
                 let (rt, port) = match result {
                     Ok(v) => v,
                     Err(e) => {
@@ -256,6 +275,9 @@ impl Engine {
         done.await.map_err(|_| Error::Closed)
     }
     pub async fn shutdown(&self) -> Result<()> {
+        if let Some(c) = &self.cluster {
+            c.shutdown().await;
+        }
         let (tx, rx) = oneshot::channel();
         self.call(move |a| {
             a.stop(tx);
@@ -265,18 +287,22 @@ impl Engine {
         rx.await.map_err(|_| Error::Closed)
     }
     pub async fn snapshot(&self) -> Result<LogPosition> {
+        if let Some(c) = &self.cluster {
+            return c.snapshot().await;
+        }
         let (send, rx) = oneshot::channel();
         self.call(move |a| {
             if a.snapshot.is_some() {
                 return Err(StorageError::Busy.into());
             }
             let pos = view::position(&a.port.state);
+            let store = a.port.store.as_mut().ok_or(Error::Closed)?;
             if a.snap_start.is_none() {
-                if pos.log_index == 0 || a.port.store.snapshot_index() == pos.log_index {
+                if pos.log_index == 0 || store.snapshot_index() == pos.log_index {
                     let _ = send.send(Ok(pos));
                     return Ok(());
                 }
-                a.port.store.start_snapshot(&mut a.port.state)?;
+                store.start_snapshot(&mut a.port.state)?;
                 a.snap_start = Some(Instant::now());
             }
             a.snapshot = Some(send);
@@ -303,24 +329,23 @@ impl Actor {
         self.stopping = Some(done);
     }
     fn pump(&mut self) -> Option<Instant> {
-        if self.snap_start.is_none() && self.port.store.snapshot_due() {
+        let store = self.port.store.as_mut()?;
+        if self.snap_start.is_none() && store.snapshot_due() {
             self.snap_start = Some(Instant::now());
         }
-        match self.port.store.pump(&mut self.port.state) {
+        match store.pump(&mut self.port.state) {
             Ok(SnapshotProgress::Idle) => return None,
             Ok(SnapshotProgress::Published(index)) => {
                 if let Some(start) = self.snap_start.take() {
                     self.port.probes.snapshot("total", start.elapsed());
                     for (stage, time) in ["capture", "compress", "publish"]
                         .into_iter()
-                        .zip(self.port.store.snapshot_timings())
+                        .zip(store.snapshot_timings())
                     {
                         self.port.probes.snapshot(stage, time);
                     }
                 }
-                self.port
-                    .probes
-                    .committed(&self.port.state, &self.port.store);
+                self.port.probes.committed(&self.port.state, store);
                 if let Some(tx) = self.snapshot.take() {
                     let _ = tx.send(Ok(LogPosition {
                         log_index: index,
@@ -342,7 +367,80 @@ impl Actor {
         }
         None
     }
+    fn leadership(&mut self) -> Result<bool> {
+        let Some(raft) = &self.port.raft else {
+            return Ok(true);
+        };
+        let cluster = raft.shared.clone();
+        let term = cluster.term();
+        if term.unwrap_or_default() != self.port.term {
+            cluster.served(0);
+            self.fence_sessions();
+            self.port.term = term.unwrap_or_default();
+        }
+        let Some(term) = term else { return Ok(false) };
+        if !cluster.serving() {
+            if self.port.state.term() != term || !cluster.caught_up(self.port.state.index()) {
+                return Ok(false);
+            }
+            // Only the initial blank's applied prefix is eligible. No new
+            // attempts are admitted until every inherited lease is resolved.
+            let retry_at = now();
+            loop {
+                let state = &self.port.state;
+                let lost = state
+                    .active()
+                    .take(64)
+                    .map(|entity| {
+                        // A brief quorum loss can disconnect every stream without
+                        // changing the term. Consume these exact tokens just like
+                        // an ordinary disconnect, never weaken RecoverInFlight.
+                        let token = match entity {
+                            Entity::Job(id) => state.job(id).and_then(|j| match j.state {
+                                c::JobState::Running { started_token, .. }
+                                | c::JobState::Cancelling { started_token, .. } => {
+                                    Some(started_token)
+                                }
+                                _ => None,
+                            }),
+                            Entity::Monitor(id) => state
+                                .monitor(id)
+                                .and_then(|m| m.in_flight.as_ref().map(|f| f.started_token)),
+                        };
+                        match token {
+                            Some(token) if token.term == term => Command::Complete {
+                                entity,
+                                token,
+                                outcome: c::Outcome::Deferred(retry_at),
+                            },
+                            _ => Command::RecoverInFlight { entity, retry_at },
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if lost.is_empty() {
+                    break;
+                }
+                self.port.transact(|tx| {
+                    for command in lost {
+                        tx.stage(command)?;
+                    }
+                    Ok(StageResult::Applied)
+                })?;
+            }
+            if cluster.term() != Some(term) {
+                return Ok(false);
+            }
+            cluster.served(term);
+        }
+        Ok(true)
+    }
     fn schedule(&mut self) -> Result<Option<Instant>> {
+        if !self.leadership()? {
+            if let Some(done) = self.drain.take() {
+                let _ = done.send(());
+            }
+            return Ok(None);
+        }
         self.expire()?;
         let time = now().max(self.port.state.now());
         self.port.state.advance_clock(time);
@@ -392,9 +490,17 @@ impl Actor {
                     }
                 }
             };
-            let wake = snap.into_iter().chain(schedule).min();
+            let role_timer = self
+                .port
+                .raft
+                .as_ref()
+                .map(|_| Instant::now() + Duration::from_millis(20));
+            let wake = snap.into_iter().chain(schedule).chain(role_timer).min();
             gauges.tick(&self.port.probes, &self.port.state, &self.hub);
             tokio::select! {
+                Some(event) = async {
+                    if let Some(raft)=&mut self.port.raft {raft.rx.recv().await} else {std::future::pending().await}
+                } =>event.apply(&mut self.port.state),
                 task = rx.recv() => if let Some(f) = task { f(self) } else { break },
                 result = self.waits.join_next(), if !self.waits.is_empty() => {
                     if let Some(Ok(entity))=result{self.wake_entity(entity);}
@@ -409,6 +515,10 @@ impl Actor {
             }
         }
         self.port.probes.ready(false);
+        if self.port.raft.is_some() {
+            self.fence_sessions();
+            return;
+        }
         for id in self.hub.ids() {
             let _ = self.disconnect(id);
         }

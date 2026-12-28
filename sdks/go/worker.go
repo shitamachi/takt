@@ -2,6 +2,9 @@ package takt
 
 import (
 	"context"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"io"
 	"time"
 
@@ -21,15 +24,33 @@ type event struct {
 	err   error
 }
 
-// Run starts one session. Cancelling ctx sends Drain, waits for in-flight ACKs
+// Run reconnects seeded sessions on leader changes. Cancelling ctx sends Drain, waits for in-flight ACKs
 // and then closes. Stream loss cancels all remaining invocation contexts.
 func (w Worker) Run(ctx context.Context) error {
 	if w.Client == nil || len(w.Handlers) == 0 || w.Credits == 0 || w.Credits > 4096 {
 		return ErrInvalid
 	}
+	for attempt := 0; ; attempt++ {
+		r := w.Client.routes
+		if r.ha {
+			r.refresh(ctx)
+		}
+		err := w.session(ctx, r.current())
+		if !r.ha || err != ErrSession {
+			return err
+		}
+		if !backoff(ctx, attempt) {
+			return nil
+		}
+	}
+}
+func (w Worker) session(ctx context.Context, conn *grpc.ClientConn) error {
 	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
 	defer closeStream()
-	stream, err := v1.NewWorkerServiceClient(w.Client.conn).Session(streamCtx)
+	if w.Client.routes.ha {
+		go w.Client.routes.watch(streamCtx, conn, closeStream)
+	}
+	stream, err := v1.NewWorkerServiceClient(conn).Session(streamCtx)
 	if err != nil {
 		return ErrSession
 	}
@@ -79,6 +100,13 @@ func (w Worker) Run(ctx context.Context) error {
 			send = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: v}}
 		case e := <-events:
 			if e.err != nil {
+				if hint := redirect(stream.Trailer()); hint != nil {
+					w.Client.routes.accept(hint.addr, hint.epoch)
+				}
+				switch status.Code(e.err) {
+				case codes.Unauthenticated, codes.PermissionDenied, codes.InvalidArgument:
+					return ErrInvalid
+				}
 				if registered && e.err == io.EOF && drain == nil && len(active) == 0 {
 					return nil
 				}
@@ -112,7 +140,7 @@ func (w Worker) Run(ctx context.Context) error {
 				active[d.LeaseId] = cancel
 				go func() {
 					defer cancel()
-					inv := Invocation{ID: d.EntityId, Kind: d.Kind, Namespace: d.Namespace, EntityKind: d.EntityKind, Window: d.MonitorWindow, Revision: d.MonitorRevision, LeaseID: d.LeaseId, DeadlineMS: d.DeadlineMs, PayloadVersion: d.PayloadVersion, Payload: d.Payload, Checkpoint: d.Checkpoint, Governor: &GovernorClient{w.Client.Pools(), d.LeaseId, d.FencingToken}}
+					inv := Invocation{ID: d.EntityId, Kind: d.Kind, Namespace: d.Namespace, EntityKind: d.EntityKind, Window: d.MonitorWindow, Revision: d.MonitorRevision, LeaseID: d.LeaseId, DeadlineMS: d.DeadlineMs, PayloadVersion: d.PayloadVersion, Payload: d.Payload, Checkpoint: d.Checkpoint, Governor: &GovernorClient{v1.NewGovernorServiceClient(conn), d.LeaseId, d.FencingToken}}
 					o, err := handler(run, inv)
 					if err != nil || o.value == nil {
 						o = Retryable(nil)

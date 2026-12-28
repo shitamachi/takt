@@ -227,3 +227,23 @@ lengths for incremental decoding. A cut is pumped cooperatively by the caller
 until publication completes. Only sealed segments covered by a published
 manifest may be deleted. The active segment can contain a covered prefix.
 OpenRaft adapters and conflict truncation belong to RFC-0006 Phase 2a.
+
+### Phase 2a storage binding
+
+OpenRaft 0.10 uses index zero for the bootstrap membership. Reserve that
+index exclusively in HA mode so subsequent log indices, fencing tokens and
+snapshot positions agree without translation. Use single-term-leader mode
+so the committed leader ID is exactly the term. The TKSG/TKFR envelopes and
+normal postcard delta stay identical. Membership and blank entries advance
+the applied position without a domain mutation. A proposal that lost its
+predicted term or index is a deterministic no-op on every replica, and its
+caller receives no success. This prevents an ambiguous write from being
+applied against a different prefix.
+
+HA owns its own shard directory and lock identity. Store cluster identity,
+vote, committed and purged positions in an atomic checksummed shard.meta.
+Do not open a standalone directory as a new cluster. The snapshot header
+binds the OpenRaft snapshot metadata (including membership) to the state
+digest. Use the last replicated clock in the cut header because scheduler
+wakeups are local. A verified snapshot is published before notifying Raft
+that it may purge. Only the log store may truncate or purge replicated WAL.

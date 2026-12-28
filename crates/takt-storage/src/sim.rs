@@ -13,6 +13,7 @@ struct Inode {
     data: Vec<u8>,
     stable: Vec<u8>,
     locked: bool,
+    bytes_read: u64,
 }
 type Node = Arc<Mutex<Inode>>;
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,6 +70,10 @@ impl SimDisk {
     }
     pub fn sync_count(&self) -> u64 {
         lock(&self.0).syncs
+    }
+    pub fn bytes_read(&self, p: &Path) -> io::Result<u64> {
+        let fs = lock(&self.0);
+        Ok(lock(fs.live.get(p).ok_or(io::ErrorKind::NotFound)?).bytes_read)
     }
     pub fn flip(&self, p: &Path, offset: usize) -> io::Result<()> {
         let fs = lock(&self.0);
@@ -205,8 +210,11 @@ impl WalFile for SimFile {
         Ok(())
     }
     fn read_at(&self, offset: u64, mut buf: &mut [u8]) -> io::Result<usize> {
-        let n = lock(&self.node);
-        std::io::Write::write(&mut buf, n.data.get(offset as usize..).unwrap_or_default())
+        let mut n = lock(&self.node);
+        let read =
+            std::io::Write::write(&mut buf, n.data.get(offset as usize..).unwrap_or_default())?;
+        n.bytes_read = n.bytes_read.saturating_add(read as u64);
+        Ok(read)
     }
     fn len(&self) -> io::Result<u64> {
         Ok(lock(&self.node).data.len() as u64)

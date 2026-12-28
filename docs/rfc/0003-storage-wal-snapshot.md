@@ -81,6 +81,11 @@ On shard open, `WalReader` scans segments in strictly ascending `first_index` or
 1. **Middle segment corruption = HARD ERROR (`StorageError::Corrupted`)**: Any bad magic, header CRC mismatch, payload CRC mismatch, or truncated frame in a **non-final** segment MUST fail startup. Never silently skip middle corruption.
 2. **Final segment tail tolerance**:
    - In the **last** segment only, if remaining bytes `< 24` OR header/payload is incomplete/CRC-invalid at the exact tail (representing an unacknowledged write interrupted by `SIGKILL`/power loss), AND there are **zero valid frames after it**, truncate the file cleanly at the exact offset of the last valid frame and `sync_data()`.
+   - A torn tail can span multiple frames from one unsynced write. Ignore
+     unverified header lengths and search the entire suspect suffix for a
+     later valid frame before truncating. Bound the search by the larger of
+     the group or single payload limit plus one frame header. A valid later
+     frame makes this middle corruption, even in the final segment.
    - **Safety proof**: In Raft mode, committed entries are replicated on a quorum; in standalone mode, an acknowledgment is NEVER returned to the caller until **after** `fdatasync` completes, so any truncated tail frame was never acknowledged.
    - Any gap (`log_index != expected_prev + 1`) anywhere in the active range `[purged_index + 1 ..= last_index]` is a **HARD ERROR**.
 3. **Segment Rollover**: When `active_segment.len() + frame_len > segment_size_bytes` (default `64 MiB`), open a new segment named `<next_index:016>.seg`, write and sync its 32-byte header, sync the `wal/` directory, and switch the active writer handle.
@@ -205,7 +210,11 @@ To avoid BOTH cloning 333k objects synchronously AND blocking the shard actor du
 
 To prevent a full disk from deadlocking in-flight completions:
 - `soft_bytes` (default `50%` of `max_wal_bytes`): triggers background async snapshot & segment purge.
-- `admission_bytes` (default `75%` of `max_wal_bytes`): rejects **new work admissions** (`SubmitJob`, `UpsertMonitor`, `EmitBatch`) with `StoragePressure` while continuing to accept **lifecycle completions and cancellations** (`Complete`, `Cancel`, `Acknowledge`, `Reclaim`).
+- At the admission limit (default 75% of `max_wal_bytes`), reject new work
+  (`SubmitJob`, `UpsertMonitor`, `EmitBatch`) with `StoragePressure` if the
+  projected size exceeds the limit. Count all buffered frames including the
+  incoming frame and any rollover header. The reserve remains available for
+  `Complete`, `Cancel`, `Acknowledge` and `Reclaim`.
 - `hard_bytes` (100%): rejects all writes cleanly before filling the filesystem.
 - Admission checks read an atomic `AtomicU64` (`used_wal_bytes`) updated by the WAL writer — **zero mutex lock, zero double serialization**!
 

@@ -257,6 +257,20 @@ fn write<D: WalIo>(
     s.disk.sync_dir(&dir)?;
     Ok(h.index)
 }
+/// Hash the compressed bytes as the decoder consumes the snapshot.
+struct HashingReader<R> {
+    inner: R,
+    hash: Sha256,
+}
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash
+            .update(buf.get(..n).ok_or(std::io::ErrorKind::InvalidData)?);
+        Ok(n)
+    }
+}
+
 fn take<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut b = [0; N];
     r.read_exact(&mut b).map_err(|_| Corrupted)?;
@@ -303,12 +317,10 @@ pub(crate) fn recover<D: WalIo>(s: &Shared<D>) -> Result<ShardState> {
     if file.len()? != len {
         return Err(Corrupted);
     }
-    let mut sha = Sha256::new();
-    std::io::copy(&mut Reader(&file, 0), &mut sha)?;
-    if sha.finalize().as_slice() != compressed {
-        return Err(Corrupted);
-    }
-    let mut dec = zstd_native::Decoder::new(Reader(&file, 0));
+    let mut dec = zstd_native::Decoder::new(HashingReader {
+        inner: Reader(&file, 0),
+        hash: Sha256::new(),
+    });
     let prefix = take::<30>(&mut dec)?;
     let mut p = prefix.as_slice();
     if take::<6>(&mut p)? != *MAGIC
@@ -339,6 +351,11 @@ pub(crate) fn recover<D: WalIo>(s: &Shared<D>) -> Result<ShardState> {
         || take::<32>(&mut dec)? != plain
         || dec.read(&mut [0]).map_err(|_| Corrupted)? != 0
     {
+        return Err(Corrupted);
+    }
+    // EOF, both hashes and the exact input length must agree before publishing.
+    let reader = dec.into_inner().into_inner();
+    if reader.inner.1 != len || reader.hash.finalize().as_slice() != compressed {
         return Err(Corrupted);
     }
     let state = restore.finish();

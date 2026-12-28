@@ -137,10 +137,15 @@ impl<D: WalIo> Storage<D> {
             Err(e) => return Err(e.into()),
         }
         for path in [dir.join("wal"), dir.join("snapshots")] {
+            let mut removed = false;
             for name in disk.list_dir(&path)? {
                 if name.ends_with(".pending") {
                     disk.remove(&path.join(name))?;
+                    removed = true;
                 }
+            }
+            if removed {
+                disk.sync_dir(&path)?;
             }
         }
         let shared = Arc::new(Shared {

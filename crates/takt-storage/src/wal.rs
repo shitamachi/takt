@@ -148,26 +148,22 @@ fn recover_segment<F: WalFile>(
         }
         let mut h = [0; HEADER];
         input.read_exact(&mut h)?;
-        let size = u32_at(&h, 4)? as usize;
-        let frame = (size + HEADER) as u64;
+        // The length is just as suspect as the magic until the CRC passes.
         if !valid_header(&h) {
-            if frame < remaining {
-                return Err(Corrupted);
-            }
             break;
         }
+        let size = u32_at(&h, 4)? as usize;
         if size > MAX || u64_at(&h, 8)? != index {
             return Err(Corrupted);
         }
+        let frame = (size + HEADER) as u64;
         if frame > remaining {
             break;
         }
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
         if crc32c(&payload) != u32_at(&h, 20)? {
-            if frame != remaining {
-                return Err(Corrupted);
-            }
+            // A single interrupted group write may leave more torn frames.
             break;
         }
         if index > state.index() {
@@ -198,7 +194,7 @@ fn recover_segment<F: WalFile>(
         index = index.checked_add(1).ok_or(Corrupted)?;
     }
     if offset < len {
-        if !last || len - offset > (MAX + HEADER) as u64 {
+        if !last || len - offset > (GROUP.max(MAX) + HEADER) as u64 {
             return Err(Corrupted);
         }
         let mut bytes = Vec::new();
@@ -363,7 +359,7 @@ impl<D: WalIo> Worker<D> {
                 .saturating_add(size)
                 .saturating_add(if rotate { 32 } else { 0 });
             if projected > cfg.max_wal_bytes
-                || d.admits() && used + end as u64 >= cfg.max_wal_bytes - cfg.max_wal_bytes / 4
+                || d.admits() && projected > cfg.max_wal_bytes - cfg.max_wal_bytes / 4
             {
                 self.buffer.truncate(end);
                 let _ = r.reply.send(Err(StoragePressure));
@@ -448,6 +444,66 @@ mod tests {
         }
         assert_eq!(disk.sync_count() - before, 2);
         assert_eq!(store.durable_index(), 129);
+        Ok(())
+    }
+
+    #[test]
+    fn torn_first_payload_and_partial_second_frame_are_one_unsynced_tail()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let disk = SimDisk::default();
+        let root = Path::new("torn");
+        let (store, mut source) =
+            Storage::open(disk.clone(), root, [1; 16], ShardId(1), Config::default())?;
+        let mut tx = TxOverlay::new(&source, 1, Timestamp(0))?;
+        tx.stage(Command::InternKind("durable".into()))?;
+        let prefix = Arc::new(tx.into_delta_batch());
+        store.writer.submit(prefix.clone())?.wait()?;
+        source.apply_batch(&prefix);
+        let len = store.used_wal_bytes();
+        let path = store.shared.dir.join("wal/0000000000000001.seg");
+        let mut worker = Worker {
+            file: disk.open(&path)?,
+            s: store.shared.clone(),
+            len,
+            index: 2,
+            term: 1,
+            buffer: Vec::new(),
+            pending: None,
+        };
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut replies = Vec::new();
+        let mut first = Vec::new();
+        for i in 2..=3 {
+            let mut overlay = TxOverlay::new(&source, 1, Timestamp(i))?;
+            overlay.stage(Command::InternKind(format!("k{i}")))?;
+            let delta = Arc::new(overlay.into_delta_batch());
+            if i == 2 {
+                encode(&delta, &mut first)?;
+            }
+            source.apply_batch(&delta);
+            let (reply, result) = mpsc::channel();
+            tx.send(Request { delta, reply }).map_err(|_| Busy)?;
+            replies.push(Ack(result));
+        }
+        let syncs = disk.sync_count();
+        // The write reached a partial second frame. A sector in the first
+        // payload also tore. Neither request reached the sync barrier.
+        disk.power_cut_after(first.len() + HEADER + 1);
+        assert!(worker.group(rx.recv()?, &rx).is_err());
+        assert_eq!(disk.sync_count(), syncs);
+        assert_eq!(worker.file.len()?, len + (first.len() + HEADER + 1) as u64);
+        disk.flip(&path, len as usize + HEADER)?;
+        drop(worker);
+        drop(store);
+        for reply in replies {
+            assert_eq!(reply.wait(), Err(Fenced));
+        }
+        disk.crash();
+        let (store, r) = Storage::open(disk, root, [1; 16], ShardId(1), Config::default())?;
+        assert_eq!(store.used_wal_bytes(), len);
+        assert_eq!(r.index(), 1);
+        assert_eq!(r.kind("durable"), Some(takt_core::KindId(0)));
+        assert!(r.kind("k2").is_none());
         Ok(())
     }
 }

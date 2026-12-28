@@ -309,14 +309,15 @@ pub struct RequestReceipt {
 
 1. **`QuotaLedger`**: Maps `pool: String -> QuotaWindow { window: u64, total: u64, lanes: BTreeMap<String, u64> }`.
    - Charging a `QuotaCharge { pool, window, lane, units, pool_limit, lane_limit }` checks:
+     - Reject zero windows, zero units, zero pool limits and lane limits above the pool limit as invalid.
      - `window < current.window` → `Err(CoreError::QuotaExhausted)`
-     - `window > current.window` → resets window to `0`
+     - `window > current.window` → start the new window with zero pool and lane usage
      - `total + units <= pool_limit` AND `lane_used + units <= lane_limit`
 2. **`ExclusiveGuard`**: Maps `exclusive_key: String -> JobId`.
    - Active while the referenced `Job` is non-terminal OR in `Terminal { outcome: Failed { .. }, hold: UntilFailureAck }`.
-   - On `SubmitJob` with an occupied active key → `Err(CoreError::AdmissionOccupied)`.
-   - On `EmitBatch` (page expansion) with an occupied active key → skips that child silently without charging quota (matches source scanner idempotent skip semantics).
-   - If the predecessor is an unacknowledged `Failed` job, accepting the replacement atomically transitions the predecessor's hold to `Reclaimable` and replaces the exclusive owner.
+   - On `SubmitJob` with a non-terminal owner → `Err(CoreError::AdmissionOccupied)`.
+   - On `EmitBatch` (page expansion) with a non-terminal owner → skips that child silently without charging quota (matches source scanner idempotent skip semantics).
+   - For both `SubmitJob` and `EmitBatch`, if the predecessor is held by `UntilFailureAck` after failure, accepting the replacement atomically transitions the predecessor's hold to `Reclaimable` and replaces the exclusive owner.
 3. **`AdmissionBudget`**: Up to 64 configured deployment groups (`kinds`, optional `classes`, `max_unfinished`, `reserved_slots`).
    - Maintained incrementally in O(1) inside `apply_delta` using `[usize; 64]` keyed by `KindId` / `ClassId` lookup tables — zero string hashing on the hot path!
 
@@ -390,11 +391,23 @@ pub struct TxOverlay<'a> {
   Coalesce retains at most one missed tick. Skip jumps to the next future tick,
   Coalesce keeps the latest missed tick and CatchUp bounds the outstanding tail.
   A continued update preserves existing leases and uses the new definition for
-  subsequent scheduling. Protected progress survives skips and rebuildable writes.
+  subsequent scheduling. A parallel window cannot reschedule or park the
+  periodic cursor on failure or backoff. Policy timestamp overflow is invalid
+  because only an explicit park decision should remove the next deadline.
+- A configuration edit with the same cadence variant and no cursor reset keeps
+  the runtime class, condition, streaks, failures and deadline. Pausing disarms
+  the monitor. Resuming uses the supplied initial due time unless the monitor
+  is Parked (condition 3). This prevents an edit from bypassing backoff or
+  silently restarting a parked monitor.
+- Reject a rebuildable replacement of protected progress and a skipped
+  `CompletionNext` over protected progress with `CoreError::Invalid` so the
+  caller can correct the result using the same lease.
 - Admission counts unfinished jobs and active monitor leases. Group limits
   intersect. Reserved slots protect each group's unused reservation inside
-  a shared capacity. A direct submit conflicts with a held failed owner.
-  A page can consume that hold atomically when replacing the owner.
+  a shared capacity. A failed owner's hold protects the key until an explicit
+  acknowledgement or an accepted replacement. Both submission paths stage
+  acknowledgement and replacement together so a rejected debit leaves the
+  previous hold and ownership intact.
 - Due metrics count scheduled jobs and armed monitors due at or before the
   monotone injected clock. Oldest due is an absolute timestamp. Time advance
   is event-driven. Expiration work belongs to the clock, never a metrics read.

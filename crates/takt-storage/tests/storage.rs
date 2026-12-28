@@ -240,7 +240,6 @@ fn real_filesystem_lock_rollover_and_reopen() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
     #[test]
     fn crashes_preserve_acknowledged_prefix(count in 1usize..20,cut in 0usize..44,seg in 90u64..360){
         let d=SimDisk::default();
@@ -426,4 +425,119 @@ fn interrupted_cursor_cannot_publish_a_prefix() {
     drop(store);
     d.crash();
     assert_eq!(open(&d, Config::default()).unwrap().1.index(), 140);
+}
+
+#[test]
+fn invalid_tail_header_must_not_supply_the_truncation_length() {
+    let d = SimDisk::default();
+    let (store, mut s) = open(&d, Config::default()).unwrap();
+    add(&store, &mut s, 2);
+    let prefix = store.used_wal_bytes();
+    add(&store, &mut s, 1);
+    drop(store);
+    let mut f = d.open(&Path::new(WAL).join(FIRST)).unwrap();
+    let mut tail = vec![0; (f.len().unwrap() - prefix) as usize];
+    f.read_at(prefix, &mut tail).unwrap();
+    tail.get_mut(4..8).unwrap().fill(0);
+    f.truncate(prefix).unwrap();
+    f.write_vectored_all(&[IoSlice::new(&tail)]).unwrap();
+    f.sync_data().unwrap();
+    let (store, r) = open(&d, Config::default()).unwrap();
+    assert_eq!(r.index(), 2);
+    assert_eq!(store.used_wal_bytes(), prefix);
+    drop(store);
+    d.crash();
+    assert_eq!(f.len().unwrap(), prefix);
+}
+
+#[test]
+fn large_admission_cannot_spend_completion_reserve() {
+    let d = SimDisk::default();
+    let cfg = Config {
+        segment_bytes: 4096,
+        max_wal_bytes: 4096,
+        ..Default::default()
+    };
+    let (store, mut s) = open(&d, cfg).unwrap();
+    init(&store, &mut s);
+    append(&store, &mut s, submit(1)).unwrap();
+    let prefix = store.used_wal_bytes();
+    let Command::SubmitJob(mut large) = submit(2) else {
+        panic!()
+    };
+    large.work.payload = Bytes::from(vec![1; 3072]);
+    assert!(prefix < 3072);
+    assert_eq!(
+        append(&store, &mut s, Command::SubmitJob(large.clone())),
+        Err(StorageError::StoragePressure)
+    );
+    assert_eq!(store.used_wal_bytes(), prefix);
+    assert_eq!(store.durable_index(), s.index());
+    append(
+        &store,
+        &mut s,
+        Command::CancelJob(JobId(Uuid::from_u128(1))),
+    )
+    .unwrap();
+
+    // The same frame fits below the hard cap, including rollover costs.
+    let (other, mut copy) = open(&SimDisk::default(), Config::default()).unwrap();
+    init(&other, &mut copy);
+    append(&other, &mut copy, submit(1)).unwrap();
+    append(&other, &mut copy, Command::SubmitJob(large)).unwrap();
+    assert!((3073..=4096).contains(&other.used_wal_bytes()));
+}
+
+#[test]
+fn removing_pending_files_survives_the_next_crash() {
+    let d = SimDisk::default();
+    drop(open(&d, Config::default()).unwrap());
+    for dir in [WAL, SNAP] {
+        let path = Path::new(dir);
+        let mut f = d.open_or_create(&path.join("leftover.pending")).unwrap();
+        f.sync_data().unwrap();
+        d.sync_dir(path).unwrap();
+    }
+    drop(open(&d, Config::default()).unwrap());
+    d.crash();
+    for dir in [WAL, SNAP] {
+        assert!(d.open(&Path::new(dir).join("leftover.pending")).is_err());
+    }
+}
+
+#[test]
+fn recovery_reads_snapshot_once_and_checks_compressed_digest() {
+    let d = SimDisk::default();
+    let (mut store, mut s) = open(&d, Config::default()).unwrap();
+    add(&store, &mut s, 260);
+    store.start_snapshot(&mut s).unwrap();
+    let cut = publish(&mut store, &mut s).unwrap();
+    drop(store);
+    let dir = Path::new(SNAP);
+    let path = dir.join(format!("snap-{:016x}-{cut:016x}.zst", s.term()));
+    let before = d.bytes_read(&path).unwrap();
+    let len = d.open(&path).unwrap().len().unwrap();
+    let (store, r) = open(&d, Config::default()).unwrap();
+    assert_eq!(r.index(), cut);
+    assert_eq!(d.bytes_read(&path).unwrap() - before, len);
+    drop(store);
+
+    // Leave the Zstd stream and plain hash valid. Only the compressed digest
+    // disagrees, and a valid manifest CRC makes that check independently observable.
+    let mut f = d.open(&dir.join("manifest.bin")).unwrap();
+    let mut manifest = [0u8; 98];
+    assert_eq!(f.read_at(0, &mut manifest).unwrap(), 98);
+    *manifest.get_mut(30).unwrap() ^= 1;
+    let crc = crc32c::crc32c(manifest.get(..94).unwrap());
+    manifest
+        .get_mut(94..)
+        .unwrap()
+        .copy_from_slice(&crc.to_le_bytes());
+    f.truncate(0).unwrap();
+    f.write_vectored_all(&[IoSlice::new(&manifest)]).unwrap();
+    f.sync_data().unwrap();
+    assert!(matches!(
+        open(&d, Config::default()),
+        Err(StorageError::Corrupted)
+    ));
 }

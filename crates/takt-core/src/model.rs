@@ -518,6 +518,14 @@ fn backoff(base: u64, max: u64, n: u32) -> u64 {
     base.saturating_mul(1u64.checked_shl(n.saturating_sub(1)).unwrap_or(u64::MAX))
         .min(max)
 }
+impl Timestamp {
+    pub(crate) fn after(self, delay: u64) -> Result<Self, CoreError> {
+        self.0
+            .checked_add(delay)
+            .map(Self)
+            .ok_or(CoreError::Invalid)
+    }
+}
 impl SchedulePolicy {
     pub fn validate(&self) -> Result<(), CoreError> {
         symbol(&self.name)?;
@@ -569,48 +577,37 @@ impl SchedulePolicy {
             .iter()
             .find(|r| (r.outcome_tag, r.variant) == (tag, variant))
         else {
-            m.next_due = now
-                .0
-                .checked_add(self.default_cadence_ms.get())
-                .map(Timestamp);
+            m.next_due = Some(now.after(self.default_cadence_ms.get())?);
             return Ok(());
         };
+        // Streak backoff uses the updated counters. Keep them local until
+        // the deadline calculation succeeds, even for direct policy callers.
+        let mut streaks = m.streak_counters;
         match rule.counter_op {
             CounterOp::Preserve => (),
-            CounterOp::ResetAll => m.streak_counters = [0; 2],
+            CounterOp::ResetAll => streaks = [0; 2],
             CounterOp::IncrementSlot {
                 slot,
                 reset_other,
                 cap,
             } => {
-                let value = m
-                    .streak_counters
+                let value = streaks
                     .get_mut(usize::from(slot))
                     .ok_or(CoreError::Invalid)?;
                 *value = value.saturating_add(1).min(cap);
-                if reset_other && let Some(other) = m.streak_counters.get_mut(usize::from(slot ^ 1))
-                {
+                if reset_other && let Some(other) = streaks.get_mut(usize::from(slot ^ 1)) {
                     *other = 0;
                 }
             }
         }
-        m.current_class = match rule.set_class {
-            ClassTransition::Keep => m.current_class,
-            ClassTransition::ToInitial => m.initial_class,
-            ClassTransition::ToHealthy => healthy_class,
-            ClassTransition::ToFixed(c) => c,
-        };
-        if let Some(c) = rule.set_condition {
-            m.condition = c;
-        }
-        m.next_due = match rule.next_schedule {
+        let delay = match rule.next_schedule {
             NextScheduleAction::Park => None,
-            NextScheduleAction::FixedDelay { delay_ms } => now.0.checked_add(delay_ms.get()),
+            NextScheduleAction::FixedDelay { delay_ms } => Some(delay_ms.get()),
             NextScheduleAction::PhaseAligned { period_ms } => {
                 let p = period_ms.get();
                 let phase = ((u128::from(p) * u128::from(phase_seed)) >> 32) as u64;
                 let rem = now.0 % p;
-                now.0.checked_add(if phase > rem {
+                Some(if phase > rem {
                     phase - rem
                 } else {
                     p - (rem - phase)
@@ -623,19 +620,41 @@ impl SchedulePolicy {
                 park_at,
             } => {
                 let n = u32::from(
-                    *m.streak_counters
+                    *streaks
                         .get(usize::from(counter_slot))
                         .ok_or(CoreError::Invalid)?,
                 );
                 if park_at.is_some_and(|limit| n >= limit.get()) {
                     None
                 } else {
-                    now.0.checked_add(backoff(base_ms.get(), max_ms.get(), n))
+                    Some(backoff(base_ms.get(), max_ms.get(), n))
                 }
             }
+        };
+        m.next_due = delay.map(|d| now.after(d)).transpose()?;
+        m.streak_counters = streaks;
+        m.current_class = match rule.set_class {
+            ClassTransition::Keep => m.current_class,
+            ClassTransition::ToInitial => m.initial_class,
+            ClassTransition::ToHealthy => healthy_class,
+            ClassTransition::ToFixed(c) => c,
+        };
+        if let Some(c) = rule.set_condition {
+            m.condition = c;
         }
-        .map(Timestamp);
         Ok(())
+    }
+}
+pub(crate) const PARKED: u8 = 3;
+impl Cadence {
+    pub(crate) fn parallel(self) -> bool {
+        matches!(
+            self,
+            Self::FixedInterval {
+                overlap: OverlapPolicy::Parallel,
+                ..
+            }
+        )
     }
 }
 impl Monitor {

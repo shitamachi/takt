@@ -20,7 +20,7 @@ impl QuotaDebit {
     pub fn plan(c: &QuotaCharge, previous: u64, total: u64, lane: u64) -> Result<Self, CoreError> {
         symbol(&c.pool)?;
         symbol(&c.lane)?;
-        valid(c.units > 0)?;
+        valid(c.units > 0 && c.window > 0 && c.pool_limit > 0 && c.lane_limit <= c.pool_limit)?;
         if c.window < previous {
             return Err(CoreError::QuotaExhausted);
         }

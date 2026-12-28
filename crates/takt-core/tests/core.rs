@@ -265,11 +265,11 @@ fn page_is_atomic_and_held_owner_changes_once() {
     )
     .unwrap();
     let mut tx = TxOverlay::new(&s, 1, Timestamp(0)).unwrap();
+    tx.stage(Command::SubmitJob(charged(3, "y", 1))).unwrap();
     assert_eq!(
-        tx.stage(Command::SubmitJob(charged(2, "x", 1))),
+        tx.stage(Command::SubmitJob(charged(4, "y", 1))),
         Err(CoreError::AdmissionOccupied)
     );
-    tx.stage(Command::SubmitJob(charged(3, "y", 1))).unwrap();
     let page = |n| {
         complete(
             e,
@@ -609,6 +609,44 @@ fn protected_progress_and_update_modes() {
         ),
         Err(CoreError::Invalid)
     );
+    for invalid in [
+        Outcome::Yield {
+            until: Timestamp(9),
+            checkpoint: cp(true),
+            class: None,
+        },
+        Outcome::CompletionNext {
+            next_due: Timestamp(5),
+            skipped: false,
+            progress: Some(cp(true)),
+            class: None,
+        },
+        Outcome::CompletionNext {
+            next_due: Timestamp(5),
+            skipped: true,
+            progress: None,
+            class: None,
+        },
+        Outcome::CompletionNext {
+            next_due: Timestamp(5),
+            skipped: true,
+            progress: Some(cp(false)),
+            class: None,
+        },
+        Outcome::EmitBatch {
+            next_due: Timestamp(5),
+            checkpoint: cp(true),
+            children: vec![job(4)],
+            ack_failures: vec![],
+        },
+    ] {
+        assert_eq!(
+            run(&mut s, 3, complete(e, next, invalid)),
+            Err(CoreError::Invalid)
+        );
+        assert_eq!(s.metrics().load().unfinished, 1);
+        assert!(s.job(jid(4)).is_none());
+    }
     run(
         &mut s,
         3,
@@ -618,7 +656,7 @@ fn protected_progress_and_update_modes() {
             Outcome::CompletionNext {
                 next_due: Timestamp(5),
                 skipped: false,
-                progress: Some(cp(true)),
+                progress: Some(cp(false)),
                 class: None,
             },
         ),
@@ -691,4 +729,330 @@ proptest! {
         for (t,id) in ordered{prop_assert_eq!(wheel.pop_due(t),Some(id));}
         prop_assert_eq!(wheel.next_wake_at(),None);
     }
+}
+
+#[test]
+fn direct_replacement_releases_held_failure_only_if_accepted() {
+    let mut s = setup();
+    run(&mut s, 0, Command::SubmitJob(charged(1, "key", 1))).unwrap();
+    let e = Entity::Job(jid(1));
+    let t = dispatch(&mut s, e);
+    assert_eq!(
+        run(&mut s, 0, Command::SubmitJob(charged(2, "key", 1))),
+        Err(CoreError::AdmissionOccupied)
+    );
+    run(
+        &mut s,
+        0,
+        complete(
+            e,
+            t,
+            Outcome::PermanentFailure {
+                reason: "failure".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let mut tx = TxOverlay::new(&s, 1, Timestamp(1)).unwrap();
+    assert_eq!(
+        tx.stage(Command::SubmitJob(charged(2, "key", 4))),
+        Err(CoreError::QuotaExhausted)
+    );
+    assert_eq!(
+        tx.stage(Command::ReclaimJobs(1)),
+        Ok(StageResult::Reclaimed(0))
+    );
+    assert_eq!(
+        tx.stage(Command::SubmitJob(charged(2, "key", 1))),
+        Ok(StageResult::Applied)
+    );
+    assert_eq!(
+        tx.stage(Command::SubmitJob(charged(3, "key", 1))),
+        Err(CoreError::AdmissionOccupied)
+    );
+    let batch = tx.into_delta_batch();
+    assert_eq!(s.owner("key"), Some(jid(1)));
+    assert!(s.job(jid(1)).unwrap().held_failure());
+    s.apply_batch(&batch);
+    assert_eq!(s.owner("key"), Some(jid(2)));
+    assert_eq!(s.quota("pool").unwrap().total, 2);
+    assert_eq!(s.metrics().load().held_failures, 0);
+    assert_eq!(
+        run(&mut s, 2, Command::ReclaimJobs(2)),
+        Ok(StageResult::Reclaimed(1))
+    );
+    assert!(s.job(jid(1)).is_none());
+    assert_eq!(s.owner("key"), Some(jid(2)));
+    audit(&s);
+}
+
+fn edit(spec: MonitorSpec, revision: u64) -> Command {
+    Command::UpsertMonitor {
+        spec,
+        expected: Revision(revision),
+        mode: UpdateMode::ApplyWhenIdle,
+    }
+}
+fn rule(action: NextScheduleAction, condition: u8) -> OutcomeRule {
+    OutcomeRule {
+        outcome_tag: condition.into(),
+        variant: 0,
+        next_schedule: action,
+        counter_op: CounterOp::IncrementSlot {
+            slot: 0,
+            reset_other: false,
+            cap: 10,
+        },
+        set_class: ClassTransition::ToHealthy,
+        set_condition: Some(condition),
+    }
+}
+#[test]
+fn edits_preserve_cooling_backoff_and_parked_state() {
+    for (condition, action, expected) in [
+        (
+            1,
+            NextScheduleAction::FixedDelay { delay_ms: nz(42) },
+            Some(Timestamp(43)),
+        ),
+        (
+            2,
+            NextScheduleAction::StreakBackoff {
+                counter_slot: 0,
+                base_ms: nz(19),
+                max_ms: nz(50),
+                park_at: None,
+            },
+            Some(Timestamp(20)),
+        ),
+        (3, NextScheduleAction::Park, None),
+    ] {
+        let mut s = setup();
+        run(
+            &mut s,
+            0,
+            Command::PutPolicy(SchedulePolicy {
+                name: "cadence".into(),
+                default_cadence_ms: nz(200),
+                rules: vec![rule(action, condition)],
+            }),
+        )
+        .unwrap();
+        let mut spec = monitor(1);
+        run(&mut s, 0, create(spec.clone())).unwrap();
+        let e = Entity::Monitor(spec.id);
+        let t = dispatch(&mut s, e);
+        run(&mut s, 1, complete(e, t, policy(condition.into()))).unwrap();
+        spec.initial_due = Timestamp(900);
+        spec.work.payload_version = 2;
+        if let Cadence::PolicyDriven { phase_seed, .. } = &mut spec.cadence {
+            *phase_seed = 25;
+        }
+        run(&mut s, 2, edit(spec.clone(), 1)).unwrap();
+        let m = s.monitor(spec.id).unwrap();
+        assert_eq!(m.condition, condition);
+        assert_eq!(m.streak_counters, [1, 0]);
+        assert_eq!(m.current_class, ClassId(1));
+        assert_eq!(m.payload_version, 2);
+        assert_eq!(m.next_due, expected);
+        assert_eq!(s.next_wake_at(), expected);
+        spec.enabled = false;
+        run(&mut s, 3, edit(spec.clone(), 2)).unwrap();
+        assert_eq!(s.next_wake_at(), None);
+        spec.enabled = true;
+        run(&mut s, 4, edit(spec.clone(), 3)).unwrap();
+        assert_eq!(s.next_wake_at(), expected.map(|_| spec.initial_due));
+        assert_eq!(s.monitor(spec.id).unwrap().condition, condition);
+        spec.reset_first_window = Some(0);
+        run(&mut s, 5, edit(spec.clone(), 4)).unwrap();
+        let m = s.monitor(spec.id).unwrap();
+        assert_eq!(m.condition, 0);
+        assert_eq!(m.streak_counters, [0; 2]);
+        assert_eq!(m.current_class, ClassId(0));
+        assert_eq!(s.next_wake_at(), Some(spec.initial_due));
+        audit(&s);
+    }
+}
+#[test]
+fn edit_keeps_retry_until_cadence_variant_changes() {
+    let mut s = setup();
+    let mut spec = monitor(1);
+    run(&mut s, 0, create(spec.clone())).unwrap();
+    let e = Entity::Monitor(spec.id);
+    let token = dispatch(&mut s, e);
+    run(
+        &mut s,
+        1,
+        complete(
+            e,
+            token,
+            Outcome::Retryable {
+                until: Some(Timestamp(60)),
+                reason: String::new(),
+            },
+        ),
+    )
+    .unwrap();
+    spec.initial_due = Timestamp(20);
+    run(&mut s, 2, edit(spec.clone(), 1)).unwrap();
+    assert_eq!(s.monitor(spec.id).unwrap().failures, 1);
+    assert_eq!(s.next_wake_at(), Some(Timestamp(60)));
+    spec.cadence = Cadence::CompletionDriven {
+        min_spacing_ms: nz(2),
+        carry_progress: true,
+    };
+    run(&mut s, 3, edit(spec.clone(), 2)).unwrap();
+    assert_eq!(s.monitor(spec.id).unwrap().failures, 0);
+    assert_eq!(s.next_wake_at(), Some(spec.initial_due));
+}
+
+#[test]
+fn parallel_failure_and_backoff_cannot_move_the_advanced_cursor() {
+    let mut s = setup();
+    let mut spec = monitor(1);
+    spec.cadence = Cadence::FixedInterval {
+        anchor: Timestamp(0),
+        interval_ms: nz(10),
+        missed: MissedPolicy::Skip,
+        overlap: OverlapPolicy::Parallel,
+    };
+    run(&mut s, 0, create(spec)).unwrap();
+    let e = Entity::Monitor(mid(1));
+    let a = dispatch(&mut s, e);
+    s.advance_clock(Timestamp(10));
+    let b = dispatch(&mut s, e);
+    s.advance_clock(Timestamp(20));
+    let c = dispatch(&mut s, e);
+    for (token, out) in [
+        (
+            b,
+            Outcome::PermanentFailure {
+                reason: String::new(),
+            },
+        ),
+        (
+            a,
+            Outcome::Retryable {
+                until: Some(Timestamp(300)),
+                reason: String::new(),
+            },
+        ),
+        (c, Outcome::Deferred(Timestamp(400))),
+    ] {
+        run(&mut s, 21, complete(e, token, out)).unwrap();
+        assert_eq!(s.next_wake_at(), Some(Timestamp(30)));
+        assert_eq!(s.monitor(mid(1)).unwrap().next_window, 3);
+    }
+    s.advance_clock(Timestamp(30));
+    assert_eq!(dispatch(&mut s, e).attempt, AttemptId(4));
+}
+#[test]
+fn policy_overflow_is_invalid_and_never_parks_or_consumes_a_lease() {
+    let mut s = setup();
+    let p = SchedulePolicy {
+        name: "cadence".into(),
+        default_cadence_ms: nz(50),
+        rules: vec![
+            rule(NextScheduleAction::FixedDelay { delay_ms: nz(2) }, 1),
+            rule(NextScheduleAction::PhaseAligned { period_ms: nz(20) }, 2),
+            rule(
+                NextScheduleAction::StreakBackoff {
+                    counter_slot: 0,
+                    base_ms: nz(2),
+                    max_ms: nz(5),
+                    park_at: None,
+                },
+                3,
+            ),
+            rule(NextScheduleAction::Park, 4),
+        ],
+    };
+    run(&mut s, 0, Command::PutPolicy(p.clone())).unwrap();
+    run(&mut s, 0, create(monitor(1))).unwrap();
+    let e = Entity::Monitor(mid(1));
+    let token = dispatch(&mut s, e);
+    let original = s.monitor(mid(1)).unwrap();
+    for tag in 0..=3 {
+        let mut m = original.clone();
+        assert_eq!(
+            p.advance(&mut m, Timestamp(u64::MAX), tag, 0),
+            Err(CoreError::Invalid)
+        );
+        assert!(&m == original);
+    }
+    let mut tx = TxOverlay::new(&s, 1, Timestamp(u64::MAX)).unwrap();
+    for tag in 0..=3 {
+        assert_eq!(
+            tx.stage(complete(e, token, policy(tag))),
+            Err(CoreError::Invalid)
+        );
+    }
+    tx.stage(complete(e, token, policy(4))).unwrap();
+    let batch = tx.into_delta_batch();
+    s.apply_batch(&batch);
+    assert_eq!(s.next_wake_at(), None);
+    assert_eq!(s.metrics().load().unfinished, 0);
+}
+#[test]
+fn quota_checks_bounds_and_inherits_other_lanes_until_rollover() {
+    let mut s = setup();
+    for (window, pool_limit, lane_limit) in [(0, 5, 4), (1, 0, 0), (1, 4, 5)] {
+        let mut bad = charged(1, "a", 1);
+        let q = bad.quota.as_mut().unwrap();
+        q.window = window;
+        q.pool_limit = pool_limit;
+        q.lane_limit = lane_limit;
+        assert_eq!(
+            run(&mut s, 0, Command::SubmitJob(bad)),
+            Err(CoreError::Invalid)
+        );
+        assert!(s.quota("pool").is_none());
+    }
+    run(&mut s, 0, Command::SubmitJob(charged(1, "a", 3))).unwrap();
+    let mut tx = TxOverlay::new(&s, 1, Timestamp(1)).unwrap();
+    let mut other = charged(2, "b", 1);
+    other.quota.as_mut().unwrap().lane = "other".into();
+    tx.stage(Command::SubmitJob(other)).unwrap();
+    let mut third = charged(3, "c", 2);
+    third.quota.as_mut().unwrap().pool_limit = 10;
+    assert_eq!(
+        tx.stage(Command::SubmitJob(third.clone())),
+        Err(CoreError::QuotaExhausted)
+    );
+    third.quota.as_mut().unwrap().window = 2;
+    tx.stage(Command::SubmitJob(third)).unwrap();
+    let batch = tx.into_delta_batch();
+    s.apply_batch(&batch);
+    let w = s.quota("pool").unwrap();
+    assert_eq!(w.window, 2);
+    assert_eq!(w.total, 2);
+    assert_eq!(w.lanes.len(), 1);
+    assert_eq!(w.lanes.get("lane"), Some(&2));
+}
+
+#[test]
+fn job_cannot_downgrade_protected_progress_on_yield() {
+    let mut s = setup();
+    let entity = Entity::Job(jid(1));
+    run(&mut s, 0, Command::SubmitJob(job(1))).unwrap();
+    let yield_progress = |token, rebuildable| {
+        complete(
+            entity,
+            token,
+            Outcome::Yield {
+                until: Timestamp(0),
+                checkpoint: cp(rebuildable),
+                class: None,
+            },
+        )
+    };
+    let first = dispatch(&mut s, entity);
+    run(&mut s, 0, yield_progress(first, false)).unwrap();
+    let second = dispatch(&mut s, entity);
+    assert_eq!(
+        run(&mut s, 0, yield_progress(second, true)),
+        Err(CoreError::Invalid)
+    );
+    assert!(s.job(jid(1)).unwrap().checkpoint == Some(cp(false)));
+    run(&mut s, 0, complete(entity, second, Outcome::Completed)).unwrap();
 }

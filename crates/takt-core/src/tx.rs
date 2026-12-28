@@ -138,7 +138,14 @@ impl<'a> TxOverlay<'a> {
                     self.policies.insert(*id, p.clone());
                 }
                 Change::Charge(pool, debit) => {
-                    debit.apply(self.quotas.entry(pool.clone()).or_default())
+                    let window = self.quotas.entry(pool.clone()).or_insert_with(|| {
+                        self.base
+                            .quota(pool)
+                            .filter(|w| w.window == debit.window)
+                            .cloned()
+                            .unwrap_or_default()
+                    });
+                    debit.apply(window);
                 }
                 Change::Summary(id, summary) => {
                     if let Some(mut r) = self.receipt(*id).cloned() {
@@ -390,20 +397,13 @@ impl Scratch<'_, '_> {
         } else {
             None
         };
-        let due = match s.cadence {
-            Cadence::FixedInterval {
-                anchor,
-                interval_ms,
-                missed,
-                ..
-            } => {
-                valid(!matches!(missed,MissedPolicy::CatchUp(n) if n.get()>1024))?;
-                Timestamp(
-                    window
-                        .checked_mul(interval_ms.get())
-                        .and_then(|v| v.checked_add(anchor.0))
-                        .ok_or(CoreError::Invalid)?,
-                )
+        let continued = old.filter(|m| {
+            s.reset_first_window.is_none()
+                && std::mem::discriminant(&m.cadence) == std::mem::discriminant(&s.cadence)
+        });
+        match s.cadence {
+            Cadence::FixedInterval { missed, .. } => {
+                valid(!matches!(missed, MissedPolicy::CatchUp(n) if n.get()>1024))?;
             }
             Cadence::PolicyDriven {
                 policy,
@@ -412,17 +412,33 @@ impl Scratch<'_, '_> {
             } => {
                 self.tx.policy(policy)?;
                 self.tx.class(healthy_class)?;
-                s.initial_due
             }
-            _ => s.initial_due,
+            Cadence::CompletionDriven { .. } => (),
+        }
+        let next_due = if !s.enabled || (flight.is_some() && !s.cadence.parallel()) {
+            None
+        } else if let Some(m) = continued {
+            if m.status == MonitorStatus::Paused && m.condition != PARKED {
+                Some(s.initial_due)
+            } else {
+                m.next_due
+            }
+        } else if let Cadence::FixedInterval {
+            anchor,
+            interval_ms,
+            ..
+        } = s.cadence
+        {
+            Some(
+                anchor.after(
+                    window
+                        .checked_mul(interval_ms.get())
+                        .ok_or(CoreError::Invalid)?,
+                )?,
+            )
+        } else {
+            Some(s.initial_due)
         };
-        let parallel = matches!(
-            s.cadence,
-            Cadence::FixedInterval {
-                overlap: OverlapPolicy::Parallel,
-                ..
-            }
-        );
         let m = Monitor {
             id: s.id,
             revision,
@@ -433,16 +449,16 @@ impl Scratch<'_, '_> {
             },
             kind: s.work.kind,
             initial_class: s.work.class,
-            current_class: s.work.class,
+            current_class: continued.map_or(s.work.class, |m| m.current_class),
             exec_spec: s.work.exec_spec,
             payload_version: s.work.payload_version,
             payload: s.work.payload,
             cadence: s.cadence,
             next_window: window,
-            next_due: (s.enabled && (flight.is_none() || parallel)).then_some(due),
-            condition: 0,
-            streak_counters: [0; 2],
-            failures: 0,
+            next_due,
+            condition: continued.map_or(0, |m| m.condition),
+            streak_counters: continued.map_or([0; 2], |m| m.streak_counters),
+            failures: continued.map_or(0, |m| m.failures),
             checkpoint: old
                 .filter(|_| s.reset_first_window.is_none())
                 .and_then(|m| m.checkpoint.clone()),
@@ -556,26 +572,23 @@ impl Scratch<'_, '_> {
                 .or_else(|| tx.owners.get(key).copied())
                 .unwrap_or_else(|| tx.base.owner(key));
             if let Some(id) = owner {
-                if !page {
+                if self.job(id)?.held_failure() {
+                    // Scratch keeps the acknowledgement tentative until all
+                    // quota and capacity checks for the replacement succeed.
+                    self.ack(id, RetentionHold::UntilFailureAck)?;
+                } else if page {
+                    return Ok(StageResult::Duplicate(id));
+                } else {
                     return Err(CoreError::AdmissionOccupied);
                 }
-                if !self.job(id)?.held_failure() {
-                    return Ok(StageResult::Duplicate(id));
-                }
-                self.ack(id, RetentionHold::UntilFailureAck)?;
             }
         }
         if let Some(c) = s.quota {
-            let base = tx.base.quota(&c.pool);
-            let staged = tx.quotas.get(&c.pool);
-            let mut window = staged.or(base).map_or(0, |w| w.window);
-            let mut total = staged.or(base).map_or(0, |w| w.total);
-            let mut lane = staged
+            let current = tx.quotas.get(&c.pool).or_else(|| tx.base.quota(&c.pool));
+            let mut window = current.map_or(0, |w| w.window);
+            let mut total = current.map_or(0, |w| w.total);
+            let mut lane = current
                 .and_then(|w| w.lanes.get(&c.lane))
-                .or_else(|| {
-                    base.filter(|w| w.window == window)
-                        .and_then(|w| w.lanes.get(&c.lane))
-                })
                 .copied()
                 .unwrap_or_default();
             for change in &self.changes {
@@ -673,13 +686,7 @@ impl Scratch<'_, '_> {
                     return Err(CoreError::NotReady);
                 }
                 let token = self.tx.token(m.last_attempt)?;
-                let parallel = matches!(
-                    m.cadence,
-                    Cadence::FixedInterval {
-                        overlap: OverlapPolicy::Parallel,
-                        ..
-                    }
-                );
+                let parallel = m.cadence.parallel();
                 if let Some(f) = &mut m.in_flight {
                     if !parallel {
                         return Err(CoreError::NotReady);
@@ -770,9 +777,7 @@ impl Scratch<'_, '_> {
                     self.tx.class(c)?;
                     j.work.class = c;
                 }
-                if replace(j.checkpoint.as_ref(), &checkpoint)? {
-                    j.checkpoint = Some(checkpoint);
-                }
+                j.checkpoint = Some(replace(j.checkpoint.as_ref(), checkpoint)?);
                 until
             }
             _ => return Err(CoreError::Invalid),
@@ -815,6 +820,9 @@ impl Scratch<'_, '_> {
             m.in_flight = None;
         }
         let spec = self.tx.spec(m.exec_spec)?;
+        // Parallel dispatch already advanced the periodic cursor. A result
+        // for one window has no authority to move another window's deadline.
+        let parallel_window = token.is_some() && m.cadence.parallel();
         let previous = m.failures;
         m.failures = 0;
         let mut emit = None;
@@ -840,30 +848,33 @@ impl Scratch<'_, '_> {
                     min_spacing_ms,
                     carry_progress,
                 } => {
-                    m.next_due = now.0.checked_add(min_spacing_ms.get()).map(Timestamp);
+                    m.next_due = Some(now.after(min_spacing_ms.get())?);
                     if !carry_progress && matches!(out, Outcome::Completed) {
                         m.checkpoint = None;
                     }
                 }
                 Cadence::PolicyDriven { policy, .. } => {
-                    m.next_due = now
-                        .0
-                        .checked_add(self.tx.policy(policy)?.default_cadence_ms.get())
-                        .map(Timestamp)
+                    m.next_due = Some(now.after(self.tx.policy(policy)?.default_cadence_ms.get())?)
                 }
             },
             Outcome::Deferred(t) => {
                 m.failures = previous;
-                m.next_due = Some(t);
+                if !parallel_window {
+                    m.next_due = Some(t);
+                }
             }
             Outcome::Retryable { until, .. } => {
                 m.failures = previous.saturating_add(1);
-                m.next_due = (m.failures < spec.max_failures)
-                    .then(|| until.unwrap_or_else(|| spec.retry_at(now, m.failures)));
+                if !parallel_window {
+                    m.next_due = (m.failures < spec.max_failures)
+                        .then(|| until.unwrap_or_else(|| spec.retry_at(now, m.failures)));
+                }
             }
             Outcome::PermanentFailure { .. } => {
                 m.failures = previous.saturating_add(1);
-                m.next_due = None;
+                if !parallel_window {
+                    m.next_due = None;
+                }
             }
             Outcome::Yield {
                 until,
@@ -875,10 +886,10 @@ impl Scratch<'_, '_> {
                     self.tx.class(c)?;
                     m.current_class = c;
                 }
-                if replace(m.checkpoint.as_deref(), &checkpoint)? {
-                    m.checkpoint = Some(Box::new(checkpoint));
+                m.checkpoint = Some(Box::new(replace(m.checkpoint.as_deref(), checkpoint)?));
+                if !parallel_window {
+                    m.next_due = Some(until);
                 }
-                m.next_due = Some(until);
             }
             Outcome::CompletionNext {
                 next_due,
@@ -897,15 +908,16 @@ impl Scratch<'_, '_> {
                     self.tx.class(c)?;
                     m.current_class = c;
                 }
+                valid(!skipped || m.checkpoint.as_ref().is_none_or(|cp| cp.rebuildable))?;
                 if let Some(cp) = progress {
-                    if replace(m.checkpoint.as_deref(), &cp)? && !skipped {
+                    let cp = replace(m.checkpoint.as_deref(), cp)?;
+                    if !skipped {
                         m.checkpoint = Some(Box::new(cp));
                     }
                 } else if !carry_progress && !skipped {
                     m.checkpoint = None;
                 }
-                m.next_due =
-                    Some(next_due.max(Timestamp(now.0.saturating_add(min_spacing_ms.get()))));
+                m.next_due = Some(next_due.max(now.after(min_spacing_ms.get())?));
             }
             Outcome::EmitBatch {
                 next_due,
@@ -919,23 +931,12 @@ impl Scratch<'_, '_> {
                         && ack_failures.len() <= 64
                         && children.iter().map(|j| j.work.payload.len()).sum::<usize>() <= 131072,
                 )?;
-                if replace(m.checkpoint.as_deref(), &checkpoint)? {
-                    m.checkpoint = Some(Box::new(checkpoint));
-                }
+                m.checkpoint = Some(Box::new(replace(m.checkpoint.as_deref(), checkpoint)?));
                 m.next_due = Some(next_due);
                 emit = Some((children, ack_failures));
             }
         }
-        if m.status != MonitorStatus::Enabled
-            || m.in_flight.is_some()
-                && !matches!(
-                    m.cadence,
-                    Cadence::FixedInterval {
-                        overlap: OverlapPolicy::Parallel,
-                        ..
-                    }
-                )
-        {
+        if m.status != MonitorStatus::Enabled || (m.in_flight.is_some() && !m.cadence.parallel()) {
             m.next_due = None;
         }
         self.put_monitor(m, false)?;
@@ -951,7 +952,7 @@ impl Scratch<'_, '_> {
     }
 }
 
-fn replace(old: Option<&Checkpoint>, new: &Checkpoint) -> Result<bool, CoreError> {
-    valid(new.data.len() <= 4096)?;
-    Ok(!new.rebuildable || old.is_none_or(|c| c.rebuildable))
+fn replace(old: Option<&Checkpoint>, new: Checkpoint) -> Result<Checkpoint, CoreError> {
+    valid(new.data.len() <= 4096 && (!new.rebuildable || old.is_none_or(|c| c.rebuildable)))?;
+    Ok(new)
 }

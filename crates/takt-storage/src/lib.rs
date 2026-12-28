@@ -81,6 +81,12 @@ struct Shared<D: WalIo> {
     used: AtomicU64,
     durable: AtomicU64,
     cut: AtomicU64,
+    capture_ns: AtomicU64,
+    compress_ns: AtomicU64,
+    publish_ns: AtomicU64,
+    sync_ns: AtomicU64,
+    batch: AtomicU64,
+    written: AtomicU64,
     unsnapped: AtomicU64,
 }
 
@@ -157,6 +163,12 @@ impl<D: WalIo> Storage<D> {
             used: AtomicU64::new(0),
             durable: AtomicU64::new(0),
             cut: AtomicU64::new(0),
+            capture_ns: AtomicU64::new(0),
+            compress_ns: AtomicU64::new(0),
+            publish_ns: AtomicU64::new(0),
+            sync_ns: AtomicU64::new(0),
+            batch: AtomicU64::new(0),
+            written: AtomicU64::new(0),
             unsnapped: AtomicU64::new(0),
         });
         let mut state = snapshot::recover(&shared)?;
@@ -171,6 +183,22 @@ impl<D: WalIo> Storage<D> {
             },
             state,
         ))
+    }
+    pub fn snapshot_index(&self) -> u64 {
+        self.shared.cut.load(Ordering::Acquire)
+    }
+    pub fn snapshot_timings(&self) -> [std::time::Duration; 3] {
+        let s = &self.shared;
+        [&s.capture_ns, &s.compress_ns, &s.publish_ns]
+            .map(|ns| std::time::Duration::from_nanos(ns.load(Ordering::Acquire)))
+    }
+    pub fn writer_stats(&self) -> (u64, u64, u64) {
+        let s = &self.shared;
+        (
+            s.sync_ns.load(Ordering::Acquire),
+            s.batch.load(Ordering::Acquire),
+            s.written.load(Ordering::Acquire),
+        )
     }
     pub fn used_wal_bytes(&self) -> u64 {
         self.shared.used.load(Ordering::Acquire)

@@ -207,8 +207,21 @@ pub struct FairQueue {
     owners: Map<JobId, KindId>,
     weights: Map<KindId, u16>,
     served: u16,
+    suspended: rustc_hash::FxHashSet<KindId>,
 }
 impl FairQueue {
+    pub fn suspend(&mut self, k: KindId) {
+        self.suspended.insert(k);
+        if self.active.front() == Some(k) {
+            self.served = 0;
+        }
+        self.active.remove(k);
+    }
+    pub fn resume(&mut self, k: KindId) {
+        if self.suspended.remove(&k) && self.queues.get(&k).is_some_and(|q| q.ends.is_some()) {
+            self.active.append(k);
+        }
+    }
     pub fn weight(&mut self, k: KindId, w: u16) {
         self.weights.insert(k, w.max(1));
     }
@@ -217,7 +230,9 @@ impl FairQueue {
             return;
         }
         self.owners.insert(j, k);
-        self.active.append(k);
+        if !self.suspended.contains(&k) {
+            self.active.append(k);
+        }
         self.queues.entry(k).or_default().append(j);
     }
     pub fn remove(&mut self, j: JobId) {

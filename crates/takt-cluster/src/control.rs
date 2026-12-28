@@ -1,0 +1,505 @@
+use crate::{Engine, Error, Result, runtime::Actor, selector};
+use takt_core::{
+    self as c, Command,
+    CoreError::{Conflict, Invalid, Missing},
+    Entity, JobId, MonitorId, StageResult,
+};
+use takt_proto::{
+    decode::{self, uuid},
+    v1::*,
+    view,
+};
+use tonic::{Request, Response, Status};
+fn check(ok: bool) -> Result<()> {
+    ok.then_some(()).ok_or(Invalid.into())
+}
+fn limit(n: u32, max: u32) -> Result<usize> {
+    check((1..=max).contains(&n))?;
+    Ok(n as usize)
+}
+fn job(id: &str) -> Result<JobId> {
+    Ok(JobId(uuid(id)?))
+}
+fn monitor(id: &str) -> Result<MonitorId> {
+    Ok(MonitorId(uuid(id)?))
+}
+fn consistency(n: i32) -> Result<()> {
+    check(Consistency::try_from(n).is_ok())
+}
+impl Engine {
+    async fn control_rpc<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        f: impl FnOnce(&mut Actor) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<Response<T>, Status> {
+        let start = std::time::Instant::now();
+        let result = self.call(f).await.map(Response::new).map_err(Status::from);
+        self.probes
+            .rpc("control", method, start, result.as_ref().err());
+        result
+    }
+}
+#[tonic::async_trait]
+impl control_service_server::ControlService for Engine {
+    async fn put_policy(
+        &self,
+        request: Request<PutPolicyRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("put_policy", move |a| {
+            selector(r.shard_id)?;
+            a.port.transact(|tx| {
+                let policy = decode::policy(tx, r.policy.ok_or(Invalid)?)?;
+                Ok(tx.stage(Command::PutPolicy(policy))?)
+            })
+        })
+        .await
+    }
+    async fn list_policies(
+        &self,
+        request: Request<ListPoliciesRequest>,
+    ) -> std::result::Result<Response<ListPoliciesResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("list_policies", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            let mut policies = s
+                .policies()
+                .map(|p| view::policy(s, p))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            policies.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            Ok(ListPoliciesResponse {
+                position: Some(view::position(s)),
+                policies,
+            })
+        })
+        .await
+    }
+    async fn upsert_monitor(
+        &self,
+        request: Request<UpsertMonitorRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("upsert_monitor", move |a| {
+            let spec = r.spec.as_ref().ok_or(Invalid)?;
+            a.validate(spec.execution.as_ref())?;
+            let id = monitor(&spec.id)?;
+            let cancel = r.update_mode() == UpdateMode::ImmediateCancelInFlight;
+            let v = a.port.transact(|tx| Ok(decode::upsert(tx, r)?))?;
+            a.wake_entity(Entity::Monitor(id));
+            if cancel {
+                a.cancel(Entity::Monitor(id), true)?;
+            }
+            Ok(v)
+        })
+        .await
+    }
+    async fn delete_monitor(
+        &self,
+        request: Request<DeleteMonitorRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("delete_monitor", move |a| {
+            let id = monitor(&r.id)?;
+            let v = a.port.command(Command::DeleteMonitor {
+                id,
+                expected: c::Revision(r.expected_revision),
+            })?;
+            a.cancel(Entity::Monitor(id), true)?;
+            Ok(v)
+        })
+        .await
+    }
+    async fn get_monitor(
+        &self,
+        request: Request<GetMonitorRequest>,
+    ) -> std::result::Result<Response<MonitorDetail>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_monitor", move |a| {
+            let s = &a.port.state;
+            consistency(r.consistency)?;
+            Ok(view::detail(s, monitor(&r.id)?)?)
+        })
+        .await
+    }
+    async fn get_monitors(
+        &self,
+        request: Request<GetMonitorsRequest>,
+    ) -> std::result::Result<Response<GetMonitorsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_monitors", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            check((1..=64).contains(&r.ids.len()))?;
+            let mut monitors = Vec::new();
+            for id in r.ids {
+                monitors.push(view::detail(s, monitor(&id)?)?);
+            }
+            Ok(GetMonitorsResponse {
+                position: Some(view::position(s)),
+                monitors,
+            })
+        })
+        .await
+    }
+    async fn list_monitors(
+        &self,
+        request: Request<ListMonitorsRequest>,
+    ) -> std::result::Result<Response<ListMonitorsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("list_monitors", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            let n = limit(r.limit, 256)?;
+            let after = r.after_id.as_deref().map(monitor).transpose()?;
+            let mut rows: Vec<_> = s
+                .monitors()
+                .filter(|m| {
+                    after.is_none_or(|id| m.id > id)
+                        && r.kind
+                            .as_deref()
+                            .is_none_or(|k| s.kind_name(m.kind) == Some(k))
+                        && r.condition.is_none_or(|v| v == u32::from(m.condition))
+                })
+                .collect();
+            rows.sort_unstable_by_key(|m| m.id);
+            let more = rows.len() > n;
+            let monitors = rows
+                .into_iter()
+                .take(n)
+                .map(|m| view::monitor(s, m))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let next_after_id = monitors.last().filter(|_| more).map(|m| m.id.clone());
+            Ok(ListMonitorsResponse {
+                position: Some(view::position(s)),
+                monitors,
+                next_after_id,
+            })
+        })
+        .await
+    }
+    async fn submit_job(
+        &self,
+        request: Request<SubmitJobRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("submit_job", move |a| {
+            let spec = r.spec.ok_or(Invalid)?;
+            a.validate(spec.execution.as_ref())?;
+            a.port.transact(|tx| {
+                let j = decode::job(tx, spec)?;
+                Ok(tx.stage(Command::SubmitJob(j))?)
+            })
+        })
+        .await
+    }
+    async fn cancel_job(
+        &self,
+        request: Request<CancelJobRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("cancel_job", move |a| {
+            let id = job(&r.id)?;
+            let v = a.port.command(Command::CancelJob(id))?;
+            a.cancel(Entity::Job(id), false)?;
+            Ok(v)
+        })
+        .await
+    }
+    async fn acknowledge_failure(
+        &self,
+        request: Request<AcknowledgeJobRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("acknowledge_failure", move |a| {
+            a.port.command(Command::AcknowledgeFailure(job(&r.id)?))
+        })
+        .await
+    }
+    async fn acknowledge_terminal(
+        &self,
+        request: Request<AcknowledgeJobRequest>,
+    ) -> std::result::Result<Response<MutationReceipt>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("acknowledge_terminal", move |a| {
+            a.port.command(Command::AcknowledgeTerminal(job(&r.id)?))
+        })
+        .await
+    }
+    async fn reclaim_jobs(
+        &self,
+        request: Request<ReclaimJobsRequest>,
+    ) -> std::result::Result<Response<ReclaimJobsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("reclaim_jobs", move |a| {
+            selector(r.shard_id)?;
+            let n = limit(r.limit, 1024)?;
+            let mut reclaimed = 0;
+            let v = a.port.transact(|tx| {
+                let result = tx.stage(Command::ReclaimJobs(n as u16))?;
+                if let StageResult::Reclaimed(m) = result {
+                    reclaimed = m as u32;
+                }
+                Ok(result)
+            })?;
+            Ok(ReclaimJobsResponse {
+                position: v.position,
+                reclaimed,
+            })
+        })
+        .await
+    }
+    async fn get_job(
+        &self,
+        request: Request<GetJobRequest>,
+    ) -> std::result::Result<Response<JobView>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_job", move |a| {
+            let s = &a.port.state;
+            consistency(r.consistency)?;
+            let j = s.job(job(&r.id)?).ok_or(Missing)?;
+            Ok(JobView {
+                summary: Some(view::job(s, j)?),
+                checkpoint: j.checkpoint.as_ref().map(|cp| cp.data.to_vec()),
+            })
+        })
+        .await
+    }
+    async fn get_job_input(
+        &self,
+        request: Request<GetJobRequest>,
+    ) -> std::result::Result<Response<JobInputView>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_job_input", move |a| {
+            let s = &a.port.state;
+            consistency(r.consistency)?;
+            Ok(view::input(s, s.job(job(&r.id)?).ok_or(Missing)?)?)
+        })
+        .await
+    }
+    async fn get_failed_exclusive(
+        &self,
+        request: Request<GetFailedExclusiveRequest>,
+    ) -> std::result::Result<Response<JobInputView>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_failed_exclusive", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            let j = s
+                .owner(&r.exclusive_key)
+                .and_then(|id| s.job(id))
+                .filter(|j| j.held_failure())
+                .ok_or(Missing)?;
+            Ok(view::input(s, j)?)
+        })
+        .await
+    }
+    async fn list_jobs(
+        &self,
+        request: Request<ListJobsRequest>,
+    ) -> std::result::Result<Response<ListJobsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("list_jobs", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            let n = limit(r.limit, 256)?;
+            let after = r.after_id.as_deref().map(job).transpose()?;
+            check(r.phase.is_none_or(|p| JobPhase::try_from(p).is_ok()))?;
+            let mut rows: Vec<_> = s
+                .jobs()
+                .filter(|j| {
+                    after.is_none_or(|id| j.id > id)
+                        && r.kind
+                            .as_deref()
+                            .is_none_or(|k| s.kind_name(j.work.kind) == Some(k))
+                        && r.phase.is_none_or(|p| p == view::phase(j.phase()) as i32)
+                })
+                .collect();
+            rows.sort_unstable_by_key(|j| j.id);
+            let more = rows.len() > n;
+            let jobs = rows
+                .into_iter()
+                .take(n)
+                .map(|j| view::job(s, j))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let next_after_id = jobs.last().filter(|_| more).map(|j| j.id.clone());
+            Ok(ListJobsResponse {
+                position: Some(view::position(s)),
+                jobs,
+                next_after_id,
+            })
+        })
+        .await
+    }
+    async fn get_request(
+        &self,
+        request: Request<GetRequestInput>,
+    ) -> std::result::Result<Response<RequestView>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_request", move |a| {
+            let s = &a.port.state;
+            consistency(r.consistency)?;
+            let id = job(&r.job_id)?;
+            let v = s.receipt(id).ok_or(Missing)?;
+            if r.fingerprint.is_some_and(|f| f != v.fingerprint) {
+                return Err(Error::Core(Conflict));
+            }
+            Ok(view::request(s, id, v)?)
+        })
+        .await
+    }
+    async fn list_requests(
+        &self,
+        request: Request<ListRequestsInput>,
+    ) -> std::result::Result<Response<ListRequestsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("list_requests", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            let n = limit(r.limit, 100)?;
+            let before = r.before_job_id.as_deref().map(job).transpose()?;
+            let mut rows: Vec<_> = s
+                .receipts()
+                .filter(|(id, v)| {
+                    r.before_log_index.is_none_or(|i| {
+                        v.accepted_at_index < i
+                            || v.accepted_at_index == i && before.is_some_and(|b| *id < b)
+                    }) && r.namespace.as_ref().is_none_or(|k| *k == v.key.namespace)
+                        && r.subject.as_ref().is_none_or(|k| *k == v.subject)
+                })
+                .collect();
+            rows.sort_unstable_by_key(|(id, v)| std::cmp::Reverse((v.accepted_at_index, *id)));
+            let more = rows.len() > n;
+            let requests = rows
+                .into_iter()
+                .take(n)
+                .map(|(id, v)| view::request(s, id, v))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let last = requests.last().filter(|_| more);
+            Ok(ListRequestsResponse {
+                position: Some(view::position(s)),
+                next_before_log_index: last.and_then(|v| v.accepted_at.map(|p| p.log_index)),
+                next_before_job_id: last.map(|r| r.job_id.clone()),
+                requests,
+            })
+        })
+        .await
+    }
+    async fn get_quota_usage(
+        &self,
+        request: Request<GetQuotaUsageRequest>,
+    ) -> std::result::Result<Response<GetQuotaUsageResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_quota_usage", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            consistency(r.consistency)?;
+            check((1..=64).contains(&r.pools.len()))?;
+            let pools = r
+                .pools
+                .into_iter()
+                .map(|pool| {
+                    let q = s.quota(&pool);
+                    QuotaPoolUsage {
+                        pool,
+                        window: q.map_or(0, |q| q.window),
+                        lanes: q
+                            .into_iter()
+                            .flat_map(|q| q.lanes.iter().map(|(k, n)| (k.clone(), *n)))
+                            .collect(),
+                    }
+                })
+                .collect();
+            Ok(GetQuotaUsageResponse {
+                position: Some(view::position(s)),
+                pools,
+            })
+        })
+        .await
+    }
+    async fn get_admission_budgets(
+        &self,
+        request: Request<GetAdmissionBudgetsRequest>,
+    ) -> std::result::Result<Response<GetAdmissionBudgetsResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("get_admission_budgets", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            let counters = s.metrics().load();
+            let mut budgets = Vec::new();
+            let mut unfilled = 0;
+            for (i, (g, n)) in s
+                .budget()
+                .groups
+                .iter()
+                .zip(counters.budget_occupancy)
+                .enumerate()
+            {
+                unfilled += g.reserved_slots.saturating_sub(n);
+                budgets.push(AdmissionBudgetView {
+                    name: i.to_string(),
+                    kinds: g
+                        .kinds
+                        .iter()
+                        .filter_map(|k| s.kind_name(*k).map(String::from))
+                        .collect(),
+                    classes: g
+                        .classes
+                        .iter()
+                        .flatten()
+                        .filter_map(|c| s.class_name(*c).map(String::from))
+                        .collect(),
+                    max_unfinished: g.max_unfinished as u64,
+                    reserved_slots: g.reserved_slots as u64,
+                    unfinished: n as u64,
+                });
+            }
+            Ok(GetAdmissionBudgetsResponse {
+                position: Some(view::position(s)),
+                job_capacity: s.budget().capacity as u64,
+                job_retained: s.jobs().len() as u64,
+                reserved_unfilled: unfilled as u64,
+                budgets,
+            })
+        })
+        .await
+    }
+    async fn set_dispatch(
+        &self,
+        request: Request<SetDispatchRequest>,
+    ) -> std::result::Result<Response<SetDispatchResponse>, Status> {
+        let r = request.into_inner();
+        self.control_rpc("set_dispatch", move |a| {
+            let s = &a.port.state;
+            selector(r.shard_id)?;
+            a.dispatch = r.enabled;
+            Ok(SetDispatchResponse {
+                position: Some(view::position(s)),
+                dispatch_enabled: a.dispatch,
+            })
+        })
+        .await
+    }
+    async fn trigger_snapshot(
+        &self,
+        r: Request<TriggerSnapshotRequest>,
+    ) -> std::result::Result<Response<TriggerSnapshotResponse>, Status> {
+        let start = std::time::Instant::now();
+        let result = async {
+            selector(r.into_inner().shard_id)?;
+            Ok(Response::new(TriggerSnapshotResponse {
+                snapshot_position: Some(self.snapshot().await?),
+            }))
+        }
+        .await;
+        self.probes
+            .rpc("control", "trigger_snapshot", start, result.as_ref().err());
+        result
+    }
+}

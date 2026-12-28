@@ -1,0 +1,22 @@
+[package]
+name = "takt-sim"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+takt-core.workspace = true
+takt-storage.workspace = true
+
+[dev-dependencies]
+takt-governor.workspace = true
+rand.workspace = true
+sha2.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+takt-cluster.workspace = true
+takt-proto.workspace = true

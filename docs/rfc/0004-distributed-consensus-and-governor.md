@@ -165,3 +165,7 @@ Because Takt has native Raft consensus:
   2. If Pod-2 leads any shard, it gracefully transfers Raft leadership (`transfer_leadership`) to an up-to-date follower (< 200 ms), drains active streams, flushes WAL, and exits cleanly.
   3. Pod-2 restarts with new binary, replays local WAL (< 1s), catches up via Raft `AppendEntries`, and marks `/readyz = 200`.
   4. Zero manual `EndpointSlice` patching, zero file-lock contention, zero cluster downtime!
+
+### Local timer implementation
+
+Phase 1 uses Tokio's shared timer wheel for exact waiter deadlines in place of a second timer heap. Each waiter subscribes to one blocking pool and its lease lifetime. No periodic sweep runs. A per-pool ordered map permits immediate removal of cancelled waiters, including those in the middle of the queue.

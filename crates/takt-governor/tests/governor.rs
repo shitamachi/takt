@@ -1,0 +1,172 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+use std::time::Duration;
+use takt_core::{AttemptId, FencingToken, ShardId};
+use takt_governor::*;
+use tokio::time::{Instant, advance};
+fn key(id: u64) -> LeaseKey {
+    LeaseKey {
+        id,
+        token: FencingToken {
+            shard: ShardId(1),
+            term: 1,
+            log_index: id,
+            attempt: AttemptId(1),
+        },
+    }
+}
+fn add(g: &Governor, id: u64) {
+    assert!(
+        g.reserve(key(id), Instant::now() + Duration::from_secs(30), &[])
+            .unwrap()
+            .is_none()
+    );
+}
+fn pool() -> ResourcePoolPolicy {
+    ResourcePoolPolicy {
+        concurrency: 1,
+        acquire_on_charge: true,
+        ..Default::default()
+    }
+}
+fn call(n: &str) -> AcquireDemand {
+    AcquireDemand::scoped(n, 1)
+}
+#[tokio::test(start_paused = true)]
+async fn unrelated_traffic_never_repolls() {
+    let g = Governor::new(
+        [
+            ("a".into(), pool()),
+            ("b".into(), pool()),
+            ("c".into(), pool()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    add(&g, 1);
+    add(&g, 2);
+    g.acquire_batch(key(1), &[call("b")], false).await.unwrap();
+    let other = g.clone();
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = polls.clone();
+    let waiter = tokio::spawn(async move {
+        let ds = [call("a"), call("b")];
+        let mut pending = std::pin::pin!(other.acquire_batch(key(2), &ds, true));
+        std::future::poll_fn(|cx| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            pending.as_mut().poll(cx)
+        })
+        .await
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(g.usage()[0].used, 0);
+    assert_eq!(g.usage()[1].waiting, [1, 0, 0]);
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
+    let before = g.evaluations();
+    for _ in 0..10000 {
+        let grants = g.acquire_batch(key(1), &[call("c")], false).await.unwrap();
+        g.report(key(1), "c", grants[0].ticket, CallOutcome::Healthy)
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(g.evaluations() - before, 10000);
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
+    g.close(key(1));
+    assert_eq!(waiter.await.unwrap().unwrap().len(), 2);
+    g.close(key(2));
+    assert!(g.usage().iter().all(|u| u.used == 0 && u.waiting == [0; 3]));
+}
+#[tokio::test(start_paused = true)]
+async fn timers_probes_and_cancellation() {
+    let p = ResourcePoolPolicy {
+        per_second: 2,
+        burst: 1,
+        circuit: Some(CircuitPolicy {
+            failure_threshold: 1,
+            initial_delay_ms: 100,
+            max_delay_ms: 500,
+        }),
+        ..pool()
+    };
+    let g = Governor::new([("p".into(), p)].into()).unwrap();
+    add(&g, 1);
+    add(&g, 2);
+    let ds = [call("p")];
+    let t = g.acquire_batch(key(1), &ds, true).await.unwrap()[0].ticket;
+    for _ in 0..2 {
+        g.report(key(1), "p", t, CallOutcome::ResourceFailure)
+            .unwrap();
+    }
+    assert_eq!(g.usage()[0].failures, 1);
+    assert!(matches!(
+        g.acquire_batch(key(2), &ds, false).await,
+        Err(Error::Deferred(Cause::Circuit, 100))
+    ));
+    advance(Duration::from_millis(100)).await;
+    assert!(matches!(
+        g.acquire_batch(key(2), &ds, false).await,
+        Err(Error::Deferred(Cause::Rate, 400))
+    ));
+    g.acquire_batch(key(2), &ds, true).await.unwrap();
+    let other = g.clone();
+    let w = tokio::spawn(async move { other.acquire_batch(key(1), &[call("p")], true).await });
+    tokio::task::yield_now().await;
+    assert_eq!(g.usage()[0].waiting, [0, 0, 1]);
+    w.abort();
+    let _ = w.await;
+    assert_eq!(g.usage()[0].waiting, [0; 3]);
+    g.close(key(2));
+    assert_eq!(g.usage()[0].state, CircuitState::HalfOpen);
+    let t = g.acquire_batch(key(1), &ds, true).await.unwrap()[0].ticket;
+    g.report(key(1), "p", t, CallOutcome::Healthy).unwrap();
+    assert_eq!(g.usage()[0].state, CircuitState::Closed);
+}
+#[tokio::test(start_paused = true)]
+async fn deadline_wakes_capacity_and_declared_release_is_guarded() {
+    let g = Governor::new(
+        [
+            ("p".into(), pool()),
+            (
+                "base".into(),
+                ResourcePoolPolicy {
+                    concurrency: 1,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let initial = takt_core::ResourceDemand {
+        resource: "base".into(),
+        units: 1,
+        tokens: 0,
+        release_early: true,
+    };
+    let end = Instant::now() + Duration::from_millis(50);
+    g.reserve(key(1), end, &[initial]).unwrap();
+    add(&g, 2);
+    let t = g
+        .acquire_batch(
+            key(1),
+            &[AcquireDemand::declared("base", 1), call("p")],
+            false,
+        )
+        .await
+        .unwrap()[0]
+        .ticket;
+    assert_eq!(g.release(key(1), "base"), Err(Error::Invalid));
+    g.report(key(1), "base", t, CallOutcome::Healthy).unwrap();
+    g.release(key(1), "base").unwrap();
+    let other = g.clone();
+    let waiter = tokio::spawn(async move { other.acquire_batch(key(2), &[call("p")], true).await });
+    tokio::task::yield_now().await;
+    assert_eq!(g.usage()[1].waiting, [1, 0, 0]);
+    advance(Duration::from_millis(51)).await;
+    waiter.await.unwrap().unwrap();
+    g.close(key(2));
+    assert_eq!(g.usage()[1].used, 0);
+}

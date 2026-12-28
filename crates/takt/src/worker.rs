@@ -1,0 +1,391 @@
+use super::*;
+use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use wire::{
+    engine_frame::Payload as E, governor_service_client::GovernorServiceClient, outcome::Kind as K,
+    worker_frame::Payload as W,
+};
+pub struct Outcome(pub wire::Outcome);
+impl Outcome {
+    pub fn new(kind: K) -> Self {
+        Self(wire::Outcome { kind: Some(kind) })
+    }
+    pub fn completed() -> Self {
+        Self::new(K::Completed(wire::OutcomeCompleted {}))
+    }
+    pub fn policy_result(outcome_tag: u32, variant: u32) -> Self {
+        Self::new(K::PolicyResult(wire::OutcomePolicyResult {
+            outcome_tag,
+            variant,
+        }))
+    }
+    pub fn retryable() -> Self {
+        Self::new(K::Retryable(wire::OutcomeRetryable::default()))
+    }
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self::new(K::PermanentFailure(wire::OutcomePermanentFailure {
+            reason: reason.into(),
+        }))
+    }
+}
+pub trait Handler: Send + Sync + 'static {
+    type Error: Send;
+    fn execute(
+        &self,
+        ctx: ExecutionContext,
+        payload: Bytes,
+    ) -> impl Future<Output = std::result::Result<Outcome, Self::Error>> + Send;
+}
+type JobFuture = Pin<Box<dyn Future<Output = Outcome> + Send>>;
+type Handlers = HashMap<String, Arc<dyn Fn(ExecutionContext, Bytes) -> JobFuture + Send + Sync>>;
+#[derive(Clone)]
+enum Transport {
+    Local(Engine),
+    Remote(Connection),
+}
+pub struct ExecutionContext {
+    pub dispatch: wire::EngineDispatch,
+    cancel: CancellationToken,
+    governor: GovernorClient,
+}
+impl ExecutionContext {
+    pub fn governor(&self) -> &GovernorClient {
+        &self.governor
+    }
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+pub struct GovernorClient {
+    cancel: CancellationToken,
+    transport: Transport,
+    key: takt_governor::LeaseKey,
+}
+impl GovernorClient {
+    pub async fn acquire_batch(&self, ds: &[ResourceCallDemand]) -> Result<Vec<Grant>> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(Error::Interrupted),
+            result = self.acquire(ds,true) => result,
+        }
+    }
+    pub async fn try_acquire(&self, ds: &[ResourceCallDemand]) -> Result<Vec<Grant>> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
+        self.acquire(ds, false).await
+    }
+    async fn acquire(&self, ds: &[ResourceCallDemand], wait: bool) -> Result<Vec<Grant>> {
+        match &self.transport {
+            Transport::Local(e) => e
+                .governor
+                .acquire_batch(self.key, ds, wait)
+                .await
+                .map_err(|e| Error::from(Status::from(takt_cluster::Error::from(e)))),
+            Transport::Remote(c) => {
+                let demands = ds
+                    .iter()
+                    .map(|d| wire::AcquireDemand {
+                        pool: d.pool.clone(),
+                        units: d.units,
+                        tokens: d.tokens,
+                        scoped: d.scoped,
+                    })
+                    .collect();
+                let r = GovernorServiceClient::new(c.clone())
+                    .acquire_batch(wire::AcquireBatchRequest {
+                        lease_id: self.key.id,
+                        fencing_token: Some(takt_proto::view::token(self.key.token)),
+                        demands,
+                        wait_mode: if wait {
+                            wire::AcquireWaitMode::Wait
+                        } else {
+                            wire::AcquireWaitMode::NonBlocking
+                        } as i32,
+                    })
+                    .await?;
+                Ok(r.into_inner()
+                    .grants
+                    .into_iter()
+                    .map(|g| Grant {
+                        pool: g.pool,
+                        ticket: g.ticket,
+                    })
+                    .collect())
+            }
+        }
+    }
+    pub async fn report_all(&self, grants: &[Grant], outcome: CallOutcome) -> Result<()> {
+        for g in grants {
+            match &self.transport {
+                Transport::Local(e) => e
+                    .governor
+                    .report(self.key, &g.pool, g.ticket, outcome)
+                    .map_err(takt_cluster::Error::from)?,
+                Transport::Remote(c) => {
+                    let o = match outcome {
+                        CallOutcome::Healthy => wire::CallOutcome::Healthy,
+                        CallOutcome::ResourceFailure => wire::CallOutcome::ResourceFailure,
+                        CallOutcome::Neutral => wire::CallOutcome::Neutral,
+                    };
+                    GovernorServiceClient::new(c.clone())
+                        .report_call(wire::ReportCallRequest {
+                            lease_id: self.key.id,
+                            fencing_token: Some(takt_proto::view::token(self.key.token)),
+                            pool: g.pool.clone(),
+                            ticket: g.ticket,
+                            outcome: o as i32,
+                        })
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub async fn release(&self, pool: &str) -> Result<()> {
+        match &self.transport {
+            Transport::Local(e) => e
+                .governor
+                .release(self.key, pool)
+                .map_err(takt_cluster::Error::from)?,
+            Transport::Remote(c) => {
+                GovernorServiceClient::new(c.clone())
+                    .release_resource(wire::ReleaseResourceRequest {
+                        lease_id: self.key.id,
+                        fencing_token: Some(takt_proto::view::token(self.key.token)),
+                        pool: pool.to_owned(),
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+struct Worker {
+    handlers: Handlers,
+    id: String,
+    credits: u32,
+}
+impl Default for Worker {
+    fn default() -> Self {
+        Self {
+            handlers: HashMap::new(),
+            id: "embedded".into(),
+            credits: 16,
+        }
+    }
+}
+#[derive(Default)]
+pub struct Builder {
+    config: EmbeddedConfig,
+    worker: Worker,
+}
+impl Builder {
+    pub fn config(mut self, c: EmbeddedConfig) -> Self {
+        self.config = c;
+        self
+    }
+    pub fn data_dir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.config.data_dir = path.into();
+        self
+    }
+    pub fn wal_max_bytes(mut self, n: u64) -> Self {
+        self.config.storage.max_wal_bytes = n;
+        self.config.storage.segment_bytes = self.config.storage.segment_bytes.min(n);
+        self
+    }
+    pub fn resource_pool(mut self, name: impl Into<String>, p: ResourcePoolPolicy) -> Self {
+        self.config.pools.insert(name.into(), p);
+        self
+    }
+    pub async fn build(self) -> Result<EmbeddedEngine> {
+        let local = Engine::open(self.config).await?;
+        let stop = CancellationToken::new();
+        let task = if self.worker.handlers.is_empty() {
+            None
+        } else {
+            let run = self
+                .worker
+                .start(Transport::Local(local.clone()), stop.clone())
+                .await?;
+            Some(tokio::spawn(run))
+        };
+        Ok(EmbeddedEngine { local, task, stop })
+    }
+}
+pub struct RemoteWorker {
+    worker: Worker,
+    endpoint: Result<Endpoint>,
+    token: Option<String>,
+}
+impl RemoteWorker {
+    pub fn builder(addr: impl Into<String>) -> Self {
+        Self {
+            worker: Worker::default(),
+            endpoint: endpoint(addr),
+            token: None,
+        }
+    }
+    pub fn with_endpoint(ep: Endpoint) -> Self {
+        Self {
+            worker: Worker::default(),
+            endpoint: Ok(ep),
+            token: None,
+        }
+    }
+    pub fn bearer(mut self, t: impl Into<String>) -> Self {
+        self.token = Some(t.into());
+        self
+    }
+    pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        let conn = connect(self.endpoint?, self.token).await?;
+        self.worker
+            .start(Transport::Remote(conn), stop)
+            .await?
+            .await
+    }
+}
+macro_rules! registration {
+    ($t:ty) => {
+        impl $t {
+            pub fn worker_id(mut self, id: impl Into<String>) -> Self {
+                self.worker.id = id.into();
+                self
+            }
+            pub fn credits(mut self, n: u32) -> Self {
+                self.worker.credits = n;
+                self
+            }
+            pub fn handler<H: Handler>(mut self, kind: impl Into<String>, handler: H) -> Self {
+                let h = Arc::new(handler);
+                self.worker.handlers.insert(
+                    kind.into(),
+                    Arc::new(move |ctx, payload| {
+                        let h = h.clone();
+                        Box::pin(async move {
+                            h.execute(ctx, payload)
+                                .await
+                                .unwrap_or_else(|_| Outcome::retryable())
+                        })
+                    }),
+                );
+                self
+            }
+        }
+    };
+}
+registration!(Builder);
+registration!(RemoteWorker);
+type Frames = Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;
+impl Worker {
+    async fn start(
+        self,
+        t: Transport,
+        stop: CancellationToken,
+    ) -> Result<impl Future<Output = Result<()>> + Send> {
+        if self.handlers.is_empty() || !(1..=4096).contains(&self.credits) {
+            return Err(Error::Invalid);
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let register = wire::WorkerRegister {
+            worker_id: self.id,
+            shard_id: 1,
+            kinds: self.handlers.keys().cloned().collect(),
+            max_credits: self.credits,
+            ..Default::default()
+        };
+        tx.send(wire::WorkerFrame {
+            payload: Some(W::Register(register)),
+        })
+        .await
+        .map_err(|_| Error::Interrupted)?;
+        let rx = ReceiverStream::new(rx);
+        let mut frames: Frames = match &t {
+            Transport::Local(e) => Box::pin(e.session_stream(rx.map(Ok)).await?),
+            Transport::Remote(c) => Box::pin(
+                wire::worker_service_client::WorkerServiceClient::new(c.clone())
+                    .max_decoding_message_size(takt_proto::INPUT)
+                    .max_encoding_message_size(takt_proto::INPUT)
+                    .session(rx)
+                    .await?
+                    .into_inner(),
+            ),
+        };
+        let Some(E::Registered(r)) = frames.next().await.transpose()?.and_then(|f| f.payload)
+        else {
+            return Err(Error::Interrupted);
+        };
+        Ok(async move {
+            let root = CancellationToken::new();
+            let _guard = root.clone().drop_guard();
+            let mut active = HashMap::<u64, CancellationToken>::new();
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut tick =
+                tokio::time::interval(Duration::from_millis(r.heartbeat_interval_ms.max(1)));
+            let mut draining = false;
+            loop {
+                let send = tokio::select! {
+                    _ = stop.cancelled(), if !draining => {
+                        draining = true;
+                        W::Drain(wire::WorkerDrain::default())
+                    }
+                    _ = tick.tick() => W::Heartbeat(wire::WorkerHeartbeat {
+                        inflight_lease_ids: active.keys().copied().collect(),
+                    }),
+                    Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                        W::Complete(result.map_err(|_| Error::Interrupted)?)
+                    }
+                    frame = frames.next() => {
+                        let Some(p) = frame.transpose()?.and_then(|f| f.payload) else {
+                            return if draining && active.is_empty() { Ok(()) } else { Err(Error::Interrupted) };
+                        };
+                        match p {
+                            E::Cancel(c) => {
+                                if let Some(token) = active.get(&c.lease_id) {
+                                    token.cancel();
+                                }
+                            }
+                            E::CompleteAck(a) => { active.remove(&a.lease_id); }
+                            E::Dispatch(mut d) => {
+                                let id = d.lease_id;
+                                if active.contains_key(&id) || active.len() >= self.credits as usize {
+                                    return Err(Error::Invalid);
+                                }
+                                let token = d.fencing_token;
+                                let key = takt_governor::LeaseKey {
+                                    id,
+                                    token: takt_proto::decode::token(token).map_err(|_| Error::Invalid)?,
+                                };
+                                let handler = self.handlers.get(&d.kind).ok_or(Error::Invalid)?;
+                                let payload = std::mem::take(&mut d.payload).into();
+                                let cancel = root.child_token();
+                                active.insert(id, cancel.clone());
+                                let governor = GovernorClient {
+                                    transport: t.clone(), key, cancel: cancel.clone(),
+                                };
+                                let run = handler(ExecutionContext { dispatch: d, cancel, governor }, payload);
+                                tasks.spawn(async move {
+                                    wire::WorkerComplete {
+                                        lease_id: id,
+                                        fencing_token: token,
+                                        outcome: Some(run.await.0),
+                                        credit_replenish: 1,
+                                    }
+                                });
+                            }
+                            E::HeartbeatAck(_) => {}
+                            E::Registered(_) => return Err(Error::Invalid),
+                        }
+                        continue
+                    }
+                };
+                tx.send(wire::WorkerFrame {
+                    payload: Some(send),
+                })
+                .await
+                .map_err(|_| Error::Interrupted)?;
+            }
+        })
+    }
+}

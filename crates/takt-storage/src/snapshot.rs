@@ -102,6 +102,7 @@ impl<D: WalIo> Storage<D> {
         {
             return Err(Invalid);
         }
+        self.shared.capture_ns.store(0, Ordering::Release);
         let header = state.begin_cut().map_err(|_| Busy)?;
         let (send, rx) = mpsc::sync_channel(3);
         let before = self.shared.unsnapped.load(Ordering::Acquire);
@@ -150,10 +151,14 @@ impl<D: WalIo> Storage<D> {
         let Some(send) = &task.send else {
             return Ok(Publishing);
         };
-        let part = task
-            .pending
-            .take()
-            .unwrap_or_else(|| state.capture(128).map_or(Part::End, Part::Chunk));
+        let part = task.pending.take().unwrap_or_else(|| {
+            let start = std::time::Instant::now();
+            let part = state.capture(128).map_or(Part::End, Part::Chunk);
+            self.shared
+                .capture_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Release);
+            part
+        });
         let end = matches!(part, Part::End);
         match send.try_send(part) {
             Ok(()) if end => {
@@ -183,6 +188,7 @@ fn write<D: WalIo>(
     let tmp = path.with_extension("pending");
     let mut file = s.disk.open_or_create(&tmp)?;
     file.truncate(0)?;
+    let start = std::time::Instant::now();
     let mut enc = zstd_native::Encoder::new(
         Sink {
             file,
@@ -224,6 +230,9 @@ fn write<D: WalIo>(
     let plain = hash.finalize();
     enc.write_all(&plain)?;
     let mut sink = enc.finish()?;
+    s.compress_ns
+        .store(start.elapsed().as_nanos() as u64, Ordering::Release);
+    let publish = std::time::Instant::now();
     sink.file.sync_data()?;
     s.disk.rename(&tmp, &path)?;
     s.disk.sync_dir(&dir)?;
@@ -255,6 +264,8 @@ fn write<D: WalIo>(
         }
     }
     s.disk.sync_dir(&dir)?;
+    s.publish_ns
+        .store(publish.elapsed().as_nanos() as u64, Ordering::Release);
     Ok(h.index)
 }
 /// Hash the compressed bytes as the decoder consumes the snapshot.

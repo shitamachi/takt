@@ -1,0 +1,309 @@
+use crate::WorkerSessionHub;
+use axum::{
+    Router,
+    extract::State,
+    http::{StatusCode, header},
+    routing::get,
+};
+use prometheus_client::{
+    encoding::text::encode,
+    metrics::{
+        counter::Counter,
+        family::Family,
+        gauge::Gauge,
+        histogram::{Histogram, exponential_buckets},
+    },
+    registry::Registry,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use takt_core::{JobPhase, ShardState};
+use takt_governor::{CircuitState, Governor};
+use takt_storage::{LocalDisk, Storage};
+type Labels = Vec<(&'static str, String)>;
+type Gauges = Family<Labels, Gauge>;
+type Histograms = Family<Labels, Histogram>;
+fn seconds() -> Histogram {
+    Histogram::new(exponential_buckets(0.00001, 2.0, 22))
+}
+fn series(r: &mut Registry, name: &str) -> Histograms {
+    let f = Histograms::new_with_constructor(seconds);
+    r.register(name, name, f.clone());
+    f
+}
+struct Metrics {
+    ready: AtomicBool,
+    registry: Registry,
+    gauges: HashMap<&'static str, Gauges>,
+    gov: Governor,
+    pools: HashSet<String>,
+    written: Counter,
+    fsync: Histogram,
+    batch: Histogram,
+    snapshot: Histograms,
+    rpc: Family<Labels, Counter>,
+    duration: Histograms,
+    acquire: Histograms,
+    completed: Family<Labels, Counter>,
+}
+#[derive(Clone)]
+pub struct Probes(Arc<Metrics>);
+fn shard() -> Labels {
+    vec![("shard", "1".into())]
+}
+fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
+    labels.push((k, v.into()));
+    labels
+}
+impl Probes {
+    pub(crate) fn new(gov: &Governor) -> Self {
+        let mut registry = Registry::default();
+        let mut gauges = HashMap::new();
+        for name in [
+            "takt_build_info",
+            "takt_shard_role",
+            "takt_raft_term",
+            "takt_raft_commit_index",
+            "takt_raft_applied_index",
+            "takt_wal_bytes_used",
+            "takt_monitors_total",
+            "takt_monitors_due",
+            "takt_monitors_oldest_overdue_seconds",
+            "takt_jobs_total",
+            "takt_jobs_held_total",
+            "takt_admission_budget_unfinished",
+            "takt_admission_budget_limit",
+            "takt_worker_sessions_active",
+            "takt_worker_credits_used",
+            "takt_worker_credits_total",
+            "takt_governor_pool_used",
+            "takt_governor_pool_limit",
+            "takt_governor_waiters",
+            "takt_governor_circuit_state",
+        ] {
+            let f = Gauges::default();
+            registry.register(name, name, f.clone());
+            gauges.insert(name, f);
+        }
+        let rpc = Family::default();
+        registry.register("takt_rpc_requests", "RPC requests", rpc.clone());
+        let completed = Family::default();
+        registry.register(
+            "takt_dispatch_outcomes",
+            "Committed completions",
+            completed.clone(),
+        );
+        let duration = series(&mut registry, "takt_rpc_duration_seconds");
+        let acquire = series(&mut registry, "takt_governor_acquire_duration_seconds");
+        let snapshot = series(&mut registry, "takt_snapshot_duration_seconds");
+        let written = Counter::default();
+        let fsync = seconds();
+        let batch = Histogram::new(exponential_buckets(1., 2., 9));
+        let r = registry.sub_registry_with_label(("shard".into(), "1".into()));
+        r.register("takt_wal_written_bytes", "WAL frame bytes", written.clone());
+        r.register("takt_wal_fsync_duration_seconds", "WAL sync", fsync.clone());
+        r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
+        let probes = Self(Arc::new(Metrics {
+            ready: AtomicBool::new(false),
+            registry,
+            gauges,
+            gov: gov.clone(),
+            pools: gov.policies().into_iter().map(|(k, _)| k).collect(),
+            written,
+            fsync,
+            batch,
+            snapshot,
+            rpc,
+            duration,
+            acquire,
+            completed,
+        }));
+        probes.set(
+            "takt_build_info",
+            vec![
+                ("version", env!("CARGO_PKG_VERSION").into()),
+                ("mode", "standalone".into()),
+            ],
+            1,
+        );
+        probes.set("takt_shard_role", add(shard(), "role", "standalone"), 1);
+        probes
+    }
+    fn set(&self, name: &str, l: Labels, v: u64) {
+        if let Some(f) = self.0.gauges.get(name) {
+            f.get_or_create(&l).set(v.min(i64::MAX as u64) as i64);
+        }
+    }
+    pub fn is_ready(&self) -> bool {
+        self.0.ready.load(Ordering::Acquire)
+    }
+    pub(crate) fn ready(&self, v: bool) {
+        self.0.ready.store(v, Ordering::Release);
+    }
+    pub fn readiness(&self) -> StatusCode {
+        if self.is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+    pub fn http(&self) -> Router {
+        Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/readyz",
+                get(|State(p): State<Probes>| async move { p.readiness() }),
+            )
+            .route(
+                "/metrics",
+                get(|State(p): State<Probes>| async move {
+                    (
+                        [(
+                            header::CONTENT_TYPE,
+                            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                        )],
+                        p.render(),
+                    )
+                }),
+            )
+            .with_state(self.clone())
+    }
+    pub fn render(&self) -> String {
+        for u in self.0.gov.usage() {
+            let l = vec![("pool", u.name)];
+            self.set("takt_governor_pool_used", l.clone(), u.used.into());
+            self.set("takt_governor_pool_limit", l.clone(), u.limit.into());
+            for (cause, n) in ["capacity", "rate", "circuit"].into_iter().zip(u.waiting) {
+                self.set(
+                    "takt_governor_waiters",
+                    add(l.clone(), "cause", cause),
+                    n.into(),
+                );
+            }
+            for (state, v) in [
+                ("closed", CircuitState::Closed),
+                ("open", CircuitState::Open),
+                ("half_open", CircuitState::HalfOpen),
+            ] {
+                self.set(
+                    "takt_governor_circuit_state",
+                    add(l.clone(), "state", state),
+                    u64::from(u.state == v),
+                );
+            }
+        }
+        let mut out = String::new();
+        let _ = encode(&mut out, &self.0.registry);
+        out
+    }
+    pub(crate) fn committed(&self, s: &ShardState, store: &Storage<LocalDisk>) {
+        self.set("takt_raft_term", shard(), s.term());
+        self.set("takt_raft_applied_index", shard(), s.index());
+        self.set("takt_raft_commit_index", shard(), store.durable_index());
+        self.set("takt_wal_bytes_used", shard(), store.used_wal_bytes());
+        let (ns, n, written) = store.writer_stats();
+        if written > self.0.written.get() {
+            self.0.written.inc_by(written - self.0.written.get());
+            self.0.fsync.observe(ns as f64 / 1e9);
+            self.0.batch.observe(n as f64);
+        }
+    }
+    pub(crate) fn tick(&self, s: &ShardState, hub: &WorkerSessionHub) {
+        let (sessions, used, total) = hub.stats();
+        self.set("takt_worker_sessions_active", shard(), sessions as u64);
+        let all = add(shard(), "kind", "<all>");
+        self.set("takt_worker_credits_used", all.clone(), used as u64);
+        self.set("takt_worker_credits_total", all.clone(), total);
+        let m = s.metrics().load();
+        for kind in s.metric_kinds() {
+            let (n, limit) = hub.slots(kind);
+            let l = add(shard(), "kind", kind);
+            self.set("takt_worker_credits_total", l.clone(), limit);
+            self.set("takt_worker_credits_used", l, n);
+        }
+        for (kind, counts, due, old) in s.monitor_totals() {
+            let all = add(shard(), "kind", kind);
+            self.set("takt_monitors_due", all.clone(), due as u64);
+            self.set(
+                "takt_monitors_oldest_overdue_seconds",
+                all.clone(),
+                old.map_or(0, |t| s.now().0.saturating_sub(t.0) / 1000),
+            );
+            for (i, n) in counts.into_iter().enumerate() {
+                self.set(
+                    "takt_monitors_total",
+                    add(all.clone(), "condition", i.to_string()),
+                    n as u64,
+                );
+            }
+        }
+        use JobPhase::*;
+        for p in [
+            Scheduled, Running, Cancelling, Succeeded, Skipped, Failed, Cancelled,
+        ] {
+            self.set(
+                "takt_jobs_total",
+                add(shard(), "phase", format!("{p:?}").to_lowercase()),
+                m.jobs_by_phase.get(&p).copied().unwrap_or_default() as u64,
+            );
+        }
+        for (hold, n) in [("failure", m.held_failures), ("terminal", m.held_terminals)] {
+            self.set("takt_jobs_held_total", add(shard(), "hold", hold), n as u64);
+        }
+        for (i, (g, n)) in s.budget().groups.iter().zip(m.budget_occupancy).enumerate() {
+            let l = add(shard(), "budget", i.to_string());
+            self.set("takt_admission_budget_unfinished", l.clone(), n as u64);
+            self.set("takt_admission_budget_limit", l, g.max_unfinished as u64);
+        }
+    }
+    pub(crate) fn completed(&self, kind: &str, outcome: &str) {
+        self.0
+            .completed
+            .get_or_create(&add(add(shard(), "kind", kind), "outcome", outcome))
+            .inc();
+    }
+    pub(crate) fn snapshot(&self, stage: &str, d: Duration) {
+        self.0
+            .snapshot
+            .get_or_create(&add(shard(), "stage", stage))
+            .observe(d.as_secs_f64());
+    }
+    pub(crate) fn acquire(&self, p: &str, d: Duration, ok: bool) {
+        if self.0.pools.contains(p) {
+            self.0
+                .acquire
+                .get_or_create(&vec![
+                    ("pool", p.into()),
+                    ("outcome", if ok { "granted" } else { "denied" }.into()),
+                ])
+                .observe(d.as_secs_f64());
+        }
+    }
+    pub(crate) fn rpc(
+        &self,
+        service: &str,
+        method: &str,
+        start: Instant,
+        e: Option<&tonic::Status>,
+    ) {
+        let l = vec![
+            ("service", service.into()),
+            ("method", method.into()),
+            (
+                "code",
+                format!("{:?}", e.map_or(tonic::Code::Ok, tonic::Status::code)),
+            ),
+        ];
+        self.0.rpc.get_or_create(&l).inc();
+        self.0
+            .duration
+            .get_or_create(&l)
+            .observe(start.elapsed().as_secs_f64());
+    }
+}

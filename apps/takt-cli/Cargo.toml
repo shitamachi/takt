@@ -1,0 +1,15 @@
+[package]
+name = "takt-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+takt.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+takt-proto.workspace = true

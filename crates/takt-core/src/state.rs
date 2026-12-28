@@ -84,6 +84,9 @@ pub(crate) enum Change {
     UpdateJob(JobId, JobProgress),
     Summary(JobId, JobSummarySnapshot),
     Charge(String, QuotaDebit),
+    Definition(Monitor, Box<Definition>),
+    AcceptedJob(Box<Job>, u64),
+    AcceptedReceipt(JobId, Box<RequestReceipt>, u64),
 }
 #[derive(Serialize, Deserialize)]
 pub struct CommittedDelta {
@@ -179,7 +182,23 @@ impl MetricsReader {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Definition {
+    pub shard_key: String,
+    pub initial_due: Timestamp,
+    pub reset_first_window: Option<u64>,
+}
+pub const METRIC_KINDS: u16 = 64;
+#[derive(Default)]
+struct MonitorCounts {
+    counts: [usize; 16],
+    deadlines: Deadlines,
+}
 pub struct ShardState {
+    pub(crate) definitions: Vec<Option<Box<Definition>>>,
+    kind_names: Vec<String>,
+    class_names: Vec<String>,
+    terms: Map<JobId, u64>,
     pub(crate) shard: ShardId,
     pub(crate) index: u64,
     pub(crate) term: u64,
@@ -202,7 +221,8 @@ pub struct ShardState {
     job_wheel: TimingWheel<JobId>,
     ready: FairQueue,
     pub(crate) reclaim: ReclaimQueue,
-    deadlines: Deadlines,
+    job_deadlines: Deadlines,
+    monitor_counts: Map<KindId, MonitorCounts>,
     counters: ShardMetricsSnapshot,
     published: MetricsReader,
     pub(crate) catalog: Catalog,
@@ -213,6 +233,10 @@ impl ShardState {
         let mut classes = Map::default();
         classes.insert(String::new(), ClassId(0));
         Ok(Self {
+            definitions: Vec::new(),
+            kind_names: Vec::new(),
+            class_names: vec![String::new()],
+            terms: Map::default(),
             shard,
             index: 0,
             term: 0,
@@ -235,7 +259,8 @@ impl ShardState {
             job_wheel: TimingWheel::default(),
             ready: FairQueue::default(),
             reclaim: ReclaimQueue::default(),
-            deadlines: Deadlines::default(),
+            job_deadlines: Deadlines::default(),
+            monitor_counts: Map::default(),
             counters: ShardMetricsSnapshot::default(),
             published: MetricsReader(Arc::new(ArcSwap::from_pointee(
                 ShardMetricsSnapshot::default(),
@@ -243,6 +268,36 @@ impl ShardState {
             catalog: Catalog::default(),
             cut: None,
         })
+    }
+    pub fn kind_name(&self, id: KindId) -> Option<&str> {
+        self.kind_names.get(usize::from(id.0)).map(String::as_str)
+    }
+    pub fn class_name(&self, id: ClassId) -> Option<&str> {
+        self.class_names.get(usize::from(id.0)).map(String::as_str)
+    }
+    pub fn definition(&self, id: MonitorId) -> Option<&Definition> {
+        self.definitions.get(*self.ids.get(&id)?)?.as_deref()
+    }
+    pub fn accepted_term(&self, id: JobId) -> u64 {
+        self.terms.get(&id).copied().unwrap_or(self.term)
+    }
+    pub fn policy_id(&self, name: &str) -> Option<PolicyId> {
+        self.policy_names.get(name).copied()
+    }
+    pub fn policies(&self) -> impl Iterator<Item = &SchedulePolicy> {
+        self.policies.values().map(AsRef::as_ref)
+    }
+    pub fn receipts(&self) -> impl Iterator<Item = (JobId, &RequestReceipt)> {
+        self.requests.iter().map(|(id, r)| (*id, r))
+    }
+    pub fn budget(&self) -> &BudgetConfig {
+        &self.budget.config
+    }
+    pub fn suspend_jobs(&mut self, k: KindId) {
+        self.ready.suspend(k)
+    }
+    pub fn resume_jobs(&mut self, k: KindId) {
+        self.ready.resume(k)
     }
     pub fn reserve_monitors(&mut self, count: usize) {
         self.ids.reserve(count);
@@ -319,14 +374,20 @@ impl ShardState {
             .min()
     }
     fn deadline(&mut self, t: Timestamp, n: isize) {
-        self.deadlines.adjust(t, n);
         if t <= self.now {
             self.counters.due_count = self.counters.due_count.saturating_add_signed(n);
         }
     }
     fn tick(&mut self, now: Timestamp) {
         if now > self.now {
-            self.counters.due_count = self.deadlines.through(now);
+            // Each deadline lives in exactly one radix tree. Kind buckets
+            // are capped, so the clock jump cost does not depend on entity count.
+            self.counters.due_count = self.job_deadlines.through(now)
+                + self
+                    .monitor_counts
+                    .values()
+                    .map(|b| b.deadlines.through(now))
+                    .sum::<usize>();
             self.now = now;
             self.monitor_index.advance(now);
         }
@@ -345,13 +406,56 @@ impl ShardState {
         self.publish();
     }
     pub(crate) fn publish(&mut self) {
-        self.counters.oldest_due_ms = self.deadlines.first().filter(|t| *t <= self.now);
+        self.counters.oldest_due_ms = self
+            .job_deadlines
+            .first()
+            .into_iter()
+            .chain(
+                self.monitor_counts
+                    .values()
+                    .filter_map(|b| b.deadlines.first()),
+            )
+            .min()
+            .filter(|t| *t <= self.now);
         self.counters.budget_occupancy = self.budget.usage.counts;
         self.counters.unfinished = self.budget.usage.total;
         self.counters.index = self.index;
         self.published.0.store(Arc::new(self.counters.clone()));
     }
+    pub fn metric_kind(&self, k: KindId) -> &str {
+        if k.0 < METRIC_KINDS {
+            self.kind_name(k).unwrap_or_default()
+        } else {
+            "<other>"
+        }
+    }
+    pub fn metric_kinds(&self) -> impl Iterator<Item = &str> {
+        self.kind_names
+            .iter()
+            .take(usize::from(METRIC_KINDS))
+            .map(String::as_str)
+    }
+    /// The number of buckets is capped independently of the symbol table.
+    pub fn monitor_totals(
+        &self,
+    ) -> impl Iterator<Item = (&str, [usize; 16], usize, Option<Timestamp>)> {
+        self.monitor_counts.iter().map(|(k, b)| {
+            (
+                self.metric_kind(*k),
+                b.counts,
+                b.deadlines.through(self.now),
+                b.deadlines.first().filter(|t| *t <= self.now),
+            )
+        })
+    }
     fn monitor_stats(&mut self, i: usize, m: &Monitor, n: isize) {
+        let bucket = self
+            .monitor_counts
+            .entry(KindId(m.kind.0.min(METRIC_KINDS)))
+            .or_default();
+        if let Some(count) = bucket.counts.get_mut(m.condition as usize) {
+            *count = count.saturating_add_signed(n);
+        }
         adjust(&mut self.counters.monitors_by_status, m.status, n);
         self.counters
             .monitors_by_kind_condition
@@ -361,6 +465,7 @@ impl ShardState {
             n * m.leases() as isize,
         );
         if let Some(t) = m.next_due {
+            bucket.deadlines.adjust(t, n);
             self.monitor_index
                 .update((m.kind, m.current_class), t, i, n > 0);
             self.deadline(t, n);
@@ -377,6 +482,7 @@ impl ShardState {
             *slot = m;
         } else {
             self.monitors.push(m);
+            self.definitions.push(None);
         }
     }
     fn job_stats(&mut self, j: &Job, n: isize, dispatch: bool) {
@@ -408,6 +514,7 @@ impl ShardState {
             }
         }
         if let JobState::Scheduled { due_at } = j.state {
+            self.job_deadlines.adjust(due_at, n);
             self.deadline(due_at, n);
             if n < 0 {
                 if dispatch && self.ready.peek() == Some(j.id) {
@@ -427,9 +534,11 @@ impl ShardState {
         self.track(change);
         match change {
             Change::Kind(id, s) => {
+                self.kind_names.push(s.clone());
                 self.kinds.insert(s.clone(), *id);
             }
             Change::Class(id, s) => {
+                self.class_names.push(s.clone());
                 self.classes.insert(s.clone(), *id);
             }
             Change::Execution(id, e) => {
@@ -469,13 +578,31 @@ impl ShardState {
                 }
             }
             Change::Monitor(m) => self.put_monitor(m.clone()),
+            Change::Definition(m, d) => {
+                self.put_monitor(m.clone());
+                if let Some(slot) = self
+                    .ids
+                    .get(&m.id)
+                    .and_then(|i| self.definitions.get_mut(*i))
+                {
+                    *slot = Some(d.clone());
+                }
+            }
             Change::Advance(id, a) => {
                 if let Some(mut m) = self.monitor(*id).cloned() {
                     a.apply(&mut m);
                     self.put_monitor(m);
                 }
             }
-            Change::Job(j) => {
+            Change::Job(j) | Change::AcceptedJob(j, _) => {
+                self.terms.insert(
+                    j.id,
+                    if let Change::AcceptedJob(_, t) = change {
+                        *t
+                    } else {
+                        self.term
+                    },
+                );
                 if let Some(old) = self.jobs.remove(&j.id) {
                     self.job_stats(&old, -1, matches!(j.state, JobState::Running { .. }));
                 }
@@ -486,7 +613,15 @@ impl ShardState {
                 self.identities.insert(j.key.clone(), j.id);
                 self.jobs.insert(j.id, j.as_ref().clone());
             }
-            Change::Receipt(id, r) => {
+            Change::Receipt(id, r) | Change::AcceptedReceipt(id, r, _) => {
+                self.terms.insert(
+                    *id,
+                    if let Change::AcceptedReceipt(_, _, t) = change {
+                        *t
+                    } else {
+                        self.term
+                    },
+                );
                 self.identities.insert(r.key.clone(), *id);
                 self.requests.insert(*id, r.as_ref().clone());
             }
@@ -495,6 +630,7 @@ impl ShardState {
                 if let Some(j) = self.jobs.remove(id) {
                     self.job_stats(&j, -1, false);
                     if !self.requests.contains_key(id) {
+                        self.terms.remove(id);
                         self.identities.remove(&j.key);
                     }
                 }
@@ -503,12 +639,13 @@ impl ShardState {
     }
     /// Single-owner protocol: apply the next bound batch only after its durable ACK.
     pub fn apply_batch(&mut self, b: &CommittedDelta) {
+        self.term = b.term;
         self.tick(b.now);
         for c in &b.changes {
             self.apply_change(c);
         }
         self.index = b.index;
-        self.term = b.term;
+
         self.publish();
     }
 }

@@ -10,6 +10,15 @@ option go_package = "github.com/shitamachi/takt/sdks/go/gen/takt/v1;taktv1";
 
 message Empty {}
 
+// Serialized into takt-admission-bin on resource exhaustion.
+enum AdmissionCause {
+  ADMISSION_CAUSE_UNSPECIFIED = 0;
+  ADMISSION_CAUSE_QUOTA = 1;
+  ADMISSION_CAUSE_CAPACITY = 2;
+  ADMISSION_CAUSE_STORAGE = 3;
+}
+message AdmissionHint { AdmissionCause cause = 1; }
+
 message FencingToken {
   uint32 shard_id = 1;
   uint64 term = 2;
@@ -520,6 +529,7 @@ message GetRequestInput {
 message ListRequestsInput {
   uint32 shard_id = 1;
   optional uint64 before_log_index = 2;
+  optional string before_job_id = 7;
   optional string namespace = 3;
   optional string subject = 4;
   uint32 limit = 5; // 1..=100
@@ -530,6 +540,7 @@ message ListRequestsResponse {
   LogPosition position = 1;
   repeated RequestView requests = 2;
   optional uint64 next_before_log_index = 3;
+  optional string next_before_job_id = 4;
 }
 
 message GetQuotaUsageRequest {
@@ -697,7 +708,7 @@ message OutcomeDeferred {
 }
 
 message OutcomeRetryable {
-  uint64 until_ms = 1;
+  optional uint64 until_ms = 1;
   string reason = 2;
 }
 

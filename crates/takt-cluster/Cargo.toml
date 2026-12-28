@@ -1,0 +1,27 @@
+[package]
+name = "takt-cluster"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+takt-core.workspace = true
+takt-governor.workspace = true
+takt-storage.workspace = true
+takt-proto.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+prometheus-client.workspace = true
+axum.workspace = true
+subtle.workspace = true
+[dev-dependencies]
+tempfile.workspace = true
+allocation-counter = "0.8"
+tower = {version="0.5",features=["util"]}

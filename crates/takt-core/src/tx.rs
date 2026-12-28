@@ -8,6 +8,7 @@ pub struct TxOverlay<'a> {
     base: &'a ShardState,
     batch: CommittedDelta,
     count: usize,
+    interns: usize,
     monitors: Map<MonitorId, Monitor>,
     jobs: Map<JobId, Option<Job>>,
     keys: Map<RequestKey, Option<JobId>>,
@@ -43,6 +44,7 @@ impl<'a> TxOverlay<'a> {
                 changes: Vec::new(),
             },
             count: 0,
+            interns: 0,
             monitors: Map::default(),
             jobs: Map::default(),
             keys: Map::default(),
@@ -105,8 +107,47 @@ impl<'a> TxOverlay<'a> {
             attempt: AttemptId(last.0.checked_add(1).ok_or(CoreError::Invalid)?),
         })
     }
+    pub fn policy_id(&self, name: &str) -> Option<PolicyId> {
+        self.base.policy_id(name)
+    }
+    pub fn define(
+        &mut self,
+        spec: MonitorSpec,
+        expected: Revision,
+        mode: UpdateMode,
+        shard_key: String,
+    ) -> Result<StageResult, CoreError> {
+        valid(shard_key.len() <= 256)?;
+        let def = Definition {
+            shard_key,
+            initial_due: spec.initial_due,
+            reset_first_window: spec.reset_first_window,
+        };
+        let result = self.stage(Command::UpsertMonitor {
+            spec,
+            expected,
+            mode,
+        })?;
+        if let Some(c @ Change::Monitor(_)) = self.batch.changes.last_mut()
+            && let Change::Monitor(m) = c
+        {
+            *c = Change::Definition(m.clone(), Box::new(def));
+        }
+        Ok(result)
+    }
     pub fn stage(&mut self, cmd: Command) -> Result<StageResult, CoreError> {
-        if self.count >= 64 {
+        self.plan_stage(cmd, false)
+    }
+    /// Symbol allocation within one decoded command, independent of the batch size.
+    pub fn intern(&mut self, cmd: Command) -> Result<StageResult, CoreError> {
+        valid(matches!(
+            cmd,
+            Command::InternKind(_) | Command::InternClass(_) | Command::InternExecution(_)
+        ))?;
+        self.plan_stage(cmd, true)
+    }
+    fn plan_stage(&mut self, cmd: Command, intern: bool) -> Result<StageResult, CoreError> {
+        if (intern && self.interns >= 256) || (!intern && self.count >= 64) {
             return Err(CoreError::BatchFull);
         }
         let mut patch = Scratch {
@@ -123,7 +164,11 @@ impl<'a> TxOverlay<'a> {
             ..
         } = patch;
         self.usage = usage;
-        self.count += 1;
+        if intern {
+            self.interns += 1;
+        } else {
+            self.count += 1;
+        }
         self.batch.admission |= admission;
         for mut c in changes {
             match &c {
@@ -153,7 +198,10 @@ impl<'a> TxOverlay<'a> {
                         self.receipts.insert(*id, r);
                     }
                 }
-                Change::UpdateJob(..) => (), // Only produced during the merge below.
+                Change::Definition(..)
+                | Change::AcceptedReceipt(..)
+                | Change::AcceptedJob(..)
+                | Change::UpdateJob(..) => (), // Only produced during the merge below.
                 Change::Quota(k, q) => {
                     self.quotas.insert(k.clone(), q.clone());
                 }
@@ -418,7 +466,10 @@ impl Scratch<'_, '_> {
         let next_due = if !s.enabled || (flight.is_some() && !s.cadence.parallel()) {
             None
         } else if let Some(m) = continued {
-            if m.status == MonitorStatus::Paused && m.condition != PARKED {
+            if (m.status == MonitorStatus::Paused
+                || (m.in_flight.is_some() && flight.is_none() && m.next_due.is_none()))
+                && m.condition != PARKED
+            {
                 Some(s.initial_due)
             } else {
                 m.next_due

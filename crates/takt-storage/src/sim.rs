@@ -36,6 +36,29 @@ struct Fs {
 #[derive(Clone, Default)]
 pub struct SimDisk(Arc<Mutex<Fs>>);
 impl SimDisk {
+    /// Independent power-loss image for replay checks without disturbing the live writer.
+    pub fn durable_image(&self) -> Self {
+        let stable = lock(&self.0)
+            .stable
+            .iter()
+            .map(|(path, node)| {
+                let bytes = lock(node).stable.clone();
+                (
+                    path.clone(),
+                    Arc::new(Mutex::new(Inode {
+                        stable: bytes.clone(),
+                        data: bytes,
+                        ..Default::default()
+                    })),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        Self(Arc::new(Mutex::new(Fs {
+            live: stable.clone(),
+            stable,
+            ..Default::default()
+        })))
+    }
     pub fn crash(&self) {
         let mut fs = lock(&self.0);
         fs.live = fs.stable.clone();

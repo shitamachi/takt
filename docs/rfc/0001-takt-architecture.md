@@ -208,3 +208,13 @@ flowchart BT
 The core dependency allowlist includes `arc-swap` solely for the immutable metrics
 publisher mandated by RFC-0002 §4. It adds no runtime, entropy or clock. Test-only
 property generators are outside the production DAG.
+
+### Standalone batching
+
+The Phase 1 actor represents a batch as up to 64 staged commands in one
+overlay, as specified in RFC-0002. A monitor group can consume up to the
+selected stream's remaining credit in one durable dispatch. Each declared
+resource reservation has its own dispatch boundary so waiting never pins
+an unrelated batch. The session reader coalesces already buffered small
+completions without a timer. Fan-out has its own transaction to keep
+admission errors and the child write budget local to one page.

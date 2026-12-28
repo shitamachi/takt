@@ -221,3 +221,18 @@ Strict low-cardinality label set (never put `monitor_id`, `job_id`, `exclusive_k
 - `observability/grafana/takt-scheduling-dispatch.json` — Monitor conditions, due backlog, oldest overdue, dispatch throughput, worker credit utilization, admission budgets.
 - `observability/grafana/takt-governor.json` — Pool concurrency, rate-wait latency p95/p99, circuit breaker trips.
 - `observability/prometheus/recording-rules.yaml` & `alerting-rules.yaml` — Alerts for Raft no-leader, WAL > 75% admission reserve, overdue backlog growth, worker session loss, circuit breaker stuck open.
+
+### Phase 1 protocol clarifications
+
+- One local shard accepts selectors 0 (default) and 1. Routing keys remain opaque. The monitor detail preserves the supplied routing key, initial due time and reset instruction independently of the advancing cursor. Snapshot records carry those inputs and original admission terms because current state cannot reconstruct them.
+- Dispatch reserves declared pools. A declared call charges tokens against that reservation, a scoped call obtains its own units on an acquire-on-charge pool. Report releases scoped units. Early release requires the execution declaration to opt in. Disconnection and deadline cleanup are neutral.
+- A drained stream ends after the final completion acknowledgment. A timed-out or superseded attempt receives Cancel and stays charged against stream credit until the worker returns Complete or disconnects. A late completion cannot mutate the entity. Invalid live completions terminate the stream and interrupt outstanding work.
+- Distinct gRPC codes distinguish conflict (AlreadyExists), CAS (Aborted), occupied (FailedPrecondition) and quota (ResourceExhausted with typed admission detail). This avoids parsing server error text. An absent retry deadline selects the execution backoff, while explicit zero is a timestamp.
+- A request page may contain several receipts at one log position after fan-out. A UUID tie-breaker accompanies the descending log cursor to avoid skipping them.
+
+The standalone exporter bounds kind labels to the first 64 interned kinds and
+a shared overflow series. Worker credits are shared by all kinds served by a
+stream. The aggregate counts a stream once, while the per-kind capacity is the
+number of slots accessible to that kind. No raw labels from worker registration
+are exported. Snapshot stage timings overlap because capture and compression
+run concurrently.

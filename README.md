@@ -9,7 +9,7 @@ Takt is a pure-Rust scheduling engine built for workloads that combine:
 - **Off-WAL distributed resource governance** (event-driven concurrency pools, token-bucket rate limiters, circuit breakers, and atomic multi-resource invocation grants),
 - **Native distributed high availability and horizontal sharding** (pure-Rust segmented binary WAL + async streaming Zstd snapshots + Multi-Raft consensus via `openraft`, requiring zero external databases or shared-volume storage).
 
-## Planned surfaces
+## Engine surfaces
 
 - **Embedded Rust API** (`crates/takt`): Run Takt directly inside any Tokio Rust service with zero network overhead.
 - **Standalone & Distributed Daemon** (`apps/taktd` + `apps/takt-cli`): Single static pure-Rust binary supporting single-node mode and Multi-Raft clusters.
@@ -33,7 +33,9 @@ Authoritative wire contract: [`proto/takt/v1/takt.proto`](proto/takt/v1/takt.pro
 
 ## Status
 
-**Phase 0 is ready for review.** The workspace contains the [deterministic core](crates/takt-core/src/lib.rs) and [standalone storage](crates/takt-storage/src/lib.rs). See the [Phase 0 verification record](docs/phase0.md) for the test commands, benchmark methodology and local results. The remaining surfaces follow the [milestone workflow](AGENTS.md).
+**Phase 1 is ready for review.** See the [single-node verification report](docs/phase1.md) for SDKs, configuration, conformance tests, simulation and benchmarks. The [Phase 0 record](docs/phase0.md) covers the underlying core and storage. Multi-node consensus, topology-based routing and UI are future [milestones](AGENTS.md).
+
+Run the embedded example with `cargo run --locked -p takt --example embedded`. Start a standalone loopback daemon with `cargo run --locked -p taktd` and inspect it from another terminal with `cargo run --locked -p takt-cli -- inspect`.
 
 ## License
 

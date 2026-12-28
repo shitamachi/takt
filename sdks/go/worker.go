@@ -1,0 +1,128 @@
+package takt
+
+import (
+	"context"
+	"io"
+	"time"
+
+	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
+)
+
+type Worker struct {
+	Client   *Client
+	ID       string
+	Handlers map[string]Handler
+	Credits  uint32
+	// OnCancel observes the exact incoming frame, before cancelling the handler.
+	OnCancel func(leaseID uint64)
+}
+type event struct {
+	frame *v1.EngineFrame
+	err   error
+}
+
+// Run starts one session. Cancelling ctx sends Drain, waits for in-flight ACKs
+// and then closes. Stream loss cancels all remaining invocation contexts.
+func (w Worker) Run(ctx context.Context) error {
+	if w.Client == nil || len(w.Handlers) == 0 || w.Credits == 0 || w.Credits > 4096 {
+		return ErrInvalid
+	}
+	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeStream()
+	stream, err := v1.NewWorkerServiceClient(w.Client.conn).Session(streamCtx)
+	if err != nil {
+		return ErrSession
+	}
+	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: 1}
+	for k, h := range w.Handlers {
+		if h == nil {
+			return ErrInvalid
+		}
+		r.Kinds = append(r.Kinds, k)
+	}
+	if stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: r}}) != nil {
+		return ErrSession
+	}
+	events := make(chan event, 1)
+	go func() {
+		for {
+			f, err := stream.Recv()
+			select {
+			case events <- event{f, err}:
+			case <-streamCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	done := make(chan *v1.WorkerComplete, w.Credits)
+	active := map[uint64]context.CancelFunc{}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	drain := ctx.Done()
+	for {
+		var send *v1.WorkerFrame
+		select {
+		case <-drain:
+			drain = nil
+			send = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Drain{Drain: &v1.WorkerDrain{}}}
+		case <-ticker.C:
+			hb := &v1.WorkerHeartbeat{}
+			for id := range active {
+				hb.InflightLeaseIds = append(hb.InflightLeaseIds, id)
+			}
+			send = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Heartbeat{Heartbeat: hb}}
+		case v := <-done:
+			send = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: v}}
+		case e := <-events:
+			if e.err != nil {
+				if e.err == io.EOF && drain == nil && len(active) == 0 {
+					return nil
+				}
+				return ErrSession
+			}
+			switch p := e.frame.Payload.(type) {
+			case *v1.EngineFrame_Registered:
+				interval := time.Duration(p.Registered.HeartbeatIntervalMs) * time.Millisecond
+				if interval <= 0 {
+					return ErrSession
+				}
+				ticker.Reset(interval)
+			case *v1.EngineFrame_Cancel:
+				if w.OnCancel != nil {
+					w.OnCancel(p.Cancel.LeaseId)
+				}
+				if cancel := active[p.Cancel.LeaseId]; cancel != nil {
+					cancel()
+				}
+			case *v1.EngineFrame_Dispatch:
+				d := p.Dispatch
+				handler := w.Handlers[d.Kind]
+				if handler == nil || active[d.LeaseId] != nil || len(active) >= int(w.Credits) {
+					return ErrSession
+				}
+				run, cancel := context.WithCancel(streamCtx)
+				active[d.LeaseId] = cancel
+				go func() {
+					defer cancel()
+					inv := Invocation{ID: d.EntityId, Kind: d.Kind, Namespace: d.Namespace, EntityKind: d.EntityKind, Window: d.MonitorWindow, Revision: d.MonitorRevision, LeaseID: d.LeaseId, DeadlineMS: d.DeadlineMs, PayloadVersion: d.PayloadVersion, Payload: d.Payload, Checkpoint: d.Checkpoint, Governor: &GovernorClient{w.Client.Pools(), d.LeaseId, d.FencingToken}}
+					o, err := handler(run, inv)
+					if err != nil || o.value == nil {
+						o = Retryable(nil)
+					}
+					select {
+					case done <- &v1.WorkerComplete{LeaseId: d.LeaseId, FencingToken: d.FencingToken, Outcome: o.value, CreditReplenish: 1}:
+					case <-streamCtx.Done():
+					}
+				}()
+			case *v1.EngineFrame_CompleteAck:
+				delete(active, p.CompleteAck.LeaseId)
+			}
+		}
+		if send != nil && stream.Send(send) != nil {
+			return ErrSession
+		}
+	}
+}

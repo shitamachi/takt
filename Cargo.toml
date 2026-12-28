@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/takt-core", "crates/takt-storage"]
+members = ["crates/*", "apps/*"]
 resolver = "3"
 
 [workspace.package]
@@ -25,3 +25,22 @@ dbg_macro = "deny"
 serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
 proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread","macros","time","sync","net","io-util","signal","test-util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
+tonic = { version = "0.14", features = ["tls-ring"] }
+prost = "0.14"
+tempfile = "3"
+axum = "0.8"
+toml = "1"
+prometheus-client = "0.24"
+subtle = "2"
+sha2 = "0.10"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.9"
+takt-governor = { path = "crates/takt-governor" }
+takt-proto = { path = "crates/takt-proto" }
+takt-cluster = { path = "crates/takt-cluster" }
+takt = { path = "crates/takt" }
+takt-core = {path="crates/takt-core"}
+takt-storage = {path="crates/takt-storage"}

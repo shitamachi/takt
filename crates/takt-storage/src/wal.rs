@@ -383,7 +383,13 @@ impl<D: WalIo> Worker<D> {
         }
         self.file
             .write_vectored_all(&[IoSlice::new(self.buffer.get(..end).ok_or(Invalid)?)])?;
+        let start = std::time::Instant::now();
         self.file.sync_data()?;
+        self.s
+            .sync_ns
+            .store(start.elapsed().as_nanos() as u64, Ordering::Release);
+        self.s.batch.store(replies.len() as u64, Ordering::Release);
+        self.s.written.fetch_add(end as u64, Ordering::Release);
         self.len += end as u64;
         self.s.used.fetch_add(end as u64, Ordering::Release);
         self.s.unsnapped.fetch_add(end as u64, Ordering::Release);

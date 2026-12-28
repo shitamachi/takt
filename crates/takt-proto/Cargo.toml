@@ -1,0 +1,19 @@
+[package]
+name = "takt-proto"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+takt-core.workspace = true
+takt-governor.workspace = true
+prost.workspace = true
+tonic.workspace = true
+tonic-prost = "0.14"
+[build-dependencies]
+protox = "0.9"
+tonic-prost-build = "0.14"

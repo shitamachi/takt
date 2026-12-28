@@ -94,7 +94,7 @@ impl ShardState {
     }
     fn record(&self, s: usize, i: usize) -> Option<Change> {
         if s == 3 {
-            return self.monitors.get(i).cloned().map(Change::Monitor);
+            return self.monitors.get(i).map(|m| self.monitor_record(i, m));
         }
         Some(match self.catalog.0.get(s)?.keys.get(i)?.as_ref()? {
             Key::Kind(id, v) => Change::Kind(*id, v.clone()),
@@ -102,28 +102,43 @@ impl ShardState {
             Key::Execution(id) => Change::Execution(*id, self.specs.get(id.0 as usize)?.clone()),
             Key::Policy(id) => Change::Policy(*id, self.policies.get(id)?.clone()),
             Key::Quota(k) => Change::Quota(k.clone(), self.quotas.get(k)?.clone()),
-            Key::Job(id) => Change::Job(Box::new(self.job(*id)?.clone())),
-            Key::Receipt(id) => Change::Receipt(*id, Box::new(self.receipt(*id)?.clone())),
+            Key::Job(id) => {
+                Change::AcceptedJob(Box::new(self.job(*id)?.clone()), self.accepted_term(*id))
+            }
+            Key::Receipt(id) => Change::AcceptedReceipt(
+                *id,
+                Box::new(self.receipt(*id)?.clone()),
+                self.accepted_term(*id),
+            ),
         })
     }
+    fn monitor_record(&self, i: usize, m: &Monitor) -> Change {
+        match self.definitions.get(i).and_then(Option::as_ref) {
+            Some(d) => Change::Definition(m.clone(), d.clone()),
+            None => Change::Monitor(m.clone()),
+        }
+    }
     pub(crate) fn save_monitor(&mut self, i: usize, m: &Monitor) {
-        if let Some(c) = &mut self.cut
-            && c.pending(3, i)
-        {
-            c.undo.insert((3, i), Some(Change::Monitor(m.clone())));
+        if self.cut.as_ref().is_some_and(|c| c.pending(3, i)) {
+            let record = self.monitor_record(i, m);
+            if let Some(c) = &mut self.cut {
+                c.undo.insert((3, i), Some(record));
+            }
         }
     }
     pub(crate) fn track(&mut self, c: &Change) {
         let (s, key) = match c {
-            Change::Monitor(_) | Change::Advance(..) => return,
+            Change::Definition(..) | Change::Monitor(_) | Change::Advance(..) => return,
             Change::Kind(id, v) => (0, Key::Kind(*id, v.clone())),
             Change::Class(id, v) => (0, Key::Class(*id, v.clone())),
             Change::Execution(id, _) => (0, Key::Execution(*id)),
             Change::Policy(id, _) => (1, Key::Policy(*id)),
             Change::Quota(k, _) | Change::Charge(k, _) => (2, Key::Quota(k.clone())),
-            Change::Job(j) => (4, Key::Job(j.id)),
+            Change::AcceptedJob(j, _) | Change::Job(j) => (4, Key::Job(j.id)),
             Change::Delete(id) | Change::UpdateJob(id, _) => (4, Key::Job(*id)),
-            Change::Receipt(id, _) | Change::Summary(id, _) => (5, Key::Receipt(*id)),
+            Change::AcceptedReceipt(id, ..) | Change::Receipt(id, _) | Change::Summary(id, _) => {
+                (5, Key::Receipt(*id))
+            }
         };
         let Some(a) = self.catalog.0.get(s) else {
             return;

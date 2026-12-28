@@ -1,0 +1,634 @@
+//! Volatile, lease-bound resource accounting. All checks, subscriptions and
+//! debits are serialized together. Only the subscription survives an await.
+#![forbid(unsafe_code)]
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use takt_core::{FencingToken, ResourceDemand};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep_until},
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitPolicy {
+    pub failure_threshold: u32,
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+#[derive(Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResourcePoolPolicy {
+    pub affinity_group: String,
+    pub concurrency: u32,
+    pub per_second: u32,
+    pub burst: u32,
+    pub acquire_on_charge: bool,
+    pub circuit: Option<CircuitPolicy>,
+}
+impl ResourcePoolPolicy {
+    pub fn rate_limited(concurrency: u32, per_second: u32, burst: u32) -> Self {
+        Self {
+            concurrency,
+            per_second,
+            burst,
+            ..Self::default()
+        }
+    }
+}
+#[derive(Clone)]
+pub struct AcquireDemand {
+    pub pool: String,
+    pub tokens: u32,
+    pub units: u32,
+    pub scoped: bool,
+}
+impl AcquireDemand {
+    pub fn scoped(pool: impl Into<String>, tokens: u32) -> Self {
+        Self {
+            pool: pool.into(),
+            tokens,
+            units: 1,
+            scoped: true,
+        }
+    }
+    pub fn declared(pool: impl Into<String>, tokens: u32) -> Self {
+        Self {
+            pool: pool.into(),
+            tokens,
+            units: 0,
+            scoped: false,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallOutcome {
+    Healthy,
+    ResourceFailure,
+    Neutral,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cause {
+    Capacity,
+    Rate,
+    Circuit,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("invalid resource request")]
+    Invalid,
+    #[error("inactive resource lease")]
+    Fenced,
+    #[error("resource unavailable")]
+    Deferred(Cause, u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LeaseKey {
+    pub id: u64,
+    pub token: FencingToken,
+}
+#[derive(Clone)]
+pub struct Grant {
+    pub pool: String,
+    pub ticket: u64,
+}
+type Id = usize;
+struct Reservation {
+    units: u32,
+    early: bool,
+}
+struct Ticket {
+    pool: Id,
+    units: u32,
+    probe: bool,
+}
+struct Lease {
+    expiry: Option<tokio::task::AbortHandle>,
+    key: LeaseKey,
+    deadline: Instant,
+    next: u64,
+    held: HashMap<Id, Reservation>,
+    calls: HashMap<u64, Ticket>,
+    waiting: HashMap<u64, Id>,
+}
+struct Waiter {
+    cause: Cause,
+    wake: oneshot::Sender<()>,
+}
+struct Pool {
+    name: String,
+    policy: ResourcePoolPolicy,
+    used: u32,
+    milli: u64,
+    refill: Instant,
+    failures: u32,
+    open: Option<Instant>,
+    probing: bool,
+    counts: [u32; 3],
+    waiters: BTreeMap<u64, Waiter>,
+}
+pub struct Usage {
+    pub name: String,
+    pub used: u32,
+    pub limit: u32,
+    pub waiting: [u32; 3],
+    pub state: CircuitState,
+    pub failures: u32,
+    pub retry_ms: u64,
+}
+fn millis(d: Duration) -> u64 {
+    d.as_nanos().div_ceil(1_000_000).min(u128::from(u64::MAX)) as u64
+}
+impl Pool {
+    fn available(&self, now: Instant) -> u64 {
+        let added = now
+            .saturating_duration_since(self.refill)
+            .as_millis()
+            .saturating_mul(self.policy.per_second.into());
+        self.milli
+            .saturating_add(added.min(u64::MAX.into()) as u64)
+            .min(u64::from(self.policy.burst) * 1000)
+    }
+    fn blocks(&self, now: Instant, d: &Debit) -> Option<(Cause, Option<Instant>)> {
+        if d.call
+            && let Some(at) = self.open
+        {
+            if self.probing {
+                return Some((Cause::Circuit, None));
+            }
+            if at > now {
+                return Some((Cause::Circuit, Some(at)));
+            }
+        }
+        if d.units > self.policy.concurrency.saturating_sub(self.used) {
+            return Some((Cause::Capacity, None));
+        }
+        let missing = (u64::from(d.tokens) * 1000).saturating_sub(self.available(now));
+        if self.policy.per_second != 0 && missing > 0 {
+            let wait = missing.div_ceil(self.policy.per_second.into());
+            return Some((Cause::Rate, Some(now + Duration::from_millis(wait))));
+        }
+        None
+    }
+    fn remove(&mut self, id: u64) -> Option<Waiter> {
+        let w = self.waiters.remove(&id)?;
+        if let Some(c) = self.counts.get_mut(w.cause as usize) {
+            *c -= 1;
+        }
+        Some(w)
+    }
+    fn wake(&mut self) {
+        self.counts = [0; 3];
+        for (_, w) in std::mem::take(&mut self.waiters) {
+            let _ = w.wake.send(());
+        }
+    }
+    fn finish(&mut self, t: Ticket, result: CallOutcome, now: Instant) {
+        self.used = self.used.saturating_sub(t.units);
+        if let Some(c) = &self.policy.circuit
+            && (self.open.is_none() || t.probe)
+        {
+            self.probing = false;
+            match result {
+                CallOutcome::Healthy => {
+                    self.failures = 0;
+                    self.open = None;
+                }
+                CallOutcome::ResourceFailure => {
+                    self.failures = self.failures.saturating_add(1);
+                    if self.failures >= c.failure_threshold {
+                        let delay = c
+                            .initial_delay_ms
+                            .saturating_mul(1u64 << (self.failures - c.failure_threshold).min(63))
+                            .min(c.max_delay_ms);
+                        self.open = Some(now + Duration::from_millis(delay));
+                    }
+                }
+                CallOutcome::Neutral => (),
+            }
+        }
+        if t.units > 0 || t.probe {
+            self.wake();
+        }
+    }
+}
+#[derive(Default)]
+struct State {
+    timers: Option<tokio::runtime::Handle>,
+    pools: Vec<Pool>,
+    names: HashMap<String, Id>,
+    leases: HashMap<u64, Lease>,
+    serial: u64,
+    evaluations: u64,
+}
+#[derive(Clone, Default)]
+pub struct Governor(Arc<Mutex<State>>);
+struct Debit {
+    pool: Id,
+    tokens: u32,
+    units: u32,
+    call: bool,
+    early: bool,
+}
+pub struct Subscription {
+    gov: Governor,
+    id: u64,
+    pool: Id,
+    lease: Option<u64>,
+    rx: oneshot::Receiver<()>,
+    at: Option<Instant>,
+    pub reason: Error,
+}
+impl Subscription {
+    pub async fn wait(mut self) {
+        if let Some(at) = self.at {
+            tokio::select! {_=sleep_until(at)=>(),_=&mut self.rx=>()}
+        } else {
+            let _ = (&mut self.rx).await;
+        }
+    }
+}
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut s = self.gov.lock();
+        if let Some(p) = s.pools.get_mut(self.pool) {
+            p.remove(self.id);
+        }
+        if let Some(l) = self.lease.and_then(|i| s.leases.get_mut(&i)) {
+            l.waiting.remove(&self.id);
+        }
+    }
+}
+impl State {
+    fn get(&self, key: LeaseKey, now: Instant) -> Result<&Lease, Error> {
+        self.leases
+            .get(&key.id)
+            .filter(|l| l.key == key && l.deadline > now)
+            .ok_or(Error::Fenced)
+    }
+    fn debit(
+        &self,
+        name: &str,
+        tokens: u32,
+        units: u32,
+        call: bool,
+        early: bool,
+    ) -> Result<Debit, Error> {
+        let pool = *self.names.get(name).ok_or(Error::Invalid)?;
+        let p = &self.pools.get(pool).ok_or(Error::Invalid)?.policy;
+        if units > p.concurrency
+            || (p.per_second > 0 && tokens > p.burst)
+            || (units > 0 && p.acquire_on_charge != call)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Debit {
+            pool,
+            tokens,
+            units,
+            call,
+            early,
+        })
+    }
+    fn initial(&self, resources: &[ResourceDemand]) -> Result<Vec<Debit>, Error> {
+        if resources.len() > 16 {
+            return Err(Error::Invalid);
+        }
+        resources
+            .iter()
+            .map(|r| {
+                if r.units == 0 {
+                    return Err(Error::Invalid);
+                }
+                self.debit(&r.resource, r.tokens, r.units, false, r.release_early)
+            })
+            .collect()
+    }
+    fn check(
+        &mut self,
+        gov: &Governor,
+        ds: &[Debit],
+        lease: Option<u64>,
+        now: Instant,
+        wait: bool,
+    ) -> Result<Option<Subscription>, Error> {
+        self.evaluations = self.evaluations.saturating_add(1);
+        let mut seen = [false; 256];
+        for d in ds {
+            let used = seen.get_mut(d.pool).ok_or(Error::Invalid)?;
+            if *used {
+                return Err(Error::Invalid);
+            }
+            *used = true;
+        }
+        for d in ds {
+            let p = self.pools.get_mut(d.pool).ok_or(Error::Invalid)?;
+            if let Some((cause, at)) = p.blocks(now, d) {
+                let reason = Error::Deferred(
+                    cause,
+                    at.map_or(0, |t| millis(t.saturating_duration_since(now))),
+                );
+                if !wait {
+                    return Err(reason);
+                }
+                self.serial = self.serial.checked_add(1).ok_or(Error::Invalid)?;
+                let id = self.serial;
+                let (wake, rx) = oneshot::channel();
+                if let Some(n) = p.counts.get_mut(cause as usize) {
+                    *n += 1;
+                }
+                p.waiters.insert(id, Waiter { cause, wake });
+                let mut until = at;
+                if let Some(l) = lease.and_then(|i| self.leases.get_mut(&i)) {
+                    l.waiting.insert(id, d.pool);
+                    until = Some(at.map_or(l.deadline, |t| t.min(l.deadline)));
+                }
+                return Ok(Some(Subscription {
+                    gov: gov.clone(),
+                    id,
+                    pool: d.pool,
+                    lease,
+                    rx,
+                    at: until,
+                    reason,
+                }));
+            }
+        }
+        Ok(None)
+    }
+    fn charge(&mut self, id: u64, ds: Vec<Debit>, now: Instant) -> Result<Vec<Grant>, Error> {
+        let l = self.leases.get_mut(&id).ok_or(Error::Fenced)?;
+        l.next.checked_add(ds.len() as u64).ok_or(Error::Invalid)?;
+        let mut grants = Vec::new();
+        for d in ds {
+            let p = self.pools.get_mut(d.pool).ok_or(Error::Invalid)?;
+            p.milli = p.available(now).saturating_sub(u64::from(d.tokens) * 1000);
+            p.refill +=
+                Duration::from_millis(now.saturating_duration_since(p.refill).as_millis() as u64);
+            p.used += d.units;
+            if d.call {
+                let probe = p.open.is_some();
+                p.probing = probe;
+                l.next += 1;
+                l.calls.insert(
+                    l.next,
+                    Ticket {
+                        pool: d.pool,
+                        units: d.units,
+                        probe,
+                    },
+                );
+                grants.push(Grant {
+                    pool: p.name.clone(),
+                    ticket: l.next,
+                });
+            } else {
+                l.held.insert(
+                    d.pool,
+                    Reservation {
+                        units: d.units,
+                        early: d.early,
+                    },
+                );
+            }
+        }
+        Ok(grants)
+    }
+}
+impl Governor {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn new(policies: BTreeMap<String, ResourcePoolPolicy>) -> Result<Self, Error> {
+        let mut s = State {
+            timers: tokio::runtime::Handle::try_current().ok(),
+            ..Default::default()
+        };
+        for (name, p) in policies {
+            if name.is_empty()
+                || name.len() > 64
+                || s.pools.len() >= 256
+                || p.concurrency == 0
+                || (p.per_second == 0) != (p.burst == 0)
+                || p.circuit.as_ref().is_some_and(|c| {
+                    c.failure_threshold == 0
+                        || c.initial_delay_ms == 0
+                        || c.initial_delay_ms > c.max_delay_ms
+                        || c.max_delay_ms > 86_400_000
+                })
+            {
+                return Err(Error::Invalid);
+            }
+            s.names.insert(name.clone(), s.pools.len());
+            s.pools.push(Pool {
+                name,
+                milli: u64::from(p.burst) * 1000,
+                policy: p,
+                refill: Instant::now(),
+                used: 0,
+                failures: 0,
+                open: None,
+                probing: false,
+                counts: [0; 3],
+                waiters: BTreeMap::new(),
+            });
+        }
+        Ok(Self(Arc::new(Mutex::new(s))))
+    }
+    pub fn policies(&self) -> Vec<(String, ResourcePoolPolicy)> {
+        self.lock()
+            .pools
+            .iter()
+            .map(|p| (p.name.clone(), p.policy.clone()))
+            .collect()
+    }
+    pub fn usage(&self) -> Vec<Usage> {
+        let now = Instant::now();
+        self.lock()
+            .pools
+            .iter()
+            .map(|p| {
+                let waiting = p.counts;
+                Usage {
+                    name: p.name.clone(),
+                    used: p.used,
+                    limit: p.policy.concurrency,
+                    waiting,
+                    failures: p.failures,
+                    state: match p.open {
+                        None => CircuitState::Closed,
+                        Some(at) if at > now => CircuitState::Open,
+                        _ => CircuitState::HalfOpen,
+                    },
+                    retry_ms: p
+                        .open
+                        .map_or(0, |t| millis(t.saturating_duration_since(now))),
+                }
+            })
+            .collect()
+    }
+    pub fn evaluations(&self) -> u64 {
+        self.lock().evaluations
+    }
+    pub fn validate(&self, resources: &[ResourceDemand]) -> Result<(), Error> {
+        self.lock().initial(resources).map(drop)
+    }
+    /// Called with a staged dispatch token. The hub owns the lease until close.
+    pub fn reserve(
+        &self,
+        key: LeaseKey,
+        deadline: Instant,
+        resources: &[ResourceDemand],
+    ) -> Result<Option<Subscription>, Error> {
+        let mut s = self.lock();
+        let now = Instant::now();
+        if deadline <= now || s.leases.contains_key(&key.id) {
+            return Err(Error::Fenced);
+        }
+        let ds = s.initial(resources)?;
+        if let Some(w) = s.check(self, &ds, None, now, true)? {
+            return Ok(Some(w));
+        }
+        // Hub deadlines also drive durable timeouts. The independent timer
+        // ensures resource cleanup even when that owner is waiting on disk.
+        let expiry = s
+            .timers
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .map(|handle| {
+                let state = Arc::downgrade(&self.0);
+                handle
+                    .spawn(async move {
+                        sleep_until(deadline).await;
+                        if let Some(state) = state.upgrade() {
+                            Governor(state).close(key);
+                        }
+                    })
+                    .abort_handle()
+            });
+        s.leases.insert(
+            key.id,
+            Lease {
+                expiry,
+                key,
+                deadline,
+                next: 0,
+                held: HashMap::new(),
+                calls: HashMap::new(),
+                waiting: HashMap::new(),
+            },
+        );
+        s.charge(key.id, ds, now)?;
+        Ok(None)
+    }
+    pub async fn acquire_batch(
+        &self,
+        key: LeaseKey,
+        demands: &[AcquireDemand],
+        wait: bool,
+    ) -> Result<Vec<Grant>, Error> {
+        if !(1..=16).contains(&demands.len()) {
+            return Err(Error::Invalid);
+        }
+        loop {
+            let sub = {
+                let mut s = self.lock();
+                let now = Instant::now();
+                let l = s.get(key, now)?;
+                let mut ds = Vec::with_capacity(demands.len());
+                for d in demands {
+                    if d.tokens == 0 || d.scoped != (d.units > 0) {
+                        return Err(Error::Invalid);
+                    }
+                    let debit = s.debit(&d.pool, d.tokens, d.units, true, false)?;
+                    if !d.scoped && !l.held.contains_key(&debit.pool) {
+                        return Err(Error::Invalid);
+                    }
+                    ds.push(debit);
+                }
+                match s.check(self, &ds, Some(key.id), now, wait)? {
+                    Some(w) => w,
+                    None => return s.charge(key.id, ds, now),
+                }
+            };
+            sub.wait().await;
+        }
+    }
+    pub fn report(
+        &self,
+        key: LeaseKey,
+        name: &str,
+        ticket: u64,
+        result: CallOutcome,
+    ) -> Result<(), Error> {
+        let mut s = self.lock();
+        let now = Instant::now();
+        let pool = *s.names.get(name).ok_or(Error::Invalid)?;
+        let l = s.get(key, now)?;
+        if ticket == 0 || ticket > l.next || l.calls.get(&ticket).is_some_and(|t| t.pool != pool) {
+            return Err(Error::Invalid);
+        }
+        if let Some(t) = s
+            .leases
+            .get_mut(&key.id)
+            .and_then(|l| l.calls.remove(&ticket))
+        {
+            s.pools
+                .get_mut(pool)
+                .ok_or(Error::Invalid)?
+                .finish(t, result, now);
+        }
+        Ok(())
+    }
+    pub fn release(&self, key: LeaseKey, name: &str) -> Result<(), Error> {
+        let mut s = self.lock();
+        let pool = *s.names.get(name).ok_or(Error::Invalid)?;
+        let l = s.get(key, Instant::now())?;
+        if !l.held.get(&pool).is_some_and(|h| h.early) || l.calls.values().any(|t| t.pool == pool) {
+            return Err(Error::Invalid);
+        }
+        if let Some(h) = s.leases.get_mut(&key.id).and_then(|l| l.held.remove(&pool)) {
+            let p = s.pools.get_mut(pool).ok_or(Error::Invalid)?;
+            p.used -= h.units;
+            p.wake();
+        }
+        Ok(())
+    }
+    pub fn close(&self, key: LeaseKey) {
+        let mut s = self.lock();
+        if !s.leases.get(&key.id).is_some_and(|l| l.key == key) {
+            return;
+        }
+        if let Some(l) = s.leases.remove(&key.id) {
+            if let Some(handle) = l.expiry {
+                handle.abort();
+            }
+            for (id, pool) in l.waiting {
+                if let Some(w) = s.pools.get_mut(pool).and_then(|p| p.remove(id)) {
+                    let _ = w.wake.send(());
+                }
+            }
+            for (_, t) in l.calls {
+                if let Some(p) = s.pools.get_mut(t.pool) {
+                    p.finish(t, CallOutcome::Neutral, Instant::now());
+                }
+            }
+            for (id, h) in l.held {
+                if let Some(p) = s.pools.get_mut(id) {
+                    p.used -= h.units;
+                    p.wake();
+                }
+            }
+        }
+    }
+}

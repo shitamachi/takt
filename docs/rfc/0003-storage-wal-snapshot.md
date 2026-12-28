@@ -208,3 +208,13 @@ To prevent a full disk from deadlocking in-flight completions:
 - `admission_bytes` (default `75%` of `max_wal_bytes`): rejects **new work admissions** (`SubmitJob`, `UpsertMonitor`, `EmitBatch`) with `StoragePressure` while continuing to accept **lifecycle completions and cancellations** (`Complete`, `Cancel`, `Acknowledge`, `Reclaim`).
 - `hard_bytes` (100%): rejects all writes cleanly before filling the filesystem.
 - Admission checks read an atomic `AtomicU64` (`used_wal_bytes`) updated by the WAL writer — **zero mutex lock, zero double serialization**!
+
+### Phase 0 implementation clarifications
+
+Use the pure Rust `zstd-native` streaming codec at level 3 to avoid native
+bindings. The standalone snapshot records the admission configuration and
+logical clock with the string tables, and frames bounded section records with
+lengths for incremental decoding. A cut is pumped cooperatively by the caller
+until publication completes. Only sealed segments covered by a published
+manifest may be deleted. The active segment can contain a covered prefix.
+OpenRaft adapters and conflict truncation belong to RFC-0006 Phase 2a.

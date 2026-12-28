@@ -1,0 +1,22 @@
+[package]
+name = "takt-storage"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+takt-core = { path = "../takt-core" }
+crc32c = "0.6"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+sha2 = "0.10"
+zstd-native = "0.5"
+tempfile = "3"

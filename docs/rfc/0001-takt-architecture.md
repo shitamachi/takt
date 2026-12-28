@@ -202,3 +202,9 @@ flowchart BT
 2. New Leader advances `term`, inspects all `in_flight` `Monitor`s and `Running`/`Cancelling` `Job`s recovered from the committed state machine, and commits a single batched `Command::RecoverInFlight { retry_at }` entry at the new `term`.
 3. Workers detect stream EOF (or `NotLeader` redirect), fetch updated leader address from `ClusterService::GetTopology` (or follow redirect hint), reconnect their `WorkerSession` streams to the new Leader, and immediately resume dispatch.
 4. Any late `Complete` arriving from an old-term attempt is rejected with `StaleLease` because `lease.term < shard.current_term`.
+
+### Phase 0 implementation clarification
+
+The core dependency allowlist includes `arc-swap` solely for the immutable metrics
+publisher mandated by RFC-0002 §4. It adds no runtime, entropy or clock. Test-only
+property generators are outside the production DAG.

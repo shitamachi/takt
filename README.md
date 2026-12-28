@@ -9,7 +9,7 @@ Takt is a pure-Rust scheduling engine built for workloads that combine:
 - **Off-WAL distributed resource governance** (event-driven concurrency pools, token-bucket rate limiters, circuit breakers, and atomic multi-resource invocation grants),
 - **Native distributed high availability and horizontal sharding** (pure-Rust segmented binary WAL + async streaming Zstd snapshots + Multi-Raft consensus via `openraft`, requiring zero external databases or shared-volume storage).
 
-## First-Class Surfaces
+## Planned surfaces
 
 - **Embedded Rust API** (`crates/takt`): Run Takt directly inside any Tokio Rust service with zero network overhead.
 - **Standalone & Distributed Daemon** (`apps/taktd` + `apps/takt-cli`): Single static pure-Rust binary supporting single-node mode and Multi-Raft clusters.
@@ -33,7 +33,7 @@ Authoritative wire contract: [`proto/takt/v1/takt.proto`](proto/takt/v1/takt.pro
 
 ## Status
 
-Currently at **RFC Complete / Phase 0 Ready**. See [`AGENTS.md`](AGENTS.md) for the implementation and acceptance workflow.
+**Phase 0 is ready for review.** The workspace contains the [deterministic core](crates/takt-core/src/lib.rs) and [standalone storage](crates/takt-storage/src/lib.rs). See the [Phase 0 verification record](docs/phase0.md) for the test commands, benchmark methodology and local results. The remaining surfaces follow the [milestone workflow](AGENTS.md).
 
 ## License
 

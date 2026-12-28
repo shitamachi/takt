@@ -1,0 +1,21 @@
+[package]
+name = "takt-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", default-features = false, features = ["serde"] }
+bytes = { version = "1", features = ["serde"] }
+smallvec = { version = "1", features = ["serde"] }
+rustc-hash = "2"
+arc-swap = "1"

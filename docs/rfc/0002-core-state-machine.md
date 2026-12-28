@@ -381,3 +381,25 @@ pub struct TxOverlay<'a> {
 5. **O(1) Incremental `ShardMetricsSnapshot`**:
    - Every `apply_batch` updates exact counters (`monitors_by_status`, `monitors_by_kind_condition`, `jobs_by_phase`, `held_failures`, `held_terminals`, `due_count`, `oldest_due_ms`, `budget_occupancy`) in O(1) and publishes an immutable `Arc<ShardMetricsSnapshot>` via `ArcSwap` after each batch.
    - `/readyz`, `/metrics`, and `Observe` read directly from `ArcSwap::load()` with **zero actor hop, zero locks, and zero scans**.
+
+### Phase 0 implementation clarifications
+
+- A single optional lease cannot represent Parallel fixed intervals. Keep the first
+  lease inline behind the box and store additional attempts in that allocation.
+  Parallel advances the window at dispatch. Serial advances at completion,
+  Coalesce retains at most one missed tick. Skip jumps to the next future tick,
+  Coalesce keeps the latest missed tick and CatchUp bounds the outstanding tail.
+  A continued update preserves existing leases and uses the new definition for
+  subsequent scheduling. Protected progress survives skips and rebuildable writes.
+- Admission counts unfinished jobs and active monitor leases. Group limits
+  intersect. Reserved slots protect each group's unused reservation inside
+  a shared capacity. A direct submit conflicts with a held failed owner.
+  A page can consume that hold atomically when replacing the owner.
+- Due metrics count scheduled jobs and armed monitors due at or before the
+  monotone injected clock. Oldest due is an absolute timestamp. Time advance
+  is event-driven. Expiration work belongs to the clock, never a metrics read.
+  Queue tie breaks use stable identities or arena positions. Reclaim FIFO order
+  is durable. Symbols and specs are append-only, shard-local and zero-based.
+- A batch binds shard, next log position, term and clock at planning time so
+  leases have their final token before serialization. Apply takes the bound
+  batch. Recovery uses the recorded values without re-planning.

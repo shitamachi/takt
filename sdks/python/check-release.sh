@@ -23,6 +23,7 @@ for version in ${PYTHON_VERSION:-3.10}; do
         uv pip install --python "$python" --resolution "$resolution" "$tmp"/*.whl
         uv pip check --python "$python"
         uv run --locked mypy --python-executable "$python" "$tmp/quickstart.py"
+        "$python" -I tests/test_registration.py
         "$python" -I tests/check_wheel.py "$tmp/quickstart.py" "$resolution"
     done
 done

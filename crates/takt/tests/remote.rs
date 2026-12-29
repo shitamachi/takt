@@ -6,11 +6,18 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tokio_stream::wrappers::TcpListenerStream;
-struct Wait(mpsc::Sender<()>);
+type Attempt = (u64, v::FencingToken);
+struct Wait(mpsc::Sender<Attempt>);
 impl Handler for Wait {
     type Error = Error;
     async fn execute(&self, ctx: ExecutionContext, _: Bytes) -> Result<Outcome> {
-        self.0.send(()).await.map_err(|_| Error::Interrupted)?;
+        self.0
+            .send((
+                ctx.dispatch.lease_id,
+                ctx.dispatch.fencing_token.ok_or(Error::Protocol)?,
+            ))
+            .await
+            .map_err(|_| Error::Interrupted)?;
         ctx.cancellation().cancelled().await;
         Ok(Outcome::completed())
     }
@@ -47,8 +54,8 @@ async fn standalone(seeded: bool) {
     );
     let stop = CancellationToken::new();
     let (tx, mut rx) = mpsc::channel(1);
-    // A second, unavailable seed ensures we take the HA routing path.
-    let seeds = [url.clone(), "http://127.0.0.1:0".to_owned()];
+    // Only the second seed can report that it is a standalone server.
+    let seeds = ["http://127.0.0.1:0".to_owned(), url.clone()];
     let builder = if seeded {
         let denied = RemoteWorker::seeds(seeds.clone())
             .bearer("wrong")
@@ -60,7 +67,7 @@ async fn standalone(seeded: bool) {
             result,
             Err(Error::Rpc(tonic::Code::Unauthenticated))
         ));
-        RemoteWorker::seeds(seeds)
+        RemoteWorker::seeds(seeds.clone())
     } else {
         RemoteWorker::builder(url.clone())
     };
@@ -78,8 +85,12 @@ async fn standalone(seeded: bool) {
         denied.job(id).await,
         Err(Error::Rpc(tonic::Code::Unauthenticated))
     ));
-    let client = RemoteClient::with_endpoint(
-        tonic::transport::Endpoint::from_shared(url).unwrap(),
+    let addresses = if seeded { seeds.to_vec() } else { vec![url] };
+    let client = RemoteClient::with_endpoints(
+        addresses
+            .into_iter()
+            .map(|addr| tonic::transport::Endpoint::from_shared(addr).unwrap())
+            .collect(),
         Some("control-test".into()),
     )
     .await
@@ -137,8 +148,58 @@ async fn standalone(seeded: bool) {
     engine.shutdown().await.unwrap();
 }
 
+async fn leader_for_term(client: &RemoteClient, term: u64) -> u64 {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let top = client.topology().await.unwrap();
+            let route = top.shards.iter().find(|route| route.shard_id == 1).unwrap();
+            if route.term == term && route.leader_node_id != 0 {
+                return route.leader_node_id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+// Present a delayed completion to the current actor. Both the previous
+// session and a previous term must be unable to retire the live lease.
+async fn assert_rejected(engine: &Engine, (lease_id, token): Attempt) {
+    use v::worker_frame::Payload as W;
+    let frames = [
+        W::Register(v::WorkerRegister {
+            worker_id: "late".into(),
+            shard_id: 1,
+            max_credits: 1,
+            kinds: vec!["other".into()],
+            ..Default::default()
+        }),
+        W::Complete(v::WorkerComplete {
+            lease_id,
+            fencing_token: Some(token),
+            outcome: Some(Outcome::completed().into()),
+            credit_replenish: 1,
+        }),
+    ];
+    let stream = tokio_stream::iter(frames.map(|payload| {
+        Ok(v::WorkerFrame {
+            payload: Some(payload),
+        })
+    }));
+    let mut output = engine.session_stream(stream).await.unwrap().into_inner();
+    assert!(matches!(
+        output.recv().await.unwrap().unwrap().payload,
+        Some(v::engine_frame::Payload::Registered(_))
+    ));
+    assert_eq!(
+        output.recv().await.unwrap().unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn seeded_worker_rebinds_on_transfer() {
+async fn seeded_worker_stops_on_replacement_but_rebinds_on_transfer() {
     use takt_cluster::ha::{ClusterConfig, Member};
     let root = tempfile::tempdir().unwrap();
     let mut members = vec![];
@@ -195,11 +256,15 @@ async fn seeded_worker_rebinds_on_transfer() {
     let client = RemoteClient::connect_seeds(seeds.clone()).await.unwrap();
     let (tx, mut rx) = mpsc::channel(4);
     let stop = CancellationToken::new();
-    let worker = tokio::spawn(
-        RemoteWorker::seeds(seeds)
-            .handler("wait", Wait(tx))
-            .run(stop.clone()),
-    );
+    let start = || {
+        tokio::spawn(
+            RemoteWorker::seeds(seeds.clone())
+                .worker_id("stable")
+                .handler("wait", Wait(tx.clone()))
+                .run(stop.clone()),
+        )
+    };
+    let first = start();
     let id = "00000000-0000-4000-8000-000000000001";
     client
         .submit_job(JobSpec {
@@ -221,15 +286,46 @@ async fn seeded_worker_rebinds_on_transfer() {
         })
         .await
         .unwrap();
-    timeout(Duration::from_secs(6), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    nodes.first().unwrap().transfer_before_drain().await;
-    timeout(Duration::from_secs(4), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let next = async |rx: &mut mpsc::Receiver<Attempt>| {
+        timeout(Duration::from_secs(6), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let original = next(&mut rx).await;
+    let worker = start();
+    let replacement = next(&mut rx).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(Error::Superseded)
+    ));
+    assert_eq!(original.1.term, replacement.1.term);
+    assert_eq!(replacement.1.attempt, original.1.attempt + 1);
+    let node = |id: u64| {
+        members
+            .iter()
+            .zip(&nodes)
+            .find(|(member, _)| member.id == id)
+            .unwrap()
+            .1
+    };
+    let old = leader_for_term(&client, replacement.1.term).await;
+    assert_rejected(node(old), original).await;
+    assert!(rx.try_recv().is_err());
+    node(old).transfer_before_drain().await;
+    let resumed = next(&mut rx).await;
+    assert!(resumed.1.term > replacement.1.term);
+    assert!(resumed.1.log_index > replacement.1.log_index);
+    let current = leader_for_term(&client, resumed.1.term).await;
+    assert_ne!(current, old);
+    assert_rejected(node(current), replacement).await;
+    let summary = client.job(id).await.unwrap().summary.unwrap();
+    assert_eq!(summary.phase(), v::JobPhase::Running);
+    assert_eq!(summary.failures, 0);
+    assert_eq!(summary.last_attempt, 3);
     client.cancel_job(id).await.unwrap();
     stop.cancel();
     timeout(Duration::from_secs(5), worker)
@@ -241,8 +337,10 @@ async fn seeded_worker_rebinds_on_transfer() {
         client.job(id).await.unwrap().summary.unwrap().phase(),
         v::JobPhase::Cancelled
     );
+    assert!(rx.try_recv().is_err());
     for s in servers {
         s.abort();
+        let _ = s.await;
     }
     for n in nodes {
         n.shutdown().await.unwrap();

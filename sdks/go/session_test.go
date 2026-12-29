@@ -3,6 +3,7 @@ package takt
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -45,17 +46,31 @@ func (p *sessionPipe) Recv() (*v1.EngineFrame, error) {
 
 func startPipe(t *testing.T, w Worker) (*sessionPipe, context.CancelFunc, <-chan error) {
 	t.Helper()
+	return startShardPipe(t, shardWorker{Worker: w, shard: 1})
+}
+
+func startShardPipe(t *testing.T, w shardWorker) (*sessionPipe, context.CancelFunc, <-chan error) {
+	t.Helper()
 	ctx, stop := context.WithCancel(t.Context())
 	t.Cleanup(stop)
 	streamCtx, closeStream := context.WithCancel(t.Context())
 	p := &sessionPipe{ctx: streamCtx, interrupt: closeStream, in: make(chan *v1.EngineFrame), out: make(chan *v1.WorkerFrame)}
 	done := make(chan error, 1)
 	go func() {
-		defer closeStream()
-		done <- w.drive(ctx, streamCtx, p, time.Second)
+		var pumps sync.WaitGroup
+		err := w.drive(ctx, streamCtx, p, time.Second, &pumps)
+		closeStream()
+		pumps.Wait()
+		done <- err
 	}()
 	synctest.Wait()
 	return p, stop, done
+}
+
+func testDispatch(id uint64, shard uint32) *v1.EngineFrame {
+	return &v1.EngineFrame{Payload: &v1.EngineFrame_Dispatch{Dispatch: &v1.EngineDispatch{
+		LeaseId: id, Kind: "job", FencingToken: &v1.FencingToken{ShardId: shard, Term: 1, LogIndex: 1, Attempt: 1},
+	}}}
 }
 
 func heartbeatAck() *v1.EngineFrame {
@@ -153,7 +168,7 @@ func TestDrainWaitsForFinalAckWhileHeartbeatsContinue(t *testing.T) {
 			}
 		}
 		p, stop, done := startPipe(t, w)
-		p.in <- &v1.EngineFrame{Payload: &v1.EngineFrame_Dispatch{Dispatch: &v1.EngineDispatch{LeaseId: 1, Kind: "job"}}}
+		p.in <- testDispatch(1, 1)
 		synctest.Wait()
 		stop()
 		if (<-p.out).GetDrain() == nil {
@@ -178,5 +193,82 @@ func TestDrainWaitsForFinalAckWhileHeartbeatsContinue(t *testing.T) {
 		p.in <- &v1.EngineFrame{Payload: &v1.EngineFrame_CompleteAck{CompleteAck: &v1.EngineCompleteAck{LeaseId: 1}}}
 		close(p.in)
 		must(t, <-done)
+	})
+}
+
+func testAck(id uint64) *v1.EngineFrame {
+	return &v1.EngineFrame{Payload: &v1.EngineFrame_CompleteAck{CompleteAck: &v1.EngineCompleteAck{LeaseId: id}}}
+}
+
+func TestAckRequiresCompletionHandedToWriter(t *testing.T) {
+	for _, state := range []string{"running", "pending", "duplicate", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := testWorker(&Client{routes: &routes{}})
+				w.Handlers["job"] = func(ctx context.Context, _ Invocation) (Outcome, error) {
+					if state == "running" {
+						<-ctx.Done()
+					}
+					return Completed(), nil
+				}
+				p, _, done := startPipe(t, w)
+				if state == "pending" {
+					// Block the writer on a heartbeat so the completion cannot be handed off.
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				if state != "unknown" {
+					p.in <- testDispatch(1, 1)
+					synctest.Wait()
+				}
+				if state == "duplicate" {
+					if (<-p.out).GetComplete().GetLeaseId() != 1 {
+						t.Fatal("missing completion")
+					}
+					p.in <- testAck(1)
+				}
+				p.in <- testAck(1)
+				if err := <-done; err != ErrInvalid {
+					t.Fatalf("unexpected ACK result %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestDispatchRequiresMatchingShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := testWorker(&Client{routes: &routes{}})
+		w.Handlers["job"] = func(context.Context, Invocation) (Outcome, error) {
+			t.Error("wrong-shard handler invoked")
+			return Completed(), nil
+		}
+		p, _, done := startPipe(t, w)
+		p.in <- testDispatch(1, 2)
+		if err := <-done; err != ErrInvalid {
+			t.Fatalf("cross-shard dispatch: %v", err)
+		}
+	})
+}
+
+func TestDrainBudgetBoundsMissingAckDespiteHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := testWorker(&Client{routes: &routes{}})
+		const budget = 5500 * time.Millisecond
+		p, stop, done := startShardPipe(t, shardWorker{Worker: w, shard: 1, drainTimeout: budget})
+		p.in <- testDispatch(1, 1)
+		if (<-p.out).GetComplete().GetLeaseId() != 1 {
+			t.Fatal("missing completion")
+		}
+		now := time.Now()
+		stop()
+		if (<-p.out).GetDrain() == nil {
+			t.Fatal("missing drain")
+		}
+		go p.keepWriting()
+		go p.keepReading()
+		if err := <-done; err != ErrDrainTimeout || time.Since(now) != budget {
+			t.Fatalf("unexpected drain outcome %v after %v", err, time.Since(now))
+		}
 	})
 }

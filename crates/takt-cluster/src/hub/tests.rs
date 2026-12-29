@@ -219,3 +219,49 @@ async fn stale_wait_result_cannot_resume_a_replacement_subscription() {
         .unwrap();
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn replacement_status_survives_a_full_outbound_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::open(Config::new(root.path())).await.unwrap();
+    // One normal slot, filled by Registered, plus the terminal permit.
+    let (out, mut first) = mpsc::channel(2);
+    let (new, mut second) = mpsc::channel(2);
+    engine
+        .mutate(move |actor| {
+            Box::pin(async move {
+                let registration = WorkerRegister {
+                    worker_id: "stable".into(),
+                    kinds: vec!["task".into()],
+                    max_credits: 1,
+                    ..Default::default()
+                };
+                let id = actor
+                    .register(registration.clone(), out, oneshot::channel().0)
+                    .await?;
+                actor
+                    .register(registration, new, oneshot::channel().0)
+                    .await?;
+                // A delayed disconnect from the superseded pump is harmless.
+                actor.disconnect(id).await?;
+                assert_eq!(actor.hub.stats(), (1, 0, 1));
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.recv().await.unwrap().unwrap().payload,
+        Some(E::Registered(_))
+    ));
+    assert_eq!(
+        first.recv().await.unwrap().unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    assert!(first.recv().await.is_none());
+    assert!(matches!(
+        second.recv().await.unwrap().unwrap().payload,
+        Some(E::Registered(_))
+    ));
+    engine.shutdown().await.unwrap();
+}

@@ -259,28 +259,36 @@ func (r *routes) refresh(ctx context.Context) (*v1.ClusterTopology, error) {
 	query, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
 	type response struct {
-		top *v1.ClusterTopology
-		err error
+		conn *grpc.ClientConn
+		top  *v1.ClusterTopology
+		err  error
 	}
 	replies := make(chan response, len(r.seeds))
 	for _, cc := range r.seeds {
 		go func() {
 			top, err := v1.NewClusterServiceClient(cc).GetTopology(query, &v1.Empty{})
-			replies <- response{top, err}
+			replies <- response{cc, top, err}
 		}()
 	}
 
 	var newest *v1.ClusterTopology
-	var failure error
-	var standalone bool
+	var failure, denied error
+	var standalone *grpc.ClientConn
+	var ambiguous bool
 	for range r.seeds {
 		reply := <-replies
 		if reply.err != nil {
 			switch status.Code(reply.err) {
-			case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
-				// A standalone server can still authenticate a session
-				// even when it does not support discovery.
-				standalone = true
+			case codes.PermissionDenied, codes.Unauthenticated:
+				denied = reply.err
+			case codes.Unimplemented:
+				// Only this peer is known to lack discovery. Never fail
+				// writes over between independent standalone databases.
+				if standalone == nil {
+					standalone = reply.conn
+				} else if standalone.Target() != reply.conn.Target() {
+					ambiguous = true
+				}
 			}
 			if failure == nil {
 				failure = reply.err
@@ -299,15 +307,43 @@ func (r *routes) refresh(ctx context.Context) (*v1.ClusterTopology, error) {
 		r.learn(newest)
 		return newest, nil
 	}
-	if standalone {
-		r.mu.Lock()
-		r.total = max(1, r.total)
-		r.mu.Unlock()
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if denied != nil {
+		return nil, denied
+	}
+	if ambiguous || failure == ErrInvalid {
+		return nil, ErrInvalid
+	}
+	if standalone != nil {
+		r.mu.Lock()
+		if r.total == 0 {
+			r.total = 1
+			r.leader = standalone
+			r.notifyLocked()
+		}
+		r.mu.Unlock()
+		return nil, status.Error(codes.Unimplemented, "topology unavailable on standalone")
+	}
 	return nil, failure
+}
+
+func (r *routes) discoverWorker(ctx context.Context) error {
+	_, err := r.refresh(context.WithValue(ctx, workerDiscoveryKey{}, true))
+	switch status.Code(err) {
+	case codes.PermissionDenied, codes.Unauthenticated:
+		return ErrInvalid
+	}
+	if err == ErrInvalid {
+		return err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.total == 0 {
+		return ErrSession
+	}
+	return nil
 }
 
 // watchShared maintains a single topology watch stream for all shard sessions of a Worker.
@@ -315,6 +351,7 @@ func (r *routes) watchShared(ctx context.Context) {
 	if !r.ha || len(r.seeds) == 0 {
 		return
 	}
+	ctx = context.WithValue(ctx, workerDiscoveryKey{}, true)
 	seedIdx := 0
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		cc := r.seeds[seedIdx%len(r.seeds)]
@@ -357,6 +394,10 @@ func (r *routes) NewStream(ctx context.Context, d *grpc.StreamDesc, m string, o 
 
 func (r *routes) Invoke(ctx context.Context, m string, req, reply any, o ...grpc.CallOption) error {
 	safe := strings.Contains(m, "/Get") || strings.Contains(m, "/List") || m == v1.ControlService_SubmitJob_FullMethodName
+	// Governor retries can trigger their own discovery on the worker's behalf.
+	if strings.HasPrefix(m, "/takt.v1.GovernorService/") {
+		ctx = context.WithValue(ctx, workerDiscoveryKey{}, true)
+	}
 	pool := poolName(req)
 	for n := 0; ; n++ {
 		shard := target(r.count(), req)

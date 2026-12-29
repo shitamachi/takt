@@ -441,3 +441,48 @@ func cancelledWait(t *testing.T, c *Client) {
 	}
 	eventually(t, func() bool { return waiting(0) })
 }
+
+func TestHandlerFailuresStayOnOneAttempt(t *testing.T) {
+	ctl, addr, _ := launch(t)
+	// Querying the first seed cannot discover standalone mode. The reachable
+	// second seed returns Unimplemented and must become the session target.
+	client, err := NewClient(Config{Seeds: []string{"127.0.0.1:0", addr}})
+	must(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	w := testWorker(client)
+	w.Credits = 3
+	var oversize, panics, healthy atomic.Int32
+	w.OnHandlerError = func(kind string, err error) {
+		if (kind == "oversize" && err == ErrCompletionTooLarge) || (kind == "panic" && err == ErrHandlerPanic) {
+			return
+		}
+		t.Errorf("unexpected callback error for %s", kind)
+	}
+	w.Handlers = map[string]Handler{
+		"oversize": func(context.Context, Invocation) (Outcome, error) {
+			oversize.Add(1)
+			return Yield(uint64(time.Now().Add(time.Hour).UnixMilli()), make([]byte, 513<<10), true), nil
+		},
+		"panic": func(context.Context, Invocation) (Outcome, error) {
+			panics.Add(1)
+			panic("private callback details")
+		},
+		"healthy": func(context.Context, Invocation) (Outcome, error) {
+			healthy.Add(1)
+			return Completed(), nil
+		},
+	}
+	for i, kind := range []string{"oversize", "panic", "healthy"} {
+		j := job(81+i, kind)
+		j.Execution.MaxFailures = 1
+		_, err = client.Submit(t.Context(), j)
+		must(t, err)
+	}
+	start(t, w)
+	waitJob(t, ctl, 81, v1.JobPhase_JOB_PHASE_FAILED)
+	waitJob(t, ctl, 82, v1.JobPhase_JOB_PHASE_FAILED)
+	waitJob(t, ctl, 83, v1.JobPhase_JOB_PHASE_SUCCEEDED)
+	if oversize.Load() != 1 || panics.Load() != 1 || healthy.Load() != 1 {
+		t.Fatalf("handler calls oversized=%d panic=%d healthy=%d", oversize.Load(), panics.Load(), healthy.Load())
+	}
+}

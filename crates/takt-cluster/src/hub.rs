@@ -34,6 +34,9 @@ fn expiry() -> Instant {
 
 struct Session {
     _stop: tokio::sync::oneshot::Sender<()>,
+    // The actor must be able to signal replacement even if dispatches and
+    // heartbeat replies have exhausted normal channel capacity.
+    terminal: mpsc::OwnedPermit<Output>,
     worker: String,
     kinds: HashSet<String>,
     max: u32,
@@ -294,12 +297,20 @@ impl Actor {
         {
             return Err(CoreError::Invalid.into());
         }
+        let terminal = out.clone().try_reserve_owned().map_err(|_| Error::Closed)?;
         if let Some(&old) = self.hub.workers.get(&r.worker_id) {
-            self.disconnect(old).await?;
+            let mut status = Status::already_exists("worker session replaced");
+            // ALREADY_EXISTS alone can also mean a conflicting EmitBatch child.
+            status.metadata_mut().insert_bin(
+                "takt-superseded-bin",
+                tonic::metadata::MetadataValue::from_bytes(&[]),
+            );
+            self.end_session(old, Some(status)).await?;
         }
         let session_id = self.hub.next()?;
         let s = Session {
             _stop: stop,
+            terminal,
             worker: r.worker_id,
             kinds: r.kinds.into_iter().collect(),
             credit: 0,
@@ -346,12 +357,19 @@ impl Actor {
     }
 
     pub(crate) async fn disconnect(&mut self, session_id: u64) -> Result<()> {
+        self.end_session(session_id, None).await
+    }
+
+    async fn end_session(&mut self, session_id: u64, reason: Option<Status>) -> Result<()> {
         let Some(s) = self.hub.sessions.get_mut(&session_id) else {
             return Ok(());
         };
         s.draining = true;
         self.credit(session_id, 0);
         let s = self.hub.sessions.remove(&session_id).ok_or(Error::Closed)?;
+        if let Some(status) = reason {
+            s.terminal.send(Err(status));
+        }
         self.hub.workers.remove(&s.worker);
         for k in &s.kinds {
             if let Some(count) = self.hub.slots.get_mut(k) {

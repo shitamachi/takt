@@ -30,7 +30,13 @@ passed to `worker.run(stop)` and await that task before closing the client.
 Pending registrations stop immediately. Registered sessions drain in-flight
 handlers and wait for completion acknowledgements. If a session loses
 transport progress, an unacknowledged operation may already have committed.
-Use idempotency keys for external effects.
+Use idempotency keys for external effects. Set `drain_timeout` in seconds on
+`worker.run` to bound the graceful phase. When a same-ID replacement is
+confirmed, the old worker exits with `WorkerReplacedError` and stops retrying.
+
+A routed call spends its `timeout` budget across all attempts, including
+backoff and discovery. Workers discover and watch topology with their
+own credential. Closing the shared client is final.
 
 The [SDK guide](../../docs/python-sdk.md) covers routing, governor usage,
 cancellation and typed errors.
@@ -46,4 +52,5 @@ PYTHON_VERSION="3.10 3.11 3.12 3.13" sdks/python/check-release.sh
 
 The release check builds a wheel and uses isolated environments for both the
 lowest and highest compatible runtime dependency versions. It checks the
-external example with mypy and runs two real jobs per environment.
+external example with mypy, races registration against shutdown and runs
+two real jobs per environment.

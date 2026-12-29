@@ -179,6 +179,15 @@ async fn reconnect_interrupts_without_charging_and_fences_foreign_completion() {
     let stale = first.dispatch().await;
     let mut next = Stream::start(&e, "same").await;
     let current = next.dispatch().await;
+    assert_eq!(
+        timeout(LONG, first.frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
     assert!(timeout(LONG, first.frames.next()).await.unwrap().is_none());
     assert_eq!(current.entity_id, stale.entity_id);
     assert_ne!(current.lease_id, stale.lease_id);

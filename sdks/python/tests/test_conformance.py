@@ -280,6 +280,8 @@ async def test_multi_raft_three_node_routing_and_worker_sessions() -> None:
                     f"""
 grpc_addr = "127.0.0.1:{grpc_ports[i]}"
 http_addr = "127.0.0.1:{http_ports[i]}"
+control_token = "control-current"
+worker_token = "worker-current"
 [cluster]
 cluster_id = "py-multi"
 node_id = {i + 1}
@@ -294,7 +296,16 @@ members = [
                 procs.append(proc)
 
             seeds = [f"127.0.0.1:{p}" for p in grpc_ports]
-            async with takt.Client(takt.Config(seeds=seeds)) as client:
+            # The worker's control credential was rotated away. Discovery and
+            # the watch must still use the worker credential and serve all shards.
+            async with (
+                takt.Client(takt.Config(seeds=seeds, control_token="control-current")) as client,
+                takt.Client(
+                    takt.Config(
+                        seeds=seeds, control_token="control-expired", worker_token="worker-current"
+                    )
+                ) as worker_client,
+            ):
                 # Wait for all 4 groups (meta 0 + data 1..3) to elect leaders.
                 for _ in range(100):
                     try:
@@ -321,7 +332,7 @@ members = [
 
                 stop = asyncio.Event()
                 worker = takt.Worker(
-                    client=client,
+                    client=worker_client,
                     worker_id="py-multi-worker",
                     credits=4,
                     handlers={"multi": handle_multi},
@@ -336,6 +347,7 @@ members = [
                                 break
                             await asyncio.sleep(0.05)
                         assert view.summary.phase == v1.JOB_PHASE_SUCCEEDED
+                    assert worker_client.routes.total == 3
                 finally:
                     stop.set()
                     await asyncio.wait_for(runner, timeout=10.0)
@@ -369,3 +381,102 @@ async def test_quickstart_reports_timeout_when_dispatch_is_disabled() -> None:
                     await child.wait()
         finally:
             _stop_daemon(proc)
+
+
+async def test_offline_first_seed_and_oversized_completion(tmp_path: Path) -> None:
+    proc, addr, _ = _start_daemon(
+        tmp_path, 'grpc_addr = "127.0.0.1:0"\nhttp_addr = "127.0.0.1:0"\n'
+    )
+    calls: list[str] = []
+
+    async def handle(inv: takt.Invocation) -> takt.Outcome:
+        calls.append(inv.kind)
+        if inv.kind == "oversized":
+            return takt.Outcome.yield_(inv.deadline_ms + 60_000, checkpoint=bytes(513 << 10))
+        return takt.Outcome.completed()
+
+    try:
+        async with takt.Client(takt.Config(seeds=["127.0.0.1:0", addr])) as client:
+            assert client.routes.target_for(1) == addr
+            stop = asyncio.Event()
+            worker = takt.Worker(
+                client=client,
+                worker_id="bounded",
+                handlers={"oversized": handle, "healthy": handle},
+                credits=2,
+            )
+            await client.submit_job(_job_spec(40, "oversized"))
+            await client.submit_job(_job_spec(41, "healthy"))
+            task = asyncio.create_task(worker.run(stop))
+            try:
+                for _ in range(100):
+                    failed = await client.job(_uuid(40), timeout=1)
+                    ok = await client.job(_uuid(41), timeout=1)
+                    if (
+                        failed.summary.phase == v1.JOB_PHASE_FAILED
+                        and ok.summary.phase == v1.JOB_PHASE_SUCCEEDED
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+                assert failed.summary.phase == v1.JOB_PHASE_FAILED
+                assert failed.summary.failure_reason == "completion exceeds frame limit"
+                assert failed.summary.failures == 1 and not failed.checkpoint
+                assert ok.summary.phase == v1.JOB_PHASE_SUCCEEDED
+                assert sorted(calls) == ["healthy", "oversized"]
+            finally:
+                stop.set()
+                await asyncio.wait_for(task, timeout=5)
+    finally:
+        _stop_daemon(proc)
+
+
+async def test_replaced_worker_exits_without_reconnecting(tmp_path: Path) -> None:
+    proc, addr, _ = _start_daemon(
+        tmp_path, 'grpc_addr = "127.0.0.1:0"\nhttp_addr = "127.0.0.1:0"\n'
+    )
+    entered, joined, takeover = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def old(_: takt.Invocation) -> takt.Outcome:
+        calls.append("old")
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            joined.set()
+        return takt.Outcome.completed()
+
+    async def new(_: takt.Invocation) -> takt.Outcome:
+        calls.append("new")
+        takeover.set()
+        return takt.Outcome.completed()
+
+    try:
+        # Seeds enables automatic reconnect. A genuine takeover must be terminal.
+        async with takt.Client(takt.Config(seeds=[addr])) as client:
+            await client.submit_job(_job_spec(42, "work"))
+            stop = asyncio.Event()
+
+            def run(handler: takt.Handler) -> asyncio.Task[None]:
+                worker = takt.Worker(client=client, worker_id="stable", handlers={"work": handler})
+                return asyncio.create_task(worker.run(stop))
+
+            workers = [run(old)]
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                workers.append(run(new))
+                with pytest.raises(takt.WorkerReplacedError):
+                    await asyncio.wait_for(workers[0], 3)
+                assert joined.is_set()
+                await asyncio.wait_for(takeover.wait(), 3)
+                stop.set()
+                await asyncio.wait_for(workers[1], 3)
+                summary = (await client.job(_uuid(42))).summary
+                assert summary.phase == v1.JOB_PHASE_SUCCEEDED and summary.failures == 0
+                assert calls == ["old", "new"]
+            finally:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+    finally:
+        _stop_daemon(proc)

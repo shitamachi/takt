@@ -7,6 +7,7 @@ from takt.errors import (
     ConflictError,
     ConnectionError,
     DeferredError,
+    DrainTimeoutError,
     FencedError,
     InvalidConfigError,
     LeaderRedirect,
@@ -18,6 +19,8 @@ from takt.errors import (
     SessionError,
     StoragePressureError,
     TaktError,
+    WorkerProtocolError,
+    WorkerReplacedError,
 )
 from takt.governor import GovernorClient
 from takt.routes import TlsConfig
@@ -46,6 +49,7 @@ __all__ = [
     "ConflictError",
     "ConnectionError",
     "DeferredError",
+    "DrainTimeoutError",
     "Demand",
     "FencedError",
     "GovernorClient",
@@ -67,5 +71,7 @@ __all__ = [
     "TlsConfig",
     "UpdateMode",
     "Worker",
+    "WorkerProtocolError",
+    "WorkerReplacedError",
     "data_shard",
 ]

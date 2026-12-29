@@ -28,6 +28,14 @@ var (
 	ErrFenced = errors.New("stale execution")
 	// ErrSession indicates the worker bidirectional stream closed before completion.
 	ErrSession = errors.New("worker session closed")
+	// ErrSuperseded means a newer session took this worker ID. Do not reconnect it.
+	ErrSuperseded = errors.New("worker session superseded")
+	// ErrDrainTimeout means graceful shutdown expired with an unknown delivery result.
+	ErrDrainTimeout = errors.New("worker drain timed out")
+	// ErrHandlerPanic is reported to OnHandlerError without exposing the panic value.
+	ErrHandlerPanic = errors.New("handler panicked")
+	// ErrCompletionTooLarge means the worker replaced an oversized result or reason.
+	ErrCompletionTooLarge = errors.New("completion exceeds limit")
 	// ErrInvalid indicates invalid client configuration, arguments, or wire frames.
 	ErrInvalid = errors.New("invalid configuration or input")
 	// ErrRoutingRequired indicates a single-shard helper was called on a multi-shard cluster.

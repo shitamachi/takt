@@ -132,18 +132,69 @@ mod tests {
         }
     }
 
+    fn check_routes(
+        id: String,
+        shard_key: String,
+        totals: impl IntoIterator<Item = u32>,
+        golden: Option<u32>,
+    ) {
+        let job_spec = JobSpec {
+            id: id.clone(),
+            shard_key: shard_key.clone(),
+            ..Default::default()
+        };
+        let monitor_spec = MonitorSpec {
+            id,
+            shard_key,
+            ..Default::default()
+        };
+        let job = JobRef::from(&job_spec);
+        let monitor = MonitorRef::from(&monitor_spec);
+        let submit = wire::SubmitJobRequest {
+            spec: Some(job_spec),
+        };
+        let upsert = wire::UpsertMonitorRequest {
+            spec: Some(monitor_spec),
+            ..Default::default()
+        };
+        let (read, cancel, ack) = (job.clone().read(), job.clone().cancel(), job.acknowledge());
+        let monitor_read = monitor.read();
+        for shards in totals {
+            let expected = submit.target(shards);
+            if let Some(fixed) = golden {
+                assert_eq!(expected, fixed);
+            }
+            assert_eq!(read.target(shards), expected);
+            assert_eq!(cancel.target(shards), expected);
+            assert_eq!(ack.target(shards), expected);
+            assert_eq!(upsert.target(shards), expected);
+            assert_eq!(monitor_read.target(shards), expected);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn shared_sdk_routing_vectors() {
+        for row in include_str!("../tests/data/routing.tsv").lines() {
+            let mut columns = row.split('\t');
+            let id = columns.next().unwrap();
+            let key = columns.next().unwrap();
+            let total = columns.next().unwrap().parse().unwrap();
+            let expected = columns.next().unwrap().parse().unwrap();
+            assert_eq!(columns.next(), None);
+            check_routes(id.into(), key.into(), [total], Some(expected));
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn every_operation_keeps_the_submission_route(
-            id in "[a-z0-9]{1,32}", shard_key in ".{0,32}", shards in 1u32..=128
+            id in proptest::array::uniform16(proptest::num::u8::ANY),
+            shard_key in ".{0,32}"
         ) {
-            let job = JobRef::from(&JobSpec { id: id.clone(), shard_key: shard_key.clone(), ..Default::default() });
-            let monitor = MonitorRef::from(&MonitorSpec { id: id.clone(), shard_key: shard_key.clone(), ..Default::default() });
-            let expected = takt_proto::route::shard(&shard_key, &id, shards);
-            assert_eq!(job.clone().read().target(shards), expected);
-            assert_eq!(job.clone().cancel().target(shards), expected);
-            assert_eq!(job.acknowledge().target(shards), expected);
-            assert_eq!(monitor.read().target(shards), expected);
+            let id = uuid::Builder::from_random_bytes(id).into_uuid().to_string();
+            check_routes(id.clone(), String::new(), 1..=128, None);
+            check_routes(id, shard_key, 1..=128, None);
         }
     }
 }

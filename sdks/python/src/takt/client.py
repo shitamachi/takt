@@ -62,7 +62,11 @@ class Client:
 
     async def __aenter__(self) -> Client:
         if self._routes.ha:
-            await self._routes.refresh()
+            try:
+                await self._routes.refresh()
+            except BaseException:
+                await self.close()
+                raise
         return self
 
     async def __aexit__(
@@ -85,7 +89,7 @@ class Client:
         self, policy: v1.SchedulePolicy, *, timeout: float | None = None
     ) -> v1.MutationReceipt:
         """Install a schedule policy on a single-shard deployment."""
-        await self._routes.require_single()
+        timeout = await self._routes.require_single(timeout)
         return await self.put_policy_on(1, policy, timeout=timeout)
 
     async def put_policy_on(
@@ -101,14 +105,12 @@ class Client:
         req = v1.PutPolicyRequest(shard_id=shard_id, policy=policy)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
-            return cast(
-                v1.MutationReceipt, await stub.PutPolicy(req, metadata=md, timeout=timeout)
-            )
+            return cast(v1.MutationReceipt, await stub.PutPolicy(req, metadata=md, timeout=timeout))
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)
 
     async def upsert_monitor(
         self,
@@ -126,18 +128,18 @@ class Client:
         )
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
                 v1.MutationReceipt, await stub.UpsertMonitor(req, metadata=md, timeout=timeout)
             )
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)
 
     async def monitor(self, monitor_id: str, *, timeout: float | None = None) -> v1.MonitorDetail:
         """Read a linearizable monitor detail on a single-shard deployment."""
-        await self._routes.require_single()
+        timeout = await self._routes.require_single(timeout)
         return await self.monitor_with_key(monitor_id, "", timeout=timeout)
 
     async def monitor_with_key(
@@ -154,11 +156,13 @@ class Client:
             consistency=v1.CONSISTENCY_LINEARIZABLE,
         )
 
-        async def _call(ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]) -> v1.MonitorDetail:
+        async def _call(
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
+        ) -> v1.MonitorDetail:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(v1.MonitorDetail, await stub.GetMonitor(req, metadata=md, timeout=timeout))
 
-        return await self._routes.invoke_unary(req, _call, safe=True)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=True)
 
     async def submit_job(
         self, spec: v1.JobSpec, *, timeout: float | None = None
@@ -167,18 +171,18 @@ class Client:
         req = v1.SubmitJobRequest(spec=spec)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
-            return cast(
-                v1.MutationReceipt, await stub.SubmitJob(req, metadata=md, timeout=timeout)
-            )
+            return cast(v1.MutationReceipt, await stub.SubmitJob(req, metadata=md, timeout=timeout))
 
-        return await self._routes.invoke_unary(req, _call, safe=True, is_submit=True)
+        return await self._routes.invoke_unary(
+            req, _call, timeout=timeout, safe=True, is_submit=True
+        )
 
     async def job(self, job_id: str, *, timeout: float | None = None) -> v1.JobView:
         """Read a linearizable job view on a single-shard deployment."""
-        await self._routes.require_single()
+        timeout = await self._routes.require_single(timeout)
         return await self.job_with_key(job_id, "", timeout=timeout)
 
     async def job_with_key(
@@ -195,17 +199,17 @@ class Client:
             consistency=v1.CONSISTENCY_LINEARIZABLE,
         )
 
-        async def _call(ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]) -> v1.JobView:
+        async def _call(
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
+        ) -> v1.JobView:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(v1.JobView, await stub.GetJob(req, metadata=md, timeout=timeout))
 
-        return await self._routes.invoke_unary(req, _call, safe=True)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=True)
 
-    async def cancel_job(
-        self, job_id: str, *, timeout: float | None = None
-    ) -> v1.MutationReceipt:
+    async def cancel_job(self, job_id: str, *, timeout: float | None = None) -> v1.MutationReceipt:
         """Cancel a job on a single-shard deployment."""
-        await self._routes.require_single()
+        timeout = await self._routes.require_single(timeout)
         return await self.cancel_job_with_key(job_id, "", timeout=timeout)
 
     async def cancel_job_with_key(
@@ -219,14 +223,12 @@ class Client:
         req = v1.CancelJobRequest(id=job_id, shard_key=shard_key)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
-            return cast(
-                v1.MutationReceipt, await stub.CancelJob(req, metadata=md, timeout=timeout)
-            )
+            return cast(v1.MutationReceipt, await stub.CancelJob(req, metadata=md, timeout=timeout))
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)
 
     async def ack_failure(
         self,
@@ -239,7 +241,7 @@ class Client:
         req = v1.AcknowledgeJobRequest(id=job_id, shard_key=shard_key)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
@@ -247,7 +249,7 @@ class Client:
                 await stub.AcknowledgeFailure(req, metadata=md, timeout=timeout),
             )
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)
 
     async def ack_terminal(
         self,
@@ -260,7 +262,7 @@ class Client:
         req = v1.AcknowledgeJobRequest(id=job_id, shard_key=shard_key)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.MutationReceipt:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
@@ -268,7 +270,7 @@ class Client:
                 await stub.AcknowledgeTerminal(req, metadata=md, timeout=timeout),
             )
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)
 
     async def get_admission_budgets(
         self, shard_id: int = 1, *, timeout: float | None = None
@@ -277,7 +279,7 @@ class Client:
         req = v1.GetAdmissionBudgetsRequest(shard_id=shard_id)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.GetAdmissionBudgetsResponse:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
@@ -285,7 +287,7 @@ class Client:
                 await stub.GetAdmissionBudgets(req, metadata=md, timeout=timeout),
             )
 
-        return await self._routes.invoke_unary(req, _call, safe=True)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=True)
 
     async def trigger_snapshot(
         self, shard_id: int = 1, *, timeout: float | None = None
@@ -294,7 +296,7 @@ class Client:
         req = v1.TriggerSnapshotRequest(shard_id=shard_id)
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.TriggerSnapshotResponse:
             stub = rpc.ControlServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
@@ -302,4 +304,4 @@ class Client:
                 await stub.TriggerSnapshot(req, metadata=md, timeout=timeout),
             )
 
-        return await self._routes.invoke_unary(req, _call, safe=False)
+        return await self._routes.invoke_unary(req, _call, timeout=timeout, safe=False)

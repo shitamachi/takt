@@ -2,6 +2,7 @@ package takt
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,5 +77,63 @@ func TestDeadlineStatusBeforeContextTimer(t *testing.T) {
 		if err != tc.want {
 			t.Fatalf("code %v got %v, want %v", tc.code, err, tc.want)
 		}
+	}
+}
+
+func TestCompletionEnvelopeLimit(t *testing.T) {
+	// The nested length prefixes stay the same width across this boundary.
+	frame := func(size int) *v1.WorkerFrame {
+		return &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: &v1.WorkerComplete{
+			LeaseId: 1, FencingToken: testDispatch(1, 1).GetDispatch().FencingToken, CreditReplenish: 1,
+			Outcome: Yield(1, make([]byte, size), true).value,
+		}}}
+	}
+	overhead := proto.Size(frame(workerFrameLimit)) - workerFrameLimit
+	for _, size := range []int{workerFrameLimit - 1, workerFrameLimit, workerFrameLimit + 1} {
+		f := frame(size - overhead)
+		if proto.Size(f) != size {
+			t.Fatalf("wrong boundary %d", size)
+		}
+		err := validateCompletion(f)
+		out := f.GetComplete().Outcome
+		if size > workerFrameLimit {
+			if err != ErrCompletionTooLarge || out.GetPermanentFailure() == nil || proto.Size(f) > workerFrameLimit {
+				t.Fatal("oversized result escaped the worker")
+			}
+		} else if err != nil || len(out.GetYield().GetCheckpoint()) != size-overhead {
+			t.Fatal("in-bounds checkpoint changed")
+		}
+	}
+}
+
+func TestFailureReasonPreservesRetryPolicy(t *testing.T) {
+	w := testWorker(&Client{routes: &routes{}})
+	until := uint64(12345)
+	for _, n := range []int{256, 257} {
+		reason := strings.Repeat("x", n)
+		retry := Retryable(&until)
+		retry.value.GetRetryable().Reason = reason
+		for _, o := range []Outcome{retry, Failed(reason)} {
+			call := func(context.Context, Invocation) (Outcome, error) { return o, nil }
+			result := w.invoke(t.Context(), call, testDispatch(1, 1).GetDispatch()).GetComplete().Outcome
+			want := reason
+			if n > 256 {
+				want = "failure reason exceeds limit"
+			}
+			if original := o.value.GetRetryable(); original != nil {
+				got := result.GetRetryable()
+				if got.GetReason() != want || got.GetUntilMs() != until || original.Reason != reason {
+					t.Fatal("retry changed or input mutated")
+				}
+			} else if result.GetPermanentFailure().GetReason() != want || o.value.GetPermanentFailure().Reason != reason {
+				t.Fatal("permanent failure changed or input mutated")
+			}
+		}
+	}
+}
+
+func TestSessionChildConflictIsNotReplacement(t *testing.T) {
+	if err := sessionError(status.Error(codes.AlreadyExists, "conflict")); err != ErrConflict {
+		t.Fatalf("unexpected session status: %v", err)
 	}
 }

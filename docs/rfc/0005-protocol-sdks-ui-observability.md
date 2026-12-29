@@ -326,3 +326,34 @@ or identity failures. The published protocol crate must contain its own
 schema. All bindings derive from the same contract. The authoritative file lives
 inside `crates/takt-proto/proto` for reproducible Cargo packaging. The
 repository's original path links to it for existing consumers.
+
+### Session termination and retry boundaries
+
+A successful replacement of a connected session with the same worker ID
+and shard ends the old Session RPC with ALREADY_EXISTS and a
+`takt-superseded-bin` trailer carrying a serialized `Empty` marker.
+An unmarked ALREADY_EXISTS may indicate an EmitBatch child conflict,
+including on a 0.1.0 peer. The server reserves
+outbound capacity for that terminal status. A worker receiving it stops
+reconnecting. EOF alone cannot prove replacement, so workers should use
+distinct IDs when they can overlap across network failures. Fencing still
+applies to every attempt.
+
+Registration must match the requested shard and negotiate a positive
+heartbeat interval. Each live lease holds one credit from dispatch until
+the corresponding completion acknowledgement. Reject a token for another
+shard or an acknowledgement before the completion has been handed to the
+stream. Retire cancellation handles on acknowledgement or disconnection.
+A handler panic in an unwinding Rust task consumes the normal failure
+budget. An oversized encoded completion becomes a small permanent failure
+for that lease. Reconnecting for deterministic handler or encoding failures
+would bypass the failure budget. A caller may limit graceful drain time.
+An expired drain budget leaves unacknowledged outcomes unknown.
+
+Worker discovery uses the worker credential. A valid topology outranks seed
+errors. In the absence of a successful response, authentication failure
+must never imply a single shard. Only UNIMPLEMENTED indicates a standalone
+candidate. Keep the responding address and avoid replaying writes against
+unrelated standalone servers. A timed routed operation spends a single
+budget on requests, discovery and backoff. Neither deadline expiry nor
+transport failure proves rollback.

@@ -28,11 +28,26 @@ fn frame(payload: E) -> wire::EngineFrame {
 }
 
 fn dispatch() -> wire::EngineFrame {
+    dispatch_for(1, 1)
+}
+
+fn dispatch_for(lease_id: u64, shard_id: u32) -> wire::EngineFrame {
     frame(E::Dispatch(wire::EngineDispatch {
-        lease_id: 1,
-        fencing_token: Some(token()),
+        lease_id,
+        fencing_token: Some(wire::FencingToken {
+            shard_id,
+            log_index: lease_id,
+            ..token()
+        }),
         kind: "work".into(),
         ..Default::default()
+    }))
+}
+
+fn ack(lease_id: u64) -> wire::EngineFrame {
+    frame(E::CompleteAck(wire::EngineCompleteAck {
+        lease_id,
+        position: None,
     }))
 }
 
@@ -292,13 +307,7 @@ async fn long_handler_can_finish_during_drain_while_stream_is_responsive() {
             W::Complete(done) => {
                 assert!(drained);
                 assert_eq!(done.lease_id, 1);
-                input
-                    .send(Ok(frame(E::CompleteAck(wire::EngineCompleteAck {
-                        lease_id: done.lease_id,
-                        position: None,
-                    }))))
-                    .await
-                    .unwrap();
+                input.send(Ok(ack(done.lease_id))).await.unwrap();
                 break;
             }
             _ => unreachable!(),
@@ -307,4 +316,60 @@ async fn long_handler_can_finish_during_drain_while_stream_is_responsive() {
     drop(input);
     session.await.unwrap().unwrap();
     assert!(start.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_channel_closure_cannot_mask_a_session_replacement() {
+    let (tx, rx) = mpsc::channel(1);
+    let (input, frames) = mpsc::channel(1);
+    let session = tokio::spawn(worker(CancellationToken::new()).drive(
+        Transport::Local(Local::new()),
+        CancellationToken::new(),
+        tx,
+        Box::pin(ReceiverStream::new(frames)),
+        100,
+    ));
+    drop(rx);
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert!(!session.is_finished());
+    let mut status = Status::already_exists("conflict");
+    assert!(matches!(
+        Error::session_status(status.clone()),
+        Error::Rpc(tonic::Code::AlreadyExists)
+    ));
+    status.metadata_mut().insert_bin(
+        "takt-superseded-bin",
+        tonic::metadata::MetadataValue::from_bytes(&[]),
+    );
+    input.send(Err(status)).await.unwrap();
+    assert!(matches!(session.await.unwrap(), Err(Error::Superseded)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsent_completion_cannot_be_acknowledged_under_backpressure() {
+    let done = CancellationToken::new();
+    let (output, mut rx) = mpsc::channel(1);
+    let (input, frames) = mpsc::channel(2);
+    let session = tokio::spawn(worker(done.clone()).drive(
+        Transport::Local(Local::new()),
+        CancellationToken::new(),
+        output.clone(),
+        Box::pin(ReceiverStream::new(frames)),
+        100,
+    ));
+
+    // Consume the initial heartbeat, then withhold the only queue permit.
+    assert!(matches!(
+        rx.recv().await.unwrap().payload,
+        Some(W::Heartbeat(_))
+    ));
+    let _permit = output.reserve().await.unwrap();
+    input.send(Ok(dispatch())).await.unwrap();
+    input.send(Ok(cancel())).await.unwrap();
+    done.cancelled().await;
+    // Paused time advances only once the runnable join has been processed.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(rx.try_recv().is_err());
+    input.send(Ok(ack(1))).await.unwrap();
+    assert!(matches!(session.await.unwrap(), Err(Error::Protocol)));
 }

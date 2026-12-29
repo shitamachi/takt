@@ -159,7 +159,8 @@ impl Engine {
         let Some(W::Register(r)) = first.and_then(|frame| frame.payload) else {
             return Err(Status::invalid_argument("registration required"));
         };
-        let (out, rx) = mpsc::channel((r.max_credits.min(4096) as usize) * 3 + 8);
+        let capacity = (r.max_credits.min(4096) as usize) * 3 + 8;
+        let (out, rx) = mpsc::channel(capacity + 1); // One reserved terminal status.
         let engine = match &self.fleet {
             Some(groups) => groups
                 .get(&r.shard_id.max(1))

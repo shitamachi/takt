@@ -20,9 +20,9 @@ type Config struct {
 	Seeds []string
 	// Address is used for single-node standalone deployments when Seeds is empty.
 	Address string
-	// ControlToken is attached as a Bearer credential on ControlService and ClusterService RPCs.
+	// ControlToken authenticates control and cluster administration RPCs.
 	ControlToken string
-	// WorkerToken is attached as a Bearer credential on WorkerService and GovernorService RPCs.
+	// WorkerToken authenticates worker sessions, their topology discovery and GovernorService.
 	WorkerToken string
 	// TLS enables mTLS/TLS transport; required outside loopback unless AllowInsecure is true.
 	TLS *tls.Config
@@ -37,6 +37,25 @@ type Client struct {
 	routes *routes
 }
 
+const workerFrameLimit = 512 << 10
+
+// A shared client may have two independently rotating credentials. Mark only
+// the worker's read-only discovery RPCs, never an administrative request.
+type workerDiscoveryKey struct{}
+
+func (c Config) token(ctx context.Context, method string) string {
+	switch method {
+	case v1.ClusterService_GetTopology_FullMethodName, v1.ClusterService_WatchTopology_FullMethodName:
+		if ctx.Value(workerDiscoveryKey{}) != nil || c.ControlToken == "" {
+			return c.WorkerToken
+		}
+	}
+	if strings.HasPrefix(method, "/takt.v1.WorkerService/") || strings.HasPrefix(method, "/takt.v1.GovernorService/") {
+		return c.WorkerToken
+	}
+	return c.ControlToken
+}
+
 func dial(c Config) (*grpc.ClientConn, error) {
 	var cred credentials.TransportCredentials
 	if c.TLS != nil {
@@ -48,19 +67,16 @@ func dial(c Config) (*grpc.ClientConn, error) {
 		}
 		cred = insecure.NewCredentials()
 	}
-	conn, err := grpc.NewClient(c.Address, grpc.WithTransportCredentials(cred), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(8<<20), grpc.MaxCallSendMsgSize(512<<10)), grpc.WithChainUnaryInterceptor(intercept, func(ctx context.Context, m string, req, resp any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, o ...grpc.CallOption) error {
-		token := c.WorkerToken
-		if strings.HasPrefix(m, "/takt.v1.ControlService/") || (strings.HasPrefix(m, "/takt.v1.ClusterService/") && c.ControlToken != "") {
-			token = c.ControlToken
-		}
-		return invoke(authorize(ctx, token), m, req, resp, cc, o...)
-	}), grpc.WithStreamInterceptor(func(ctx context.Context, d *grpc.StreamDesc, cc *grpc.ClientConn, m string, f grpc.Streamer, o ...grpc.CallOption) (grpc.ClientStream, error) {
-		token := c.WorkerToken
-		if strings.HasPrefix(m, "/takt.v1.ClusterService/") && c.ControlToken != "" {
-			token = c.ControlToken
-		}
-		return f(authorize(ctx, token), d, cc, m, append(o, grpc.MaxCallRecvMsgSize(512<<10))...)
-	}))
+	conn, err := grpc.NewClient(c.Address,
+		grpc.WithTransportCredentials(cred),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(8<<20), grpc.MaxCallSendMsgSize(workerFrameLimit)),
+		grpc.WithChainUnaryInterceptor(intercept, func(ctx context.Context, m string, req, resp any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, o ...grpc.CallOption) error {
+			return invoke(authorize(ctx, c.token(ctx, m)), m, req, resp, cc, o...)
+		}),
+		grpc.WithStreamInterceptor(func(ctx context.Context, d *grpc.StreamDesc, cc *grpc.ClientConn, m string, f grpc.Streamer, o ...grpc.CallOption) (grpc.ClientStream, error) {
+			return f(authorize(ctx, c.token(ctx, m)), d, cc, m, append(o, grpc.MaxCallRecvMsgSize(workerFrameLimit))...)
+		}),
+	)
 	if err != nil {
 		return nil, ErrInvalid
 	}

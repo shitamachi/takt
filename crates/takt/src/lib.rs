@@ -211,13 +211,42 @@ impl EmbeddedEngine {
         &self.local
     }
 
+    /// True if the configured worker has already stopped. An engine without
+    /// handlers has no worker. Call [Self::shutdown] to retrieve the result.
+    pub fn worker_stopped(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Bound the worker drain, then wait for the storage writers to exit.
+    /// On [Error::DrainTimeout] unacknowledged outcomes need reconciliation.
+    pub async fn shutdown_with_timeout(self, budget: std::time::Duration) -> Result<()> {
+        self.close(Some(budget)).await
+    }
+
     /// Drain handlers and wait for the local storage writers to exit.
-    pub async fn shutdown(mut self) -> Result<()> {
+    pub async fn shutdown(self) -> Result<()> {
+        self.close(None).await
+    }
+
+    async fn close(mut self, budget: Option<std::time::Duration>) -> Result<()> {
         self.stop.cancel();
         // Retain ownership across the await. If the caller cancels shutdown,
         // Drop must still be able to abort a worker stalled in a handler.
         let drain = if let Some(task) = self.task.as_mut() {
-            task.await.unwrap_or(Err(Error::Interrupted))
+            if let Some(limit) = budget {
+                match tokio::time::timeout(limit, &mut *task).await {
+                    Ok(result) => result.unwrap_or(Err(Error::Interrupted)),
+                    Err(_) => {
+                        task.abort();
+                        let _ = task.await;
+                        Err(Error::DrainTimeout)
+                    }
+                }
+            } else {
+                task.await.unwrap_or(Err(Error::Interrupted))
+            }
         } else {
             Ok(())
         };

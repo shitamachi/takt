@@ -12,7 +12,7 @@ make check-bindings ui-check
 promtool check rules observability/prometheus/*-rules.yaml
 promtool test rules observability/prometheus/rules-test.yaml
 cargo fmt --all --check
-rustfmt --edition 2024 --check scripts/consumer.rs
+rustfmt --edition 2024 --check scripts/consumer.rs scripts/compat-010.rs
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo +1.99.0 check --locked -p takt -p takt-sdk --all-targets

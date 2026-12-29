@@ -19,9 +19,31 @@ struct Destination {
 #[derive(Default)]
 struct Table {
     epoch: u64,
-    total: u32,
+    discovery: Discovery,
     leaders: HashMap<u32, Destination>,
     pools: HashMap<String, Destination>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Discovery {
+    #[default]
+    Pending,
+    Standalone {
+        seed: usize,
+    },
+    Cluster {
+        shards: DataShardId,
+    },
+}
+
+impl Discovery {
+    fn total(self) -> Option<u32> {
+        match self {
+            Self::Pending => None,
+            Self::Standalone { .. } => Some(1),
+            Self::Cluster { shards } => Some(shards.get()),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -34,6 +56,7 @@ enum RouteUpdate {
 impl Table {
     fn set_leader(&mut self, shard: u32, target: Destination) -> RouteUpdate {
         if self.epoch > target.epoch
+            || self.discovery.total().is_some_and(|count| shard > count)
             || self
                 .leaders
                 .get(&shard)
@@ -61,6 +84,8 @@ struct Routes {
 pub struct RemoteClient(Arc<Routes>, pub(crate) u32);
 
 /// Control RPCs with typed routing and operation-specific replay rules.
+/// A [Request::set_timeout] budget covers all attempts, rediscovery and backoff.
+/// Expiry does not imply that an in-flight mutation was rolled back.
 #[non_exhaustive]
 pub struct RoutedControl(RemoteClient);
 
@@ -112,18 +137,18 @@ impl RemoteClient {
             1,
         );
         if multi {
-            client.refresh().await;
+            client.refresh().await?;
         }
         Ok(client)
     }
 
     pub(super) async fn require_single(&self) -> Result<()> {
-        if self.table().total == 0 {
-            self.refresh().await;
+        if self.table().discovery.total().is_none() {
+            self.refresh().await?;
         }
-        match self.table().total {
-            0 => Err(Error::Connection),
-            1 => Ok(()),
+        match self.table().discovery.total() {
+            None => Err(Error::Connection),
+            Some(1) => Ok(()),
             _ => Err(Error::RoutingRequired),
         }
     }
@@ -141,15 +166,17 @@ impl RemoteClient {
     }
 
     pub(crate) fn total(&self) -> u32 {
-        self.table().total.max(1)
+        self.table().discovery.total().unwrap_or(1)
     }
 
-    pub(crate) async fn discover(&self) {
+    pub(crate) async fn discover(&self) -> Result<()> {
         let mut n = 0u32;
-        while self.ha() && self.table().total == 0 {
-            self.retry(n).await;
+        while self.ha() && self.table().discovery.total().is_none() {
+            backoff(n).await;
+            self.refresh().await?;
             n = n.saturating_add(1);
         }
+        Ok(())
     }
 
     pub(crate) fn redirect_pool(&self, pool: &str, status: &Status) -> bool {
@@ -175,10 +202,11 @@ impl RemoteClient {
     }
 
     fn selected(&self) -> usize {
-        self.table()
-            .leaders
-            .get(&self.1)
-            .map_or(0, |target| target.seed)
+        let table = self.table();
+        if let Discovery::Standalone { seed } = table.discovery {
+            return seed;
+        }
+        table.leaders.get(&self.1).map_or(0, |target| target.seed)
     }
 
     pub(crate) fn current(&self) -> RpcChannel {
@@ -253,9 +281,9 @@ impl RemoteClient {
     }
 
     fn learn(&self, topology: &wire::ClusterTopology) {
-        if DataShardId::try_from(topology.total_shards).is_err() {
+        let Ok(shards) = DataShardId::try_from(topology.total_shards) else {
             return;
-        }
+        };
         let epoch = topology.epoch;
         // Resolve addresses before locking. Only configured seeds are eligible.
         let nodes: HashMap<_, _> = topology
@@ -275,7 +303,7 @@ impl RemoteClient {
             return;
         }
         table.epoch = epoch;
-        table.total = topology.total_shards;
+        table.discovery = Discovery::Cluster { shards };
         let mut changed = false;
         for route in &topology.shards {
             if let Some(&target) = nodes.get(&route.leader_node_id) {
@@ -312,22 +340,35 @@ impl RemoteClient {
                 .map_err(Error::from)
             }
         });
-        let topology = newest_topology(futures_util::future::join_all(queries).await)?;
-        self.learn(&topology);
-        Ok(topology)
+        let replies = futures_util::future::join_all(queries).await;
+        match newest_topology(replies) {
+            Ok(topology) => {
+                self.learn(&topology);
+                Ok(topology)
+            }
+            Err((seed, error)) => {
+                if matches!(error, Error::Rpc(tonic::Code::Unimplemented)) {
+                    // Pin the first responsive standalone. Retrying an ambiguous
+                    // write on another independent server would duplicate it.
+                    let mut table = self.table();
+                    if matches!(table.discovery, Discovery::Pending) {
+                        table.discovery = Discovery::Standalone { seed };
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
-    async fn refresh(&self) {
-        // Standalone nodes lack discovery. Session and control RPCs still
-        // decide authorization when discovery is unavailable to this role.
-        if let Err(Error::Rpc(
-            tonic::Code::Unimplemented
-            | tonic::Code::PermissionDenied
-            | tonic::Code::Unauthenticated,
-        )) = self.topology().await
-        {
-            let mut table = self.table();
-            table.total = table.total.max(1);
+    async fn refresh(&self) -> Result<()> {
+        if matches!(self.table().discovery, Discovery::Standalone { .. }) {
+            return Ok(());
+        }
+        match self.topology().await {
+            Err(e @ Error::Rpc(tonic::Code::PermissionDenied | tonic::Code::Unauthenticated)) => {
+                Err(e)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -382,45 +423,56 @@ impl RemoteClient {
 
     pub(crate) async fn retry(&self, n: u32) {
         backoff(n).await;
-        self.refresh().await;
+        let _ = self.refresh().await;
     }
 
     fn redirect(&self, s: &Status) -> Option<bool> {
         let h = hint(s)?;
-        // A guessed target may differ before discovery. Cache the hint for
-        // its actual group but require refresh before recomputing the key.
-        Some(self.accept(h.shard_id, h.topology_epoch, &h.leader_addr) && h.shard_id == self.1)
+        // Only a guessed target can legitimately differ. A response to a
+        // known group must never displace a session on another group.
+        if h.shard_id != self.1 {
+            if h.shard_id != 0 && matches!(self.table().discovery, Discovery::Pending) {
+                self.accept(h.shard_id, h.topology_epoch, &h.leader_addr);
+            }
+            return Some(false);
+        }
+        Some(self.accept(h.shard_id, h.topology_epoch, &h.leader_addr))
     }
 }
 
 fn newest_topology(
     responses: impl IntoIterator<Item = Result<wire::ClusterTopology>>,
-) -> Result<wire::ClusterTopology> {
-    let mut best = None;
-    let mut failure = Error::Connection;
-    for response in responses {
-        match response {
+) -> std::result::Result<wire::ClusterTopology, (usize, Error)> {
+    // Responses are in configured seed order. Prefer a verified topology,
+    // then an explicit rejection over any standalone fallback.
+    let mut best: Option<wire::ClusterTopology> = None;
+    let mut failure = (0, Error::Connection);
+    for (seed, response) in responses.into_iter().enumerate() {
+        let error = match response {
             Ok(top) if DataShardId::try_from(top.total_shards).is_ok() => {
-                if best
-                    .as_ref()
-                    .is_none_or(|old: &wire::ClusterTopology| top.epoch > old.epoch)
-                {
+                if best.as_ref().is_none_or(|old| top.epoch > old.epoch) {
                     best = Some(top);
                 }
+                continue;
             }
-            Ok(_) => failure = Error::Invalid,
-            Err(error)
-                if matches!(
-                    failure,
-                    Error::Connection | Error::Rpc(tonic::Code::Unavailable)
-                ) =>
-            {
-                failure = error;
-            }
-            Err(_) => {}
+            Ok(_) => Error::Invalid,
+            Err(e) => e,
+        };
+        if discovery_priority(&error) > discovery_priority(&failure.1) {
+            failure = (seed, error);
         }
     }
     best.ok_or(failure)
+}
+
+fn discovery_priority(error: &Error) -> u8 {
+    match error {
+        Error::Rpc(tonic::Code::PermissionDenied | tonic::Code::Unauthenticated) => 4,
+        Error::Invalid => 3,
+        Error::Rpc(tonic::Code::Unimplemented) => 2,
+        Error::Connection => 0,
+        _ => 1,
+    }
 }
 
 async fn backoff(n: u32) {
@@ -442,6 +494,25 @@ fn is_transport_error(s: &Status) -> bool {
         || (s.code() == tonic::Code::Unknown && std::error::Error::source(s).is_some())
 }
 
+// Tonic exposes Request::set_timeout but no getter. Read its wire format
+// once, before retrying, and only ever send the remaining relative budget.
+fn grpc_timeout(value: &[u8]) -> Option<Duration> {
+    let (&unit, digits) = value.split_last()?;
+    if !(1..=8).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(match unit {
+        b'n' => Duration::from_nanos(n),
+        b'u' => Duration::from_micros(n),
+        b'm' => Duration::from_millis(n),
+        b'S' => Duration::from_secs(n),
+        b'M' => Duration::from_secs(n * 60),
+        b'H' => Duration::from_secs(n * 3600),
+        _ => return None,
+    })
+}
+
 impl RoutedControl {
     async fn invoke<I: Route + Clone, O>(
         &self,
@@ -452,33 +523,59 @@ impl RoutedControl {
             Request<I>,
         ) -> std::result::Result<tonic::Response<O>, Status>,
     ) -> std::result::Result<tonic::Response<O>, Status> {
-        if !self.0.ha() {
-            return send(self.0.control(), req).await;
-        }
-        let mut attempt = 0;
-        loop {
-            let mut copy = Request::new(req.get_ref().clone());
-            *copy.metadata_mut() = req.metadata().clone();
-            *copy.extensions_mut() = req.extensions().clone();
-            let target = self.0.group(req.get_ref().target(self.0.total()));
-            let status = match send(target.control(), copy).await {
-                Err(s) if attempt < 32 => s,
-                result => return result,
-            };
-            match target.redirect(&status) {
-                Some(true) if attempt == 0 => {}
-                Some(_) => self.0.retry(attempt).await,
-                None if is_transport_error(&status) => {
-                    if !safe {
-                        // The peer may already have committed this mutation.
-                        self.0.refresh().await;
-                        return Err(status);
-                    }
-                    self.0.retry(attempt).await;
-                }
-                None => return Err(status),
+        let expired = || Status::deadline_exceeded("operation deadline elapsed");
+        let deadline = req
+            .metadata()
+            .get("grpc-timeout")
+            .map(|value| {
+                grpc_timeout(value.as_bytes())
+                    .and_then(|budget| tokio::time::Instant::now().checked_add(budget))
+                    .ok_or_else(|| Status::invalid_argument("invalid gRPC timeout"))
+            })
+            .transpose()?;
+        let operation = async {
+            if !self.0.ha() {
+                return send(self.0.control(), req).await;
             }
-            attempt += 1;
+            let mut attempt = 0;
+            loop {
+                let mut copy = Request::new(req.get_ref().clone());
+                *copy.metadata_mut() = req.metadata().clone();
+                *copy.extensions_mut() = req.extensions().clone();
+                if let Some(end) = deadline {
+                    let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(expired());
+                    }
+                    copy.set_timeout(remaining);
+                }
+                let target = self.0.group(req.get_ref().target(self.0.total()));
+                let status = match send(target.control(), copy).await {
+                    Err(s) if attempt < 32 => s,
+                    result => return result,
+                };
+                match target.redirect(&status) {
+                    Some(true) if attempt == 0 => {}
+                    Some(_) => self.0.retry(attempt).await,
+                    None if is_transport_error(&status) => {
+                        if !safe {
+                            // The peer may already have committed this mutation.
+                            let _ = self.0.refresh().await;
+                            return Err(status);
+                        }
+                        self.0.retry(attempt).await;
+                    }
+                    None => return Err(status),
+                }
+                attempt += 1;
+            }
+        };
+        match deadline {
+            Some(end) if end <= tokio::time::Instant::now() => Err(expired()),
+            Some(end) => tokio::time::timeout_at(end, operation)
+                .await
+                .map_err(|_| expired())?,
+            None => operation.await,
         }
     }
 }
@@ -554,7 +651,7 @@ mod tests {
         }
         assert!(matches!(
             newest_topology([response(7, 129)]),
-            Err(Error::Invalid)
+            Err((_, Error::Invalid))
         ));
     }
 
@@ -592,7 +689,7 @@ mod tests {
         let client = RemoteClient::connect_seeds([addr.clone(), addr])
             .await
             .unwrap();
-        client.table().total = 0;
+        client.table().discovery = Discovery::Pending;
         let calls = Cell::new(0);
         let result = client
             .routed()
@@ -607,7 +704,7 @@ mod tests {
             .await;
         server.abort();
         assert_eq!(calls.get(), attempts);
-        assert_eq!(client.table().total, u32::from(refresh));
+        assert_eq!(client.table().discovery.total(), refresh.then_some(1));
         if attempts == 1 {
             let returned = result.unwrap_err();
             assert_eq!(returned.code(), failure.code());
@@ -667,10 +764,71 @@ mod tests {
         );
         s
     }
+    #[test]
+    fn discovery_rejections_do_not_create_a_standalone_route() {
+        use tonic::Code::*;
+        for statuses in [
+            [Unavailable, Unimplemented, PermissionDenied],
+            [Unauthenticated, Unimplemented, Unavailable],
+        ] {
+            let (_, error) =
+                newest_topology(statuses.map(|code| Err(Error::Rpc(code)))).unwrap_err();
+            assert!(matches!(
+                error,
+                Error::Rpc(PermissionDenied | Unauthenticated)
+            ));
+        }
+        let result = newest_topology([Err(Error::Connection), Err(Error::Rpc(Unimplemented))]);
+        assert!(matches!(result, Err((1, Error::Rpc(Unimplemented)))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routed_timeout_is_shared_across_redirects_and_pending_calls() {
+        let client = undiscovered().await;
+        let mut request = Request::new(wire::GetJobRequest::default());
+        request.set_timeout(Duration::from_millis(80));
+        let calls = Cell::new(0);
+        let start = tokio::time::Instant::now();
+        let result = client
+            .routed()
+            .invoke::<_, ()>(request, true, async |_, req| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    return Err(redirect(1));
+                }
+                let remaining =
+                    grpc_timeout(req.metadata().get("grpc-timeout").unwrap().as_bytes()).unwrap();
+                assert!(remaining <= Duration::from_millis(50));
+                std::future::pending().await
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn grpc_timeout_accepts_all_units_and_rejects_malformed_headers() {
+        for (value, expected) in [
+            ("12n", Duration::from_nanos(12)),
+            ("5u", Duration::from_micros(5)),
+            ("50m", Duration::from_millis(50)),
+            ("3S", Duration::from_secs(3)),
+            ("2M", Duration::from_secs(120)),
+            ("1H", Duration::from_secs(3600)),
+        ] {
+            assert_eq!(grpc_timeout(value.as_bytes()), Some(expected));
+        }
+        for value in ["", "10", "1s", "S", "+1S", "100000000H"] {
+            assert_eq!(grpc_timeout(value.as_bytes()), None);
+        }
+    }
+
     #[tokio::test]
     async fn guessed_shard_redirect_requires_refresh_without_overwriting_one() {
         let c = undiscovered().await;
-        assert_eq!(c.table().total, 0);
+        assert_eq!(c.table().discovery.total(), None);
         assert!(c.accept(1, 0, "127.0.0.1:1"));
         let s = redirect(13);
         assert_eq!(c.redirect(&s), Some(false));
@@ -686,6 +844,35 @@ mod tests {
         ));
         assert_eq!(c.group(13).redirect(&redirect(13)), Some(true));
     }
+    #[tokio::test]
+    async fn a_wrong_group_hint_cannot_move_an_unrelated_live_session() {
+        let client = undiscovered().await;
+        client.learn(&wire::ClusterTopology {
+            epoch: 2,
+            total_shards: 2,
+            ..Default::default()
+        });
+        let other = client.group(2);
+        let (_, moved) = other.session_target();
+        assert_eq!(client.redirect(&redirect(2)), Some(false));
+        assert!(!client.accept(3, 7, SECOND));
+        assert!(futures_util::FutureExt::now_or_never(moved).is_none());
+        assert_eq!(other.selected(), 0);
+        assert!(other.accept(2, 3, SECOND));
+    }
+
+    #[test]
+    fn worker_only_retries_unknown_status_with_a_transport_cause() {
+        assert!(matches!(
+            Error::session_status(interrupted()),
+            Error::Interrupted
+        ));
+        assert!(matches!(
+            Error::session_status(Status::unknown("application failure")),
+            Error::Rpc(tonic::Code::Unknown)
+        ));
+    }
+
     #[tokio::test]
     async fn administrative_redirect_is_bounded_and_group_specific() {
         for (target, reported, calls) in [(0, 0, 2), (3, 3, 2), (0, 3, 1)] {
@@ -713,7 +900,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(client.table().total, 0);
+        assert_eq!(client.table().discovery.total(), None);
         assert!(client.accept(1, 1, SECOND));
     }
 

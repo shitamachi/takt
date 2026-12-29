@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import random
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Any, TypeVar, cast
 
 import grpc
 
+from takt._async import within
 from takt.errors import (
     ConnectionError,
     InvalidConfigError,
@@ -30,11 +32,36 @@ T = TypeVar("T")
 MAX_SEND_BYTES = 512 * 1024
 MAX_RECV_BYTES = 8 * 1024 * 1024
 MAX_WORKER_FRAME_BYTES = 512 * 1024
-_NO_DISCOVERY = (
-    grpc.StatusCode.UNIMPLEMENTED,
+_AUTH_FAILURES = (
     grpc.StatusCode.PERMISSION_DENIED,
     grpc.StatusCode.UNAUTHENTICATED,
 )
+
+
+def _deadline(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if not math.isfinite(timeout):
+        raise InvalidConfigError("timeout must be finite")
+    if timeout <= 0:
+        raise RpcError(grpc.StatusCode.DEADLINE_EXCEEDED)
+    return asyncio.get_running_loop().time() + timeout
+
+
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    left = deadline - asyncio.get_running_loop().time()
+    if left <= 0:
+        raise RpcError(grpc.StatusCode.DEADLINE_EXCEEDED)
+    return left
+
+
+async def _bounded_rpc(work: Awaitable[T], timeout: float | None) -> T:
+    try:
+        return await within(work, timeout)
+    except asyncio.TimeoutError:
+        raise RpcError(grpc.StatusCode.DEADLINE_EXCEEDED) from None
 
 
 async def _until_stopped(work: Coroutine[Any, Any, None], stop: asyncio.Event) -> None:
@@ -147,6 +174,7 @@ class Routes:
             self._targets.append(target)
         self._channels: list[grpc.aio.Channel | None] = [None] * len(self._targets)
 
+        self._closed = False
         self._epoch: int = 0
         self._total: int = 0 if ha else 1
         self._shards: dict[int, _Destination] = {}
@@ -154,6 +182,8 @@ class Routes:
         self._changed: asyncio.Event | None = None
 
     def _channel_at(self, idx: int) -> grpc.aio.Channel:
+        if self._closed:
+            raise ConnectionError("client is closed")
         ch = self._channels[idx]
         if ch is None:
             ch = _make_channel(self._targets[idx], self._tls, self._allow_insecure)
@@ -162,6 +192,7 @@ class Routes:
 
     async def close(self) -> None:
         """Close all underlying gRPC channels."""
+        self._closed = True
         open_channels = [ch for ch in self._channels if ch is not None]
         self._channels = [None] * len(self._targets)
         if open_channels:
@@ -291,8 +322,12 @@ class Routes:
             self._notify()
         return moved
 
-    async def topology(self, timeout: float | None = None) -> v1.ClusterTopology:
+    async def topology(
+        self, timeout: float | None = None, *, worker: bool = False
+    ) -> v1.ClusterTopology:
         """Return the freshest topology obtained within one discovery round."""
+
+        metadata = self.worker_metadata() if worker else self.cluster_metadata()
 
         async def query(index: int) -> v1.ClusterTopology | grpc.aio.AioRpcError:
             stub = rpc.ClusterServiceStub(self._channel_at(index))  # type: ignore[no-untyped-call]
@@ -302,7 +337,7 @@ class Routes:
                     await stub.GetTopology(
                         v1.Empty(),
                         timeout=0.3 if timeout is None else timeout,
-                        metadata=self.cluster_metadata(),
+                        metadata=metadata,
                     ),
                 )
             except grpc.aio.AioRpcError as err:
@@ -316,23 +351,35 @@ class Routes:
             best = max(topologies, key=lambda top: top.epoch)
             self.learn(best)
             return best
-        # An offline seed must not hide a reachable standalone server.
-        failures = [r for r in responses if isinstance(r, grpc.aio.AioRpcError)]
+        failures = [(i, r) for i, r in enumerate(responses) if isinstance(r, grpc.aio.AioRpcError)]
+        # Authentication errors cannot establish deployment mode. Only a
+        # reachable server explicitly lacking discovery can pin standalone.
+        for _, error in failures:
+            if error.code() in _AUTH_FAILURES:
+                raise map_rpc_error(error)
+        for index, error in failures:
+            if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                if not self.discovered:
+                    self._total = 1
+                    self._shards[1] = _Destination(index, 0)
+                    self._notify()
+                raise map_rpc_error(error)
         if failures:
-            error = max(failures, key=lambda err: err.code() in _NO_DISCOVERY)
-            raise map_rpc_error(error)
+            raise map_rpc_error(failures[0][1])
         raise ConnectionError("cluster topology unavailable")
 
-    async def refresh(self) -> None:
-        """Best effort discovery. The session remains authoritative for authentication."""
+    async def refresh(self, *, worker: bool = False) -> None:
+        """Warm the cache. Worker discovery cannot continue on invalid credentials."""
         try:
-            await self.topology()
+            await self.topology(worker=worker)
         except TaktError as error:
-            if isinstance(error, RpcError) and error.code in _NO_DISCOVERY:
-                self._total = max(1, self._total)
+            if self._closed or (
+                worker and isinstance(error, RpcError) and error.code in _AUTH_FAILURES
+            ):
+                raise
 
     async def refresh_until_stopped(self, stop: asyncio.Event) -> None:
-        await _until_stopped(self.refresh(), stop)
+        await _until_stopped(self.refresh(worker=True), stop)
 
     async def discover(self, stop: asyncio.Event) -> None:
         """Wait until HA topology shard count is discovered or stop is signalled."""
@@ -344,14 +391,18 @@ class Routes:
             await self.backoff(attempt, stop)
             attempt += 1
 
-    async def require_single(self) -> None:
-        """Ensure the deployment is single-shard before running an unkeyed shortcut."""
+    async def require_single(self, timeout: float | None = None) -> float | None:
+        """Return the remaining call budget after single-shard discovery."""
         if self._total == 0 and self.ha:
-            await self.refresh()
+            deadline = _deadline(timeout)
+            await _bounded_rpc(self.refresh(), timeout)
+            timeout = _remaining(deadline)
         if self._total == 0:
             raise ConnectionError("cluster topology unavailable")
         if self._total > 1:
             raise RoutingRequiredError("explicit shard or routing key required")
+
+        return timeout
 
     async def backoff(self, attempt: int, stop: asyncio.Event | None = None) -> bool:
         """Jittered exponential backoff matching Rust and Go SDKs. Returns False if stopped."""
@@ -361,23 +412,23 @@ class Routes:
             await asyncio.sleep(delay)
             return True
         try:
-            await asyncio.wait_for(stop.wait(), timeout=delay)
+            await within(stop.wait(), delay)
             return False
         except asyncio.TimeoutError:
             return True
 
     async def watch_shared(self, stop: asyncio.Event) -> None:
         """Maintain a single WatchTopology stream across all worker shard sessions."""
-        if not self.ha or not self._channels:
+        if not self.ha:
             return
-        seed_idx = 0
+        seed_idx = self.selected_index(1)
         attempt = 0
         while not stop.is_set():
             ch = self._channel_at(seed_idx % len(self._targets))
             stub = rpc.ClusterServiceStub(ch)  # type: ignore[no-untyped-call]
             stream = stub.WatchTopology(
                 v1.WatchTopologyRequest(),
-                metadata=self.cluster_metadata(),
+                metadata=self.worker_metadata(),
             )
 
             async def receive(stream: grpc.aio.UnaryStreamCall[Any, Any]) -> None:
@@ -408,13 +459,15 @@ class Routes:
     async def invoke_unary(
         self,
         request: object,
-        call: Callable[[grpc.aio.Channel, tuple[tuple[str, str], ...]], Awaitable[T]],
+        call: Callable[[grpc.aio.Channel, tuple[tuple[str, str], ...], float | None], Awaitable[T]],
         *,
         safe: bool,
+        timeout: float | None,
         is_submit: bool = False,
         metadata_kind: str = "control",
     ) -> T:
         """Route a unary RPC to its shard/pool owner with redirect and safe retry handling."""
+        deadline = _deadline(timeout)
         pool = pool_name(request)
         if metadata_kind == "worker":
             md = self.worker_metadata()
@@ -423,31 +476,28 @@ class Routes:
         else:
             md = self.control_metadata()
 
-        for attempt in range(33):
-            shard = target_shard(self.total, request)
-            ch = self.channel_for(shard, pool)
-            try:
-                return await call(ch, md)
-            except grpc.aio.AioRpcError as raw_err:
-                mapped = map_rpc_error(raw_err, is_submit=is_submit)
-                if not self.ha or attempt >= 32:
-                    raise mapped from None
-                if isinstance(mapped, NotLeaderError):
-                    if (
-                        mapped.shard_id == shard
-                        and self.accept_redirect(mapped.redirect, pool)
-                        and attempt == 0
-                    ):
-                        continue
-                    await self.backoff(attempt)
-                    await self.refresh()
-                    continue
-                if raw_err.code() == grpc.StatusCode.UNAVAILABLE:
-                    if not safe:
-                        await self.refresh()
+        async def attempts() -> T:
+            for attempt in range(33):
+                shard = target_shard(self.total, request)
+                ch = self.channel_for(shard, pool)
+                try:
+                    return await call(ch, md, _remaining(deadline))
+                except grpc.aio.AioRpcError as raw_err:
+                    mapped = map_rpc_error(raw_err, is_submit=is_submit)
+                    if not self.ha or attempt >= 32:
                         raise mapped from None
-                    await self.backoff(attempt)
-                    await self.refresh()
-                    continue
-                raise mapped from None
-        raise ConnectionError("retry limit exceeded")
+                    if isinstance(mapped, NotLeaderError):
+                        if (
+                            mapped.shard_id == shard
+                            and self.accept_redirect(mapped.redirect, pool)
+                            and attempt == 0
+                        ):
+                            continue
+                    elif not safe or raw_err.code() != grpc.StatusCode.UNAVAILABLE:
+                        # A transport failure may follow a committed mutation.
+                        raise mapped from None
+                await self.backoff(attempt)
+                await self.refresh(worker=metadata_kind == "worker")
+            raise ConnectionError("retry limit exceeded")
+
+        return await _bounded_rpc(attempts(), timeout)

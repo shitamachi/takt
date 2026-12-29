@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import grpc
@@ -20,19 +21,25 @@ from takt.errors import (
     map_rpc_error,
 )
 from takt.routes import Routes
+from takt.sharding import target_shard
 from takt.v1 import takt_pb2 as v1
 
 
-def test_xxh3_shard_hashing_matches_rust_and_go() -> None:
-    # Verified directly against Rust xxhash_rust::xxh3::xxh3_64 and Go zeebo/xxh3.
-    assert takt.data_shard(1, "anything", "id") == 1
-    assert takt.data_shard(16, "", "00000000-0000-4000-8000-000000000001") == takt.data_shard(
-        16, "00000000-0000-4000-8000-000000000001", "ignored"
-    )
-    shard_a = takt.data_shard(16, "group-a", "id-1")
-    shard_b = takt.data_shard(16, "group-a", "id-2")
-    assert 1 <= shard_a <= 16
-    assert shard_a == shard_b
+def test_submission_and_follow_up_routes_match_shared_golden_vectors() -> None:
+    vectors = Path(__file__).parents[2] / "rust/tests/data/routing.tsv"
+    lines = vectors.read_text(encoding="utf-8").splitlines()
+    assert lines
+    for line in lines:
+        entity, key, count, expected = line.split("\t")
+        for request in (
+            v1.SubmitJobRequest(spec=v1.JobSpec(id=entity, shard_key=key)),
+            v1.UpsertMonitorRequest(spec=v1.MonitorSpec(id=entity, shard_key=key)),
+            v1.GetJobRequest(id=entity, shard_key=key),
+            v1.GetMonitorRequest(id=entity, shard_key=key),
+            v1.AcknowledgeJobRequest(id=entity, shard_key=key),
+            v1.CancelJobRequest(id=entity, shard_key=key),
+        ):
+            assert target_shard(int(count), request) == int(expected)
 
 
 def test_redacted_diagnostics_hide_secrets_and_payloads() -> None:
@@ -153,9 +160,7 @@ class _FakeRpcError(grpc.aio.AioRpcError):
 
 def test_trailer_error_mapping() -> None:
     quota = v1.AdmissionHint(cause=v1.ADMISSION_CAUSE_QUOTA).SerializeToString()
-    quota_err = _FakeRpcError(
-        grpc.StatusCode.RESOURCE_EXHAUSTED, (("takt-admission-bin", quota),)
-    )
+    quota_err = _FakeRpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, (("takt-admission-bin", quota),))
     assert isinstance(map_rpc_error(quota_err), QuotaExhaustedError)
     storage = v1.AdmissionHint(cause=v1.ADMISSION_CAUSE_STORAGE).SerializeToString()
     assert isinstance(
@@ -223,8 +228,12 @@ def test_demand_uses_typed_factories_and_validated_constructor() -> None:
     assert takt.Demand.scoped_call("q") == takt.Demand("q", 1, 1, True)
     assert takt.Demand.declared("q") == takt.Demand("q", 1, 0, False)
     for args in (
-        ("", 1, 0, False), ("q", 0, 1, True), ("q", 1, 1, False),
-        ("q", 1, 0, True), ("q", 1, -1, False), ("q", 2**32, 1, True),
+        ("", 1, 0, False),
+        ("q", 0, 1, True),
+        ("q", 1, 1, False),
+        ("q", 1, 0, True),
+        ("q", 1, -1, False),
+        ("q", 2**32, 1, True),
     ):
         with pytest.raises(takt.InvalidConfigError):
             takt.Demand(*args)
@@ -242,7 +251,8 @@ def test_outcome_requires_and_preserves_oneof() -> None:
 
 @pytest.mark.parametrize("invalid", [None, 0, 129])
 async def test_topology_chooses_latest_valid_response(
-    monkeypatch: pytest.MonkeyPatch, invalid: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid: int | None,
 ) -> None:
     from takt.v1 import takt_pb2_grpc as rpc
 
@@ -295,16 +305,163 @@ async def test_offline_seed_does_not_mask_standalone(monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
         await client.routes.refresh()
         assert client.routes.discovered and client.routes.total == 1
+        assert client.routes.target_for(1) == "127.0.0.1:2"
     finally:
         await client.close()
 
 
 async def test_worker_checks_registration_before_discovery() -> None:
     async with takt.Client(takt.Config(address="127.0.0.1:1")) as client:
-        for ident, kind, credits in (("", "k", 1), ("界" * 43, "k", 1), ("w", "", 1),
-                                     ("w", "k", 0), ("w", "k", 4097)):
+        for ident, kind, credits in (
+            ("", "k", 1),
+            ("界" * 43, "k", 1),
+            ("w", "", 1),
+            ("w", "k", 0),
+            ("w", "k", 4097),
+        ):
             worker = takt.Worker(
                 client=client, worker_id=ident, handlers={kind: _noop_handler}, credits=credits
             )
             with pytest.raises(takt.InvalidConfigError):
                 await worker.run(asyncio.Event())
+
+
+@pytest.mark.parametrize(
+    "denied", [grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.UNAUTHENTICATED]
+)
+async def test_worker_auth_failure_cannot_become_standalone(
+    monkeypatch: pytest.MonkeyPatch, denied: grpc.StatusCode
+) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    class Discovery:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        async def GetTopology(self, *_: Any, **kwargs: Any) -> None:
+            assert kwargs["metadata"] == (("authorization", "Bearer worker"),)
+            raise _FakeRpcError(denied if self.index else grpc.StatusCode.UNIMPLEMENTED)
+
+    client = takt.Client(
+        takt.Config(
+            seeds=["127.0.0.1:1", "127.0.0.1:2"], control_token="control", worker_token="worker"
+        )
+    )
+    monkeypatch.setattr(rpc, "ClusterServiceStub", Discovery)
+    monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+    worker = takt.Worker(client=client, worker_id="one", handlers={"work": _noop_handler})
+    with pytest.raises(takt.RpcError) as caught:
+        await asyncio.wait_for(worker.run(asyncio.Event()), 1)
+    assert caught.value.code == denied and not client.routes.discovered
+
+
+async def test_worker_watch_uses_worker_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    client = takt.Client(
+        takt.Config(seeds=["127.0.0.1:1"], control_token="control", worker_token="worker")
+    )
+    stop, closed = asyncio.Event(), asyncio.Event()
+
+    class Discovery:
+        def __init__(self, index: int) -> None:
+            pass
+
+        def WatchTopology(self, *_: Any, **kwargs: Any) -> Discovery:
+            assert kwargs["metadata"] == (("authorization", "Bearer worker"),)
+            return self
+
+        async def read(self) -> Any:
+            stop.set()
+            return grpc.aio.EOF
+
+        def cancel(self) -> None:
+            closed.set()
+
+    monkeypatch.setattr(rpc, "ClusterServiceStub", Discovery)
+    monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+    await asyncio.wait_for(client.routes.watch_shared(stop), 1)
+    assert closed.is_set()
+
+
+async def test_closed_client_does_not_reopen_channels() -> None:
+    client = takt.Client(takt.Config(address="127.0.0.1:1"))
+    await client.close()
+    await client.close()
+    with pytest.raises(takt.ConnectionError, match="closed"):
+        await client.get_admission_budgets()
+
+
+@pytest.mark.parametrize("stage", ["initial", "retry", "refresh", "request"])
+async def test_rpc_deadline_owns_every_stage(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    client = takt.Client(takt.Config(seeds=["127.0.0.1:1"]))
+    calls = 0
+    joined = asyncio.Event()
+
+    async def stall() -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            joined.set()
+
+    class Control:
+        def __init__(self, index: int) -> None:
+            pass
+
+        async def GetAdmissionBudgets(self, *_: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            assert 0 < kwargs["timeout"] <= 0.05
+            if stage == "request":
+                await stall()
+            raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+
+    async def refresh(**_: Any) -> None:
+        await stall()
+
+    async def backoff(_: int) -> None:
+        if stage == "retry":
+            await stall()
+
+    monkeypatch.setattr(rpc, "ControlServiceStub", Control)
+    monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+    monkeypatch.setattr(client.routes, "refresh", refresh)
+    monkeypatch.setattr(client.routes, "backoff", backoff)
+    with pytest.raises(takt.RpcError) as caught:
+        if stage == "initial":
+            await asyncio.wait_for(client.job("id", timeout=0.05), 1)
+        else:
+            await asyncio.wait_for(client.get_admission_budgets(timeout=0.05), 1)
+    assert caught.value.code == grpc.StatusCode.DEADLINE_EXCEEDED
+    assert calls == (0 if stage == "initial" else 1)
+    assert joined.is_set()
+
+
+async def test_retry_only_gets_the_remaining_rpc_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    client = takt.Client(takt.Config(seeds=["127.0.0.1:1"]))
+    budgets: list[float] = []
+
+    class Control:
+        def __init__(self, index: int) -> None:
+            pass
+
+        async def GetAdmissionBudgets(
+            self, *_: Any, **kwargs: Any
+        ) -> v1.GetAdmissionBudgetsResponse:
+            budgets.append(kwargs["timeout"])
+            if len(budgets) == 1:
+                raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+            return v1.GetAdmissionBudgetsResponse()
+
+    async def refresh(*, worker: bool) -> None:
+        assert not worker
+
+    monkeypatch.setattr(rpc, "ControlServiceStub", Control)
+    monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+    monkeypatch.setattr(client.routes, "refresh", refresh)
+    await client.get_admission_budgets(timeout=1)
+    assert len(budgets) == 2 and 0 < budgets[1] < budgets[0] <= 1

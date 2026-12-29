@@ -71,6 +71,18 @@ class SessionError(TaktError):
     """Worker bidirectional stream closed before completion."""
 
 
+class WorkerReplacedError(TaktError):
+    """A new session took over this worker identity. Do not reconnect."""
+
+
+class WorkerProtocolError(TaktError):
+    """The peer violated the session protocol. The worker stopped."""
+
+
+class DrainTimeoutError(SessionError):
+    """Graceful shutdown expired. Unacknowledged outcomes may have committed."""
+
+
 class DeferredError(TaktError):
     """Non-blocking resource acquisition was deferred."""
 

@@ -9,7 +9,13 @@ import (
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
+
+type testSession func(grpc.BidiStreamingServer[v1.WorkerFrame, v1.EngineFrame], *v1.WorkerRegister) error
 
 // The old leader remains healthy throughout a move. A worker relying on
 // transport errors instead of the topology notification will never reconnect.
@@ -21,6 +27,7 @@ type testReplica struct {
 	watches    atomic.Int32
 	sessions   atomic.Int32
 	registered chan uint32
+	session    testSession
 }
 
 func (r *testReplica) GetTopology(context.Context, *v1.Empty) (*v1.ClusterTopology, error) {
@@ -48,6 +55,9 @@ func (r *testReplica) Session(stream grpc.BidiStreamingServer[v1.WorkerFrame, v1
 	}
 	r.sessions.Add(1)
 	reg := frame.GetRegister()
+	if r.session != nil {
+		return r.session(stream, reg)
+	}
 	registered := &v1.EngineRegistered{ShardId: reg.GetShardId(), HeartbeatIntervalMs: 100}
 	if err := stream.Send(&v1.EngineFrame{Payload: &v1.EngineFrame_Registered{Registered: registered}}); err != nil {
 		return err
@@ -78,10 +88,15 @@ func (r *testReplica) Session(stream grpc.BidiStreamingServer[v1.WorkerFrame, v1
 
 func startReplica(t *testing.T) (string, *testReplica, *grpc.Server) {
 	t.Helper()
+	return startReplicaWithSession(t, nil)
+}
+
+func startReplicaWithSession(t *testing.T, session testSession, opts ...grpc.ServerOption) (string, *testReplica, *grpc.Server) {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
-	r := &testReplica{changed: make(chan struct{}), registered: make(chan uint32, 128)}
-	s := grpc.NewServer()
+	r := &testReplica{changed: make(chan struct{}), registered: make(chan uint32, 128), session: session}
+	s := grpc.NewServer(opts...)
 	v1.RegisterClusterServiceServer(s, r)
 	v1.RegisterWorkerServiceServer(s, r)
 	go s.Serve(l)
@@ -211,5 +226,105 @@ func TestSharedWatchMovesOnlyAffectedSessions(t *testing.T) {
 	}
 	if first.sessions.Load() != shards || second.sessions.Load() != shards-1 || first.watches.Load()+second.watches.Load() != 1 {
 		t.Fatalf("sessions %d/%d, watches %d/%d", first.sessions.Load(), second.sessions.Load(), first.watches.Load(), second.watches.Load())
+	}
+}
+
+func TestWorkerFollowsPostRegistrationRedirect(t *testing.T) {
+	b, current, _ := startReplica(t)
+	raw, err := proto.Marshal(&v1.LeaderRedirect{LeaderAddr: b, LeaderNodeId: 2, ShardId: 1, TopologyEpoch: 11})
+	must(t, err)
+	a, old, _ := startReplicaWithSession(t, func(st grpc.BidiStreamingServer[v1.WorkerFrame, v1.EngineFrame], reg *v1.WorkerRegister) error {
+		if err := st.Send(&v1.EngineFrame{Payload: &v1.EngineFrame_Registered{Registered: &v1.EngineRegistered{ShardId: reg.ShardId, HeartbeatIntervalMs: 100}}}); err != nil {
+			return err
+		}
+		st.SetTrailer(metadata.Pairs("takt-redirect-bin", string(raw)))
+		return status.Error(codes.FailedPrecondition, "not leader")
+	})
+	// Discovery lags the stream's final status. Only its trailer knows
+	// the new leader and the next refresh must not undo the newer epoch.
+	old.top.Store(testTopology(a, b, 10, 1))
+	current.top.Store(old.top.Load())
+	client, err := NewClient(Config{Seeds: []string{a, b}})
+	must(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	start(t, testWorker(client))
+	select {
+	case <-current.registered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker ignored redirect from the established stream")
+	}
+	if old.sessions.Load() != 1 || current.sessions.Load() != 1 {
+		t.Fatalf("unexpected registrations %d/%d", old.sessions.Load(), current.sessions.Load())
+	}
+}
+
+func TestRegistrationDeadlineRetriesSilentPeer(t *testing.T) {
+	addr, r, _ := startReplicaWithSession(t, func(st grpc.BidiStreamingServer[v1.WorkerFrame, v1.EngineFrame], _ *v1.WorkerRegister) error {
+		<-st.Context().Done()
+		return nil
+	})
+	r.top.Store(testTopology(addr, addr, 1, 1))
+	client, err := NewClient(Config{Seeds: []string{addr}})
+	must(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	start(t, testWorker(client))
+	eventually(t, func() bool { return r.sessions.Load() >= 2 })
+}
+
+func TestRegisteredShardMustMatchRequest(t *testing.T) {
+	addr, r, _ := startReplicaWithSession(t, func(st grpc.BidiStreamingServer[v1.WorkerFrame, v1.EngineFrame], _ *v1.WorkerRegister) error {
+		return st.Send(&v1.EngineFrame{Payload: &v1.EngineFrame_Registered{Registered: &v1.EngineRegistered{ShardId: 2, HeartbeatIntervalMs: 100}}})
+	})
+	r.top.Store(testTopology(addr, addr, 1, 1))
+	client, err := NewClient(Config{Seeds: []string{addr}})
+	must(t, err)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := testWorker(client).Run(ctx); err != ErrInvalid || r.sessions.Load() != 1 {
+		t.Fatalf("unexpected result %v after %d registrations", err, r.sessions.Load())
+	}
+}
+
+func TestWorkerDiscoveryUsesOwnCredentialForWatch(t *testing.T) {
+	watched := make(chan bool, 1)
+	check := grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+		if info.FullMethod == v1.ClusterService_WatchTopology_FullMethodName {
+			values := metadata.ValueFromIncomingContext(stream.Context(), "authorization")
+			watched <- len(values) == 1 && values[0] == "Bearer test-worker"
+		}
+		return next(srv, stream)
+	})
+	addr, r, _ := startReplicaWithSession(t, nil, check)
+	r.top.Store(testTopology(addr, addr, 1, 1))
+	client, err := NewClient(Config{Seeds: []string{addr}, ControlToken: "test-expired", WorkerToken: "test-worker"})
+	must(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	start(t, testWorker(client))
+	select {
+	case ok := <-watched:
+		if !ok {
+			t.Fatal("watch used the wrong credential")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not start a topology watch")
+	}
+}
+
+func TestDeniedDiscoveryOutranksStandaloneHint(t *testing.T) {
+	reject := func(code codes.Code) grpc.ServerOption {
+		return grpc.UnaryInterceptor(func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
+			return nil, status.Error(code, "unavailable")
+		})
+	}
+	a, denied, _ := startReplicaWithSession(t, nil, reject(codes.PermissionDenied))
+	b, standalone, _ := startReplicaWithSession(t, nil, reject(codes.Unimplemented))
+	client, err := NewClient(Config{Seeds: []string{a, b}})
+	must(t, err)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := testWorker(client).Run(ctx); err != ErrInvalid || denied.sessions.Load()+standalone.sessions.Load() != 0 {
+		t.Fatalf("unexpected partial discovery, worker returned %v", err)
 	}
 }

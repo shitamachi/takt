@@ -15,7 +15,17 @@ fails on timeout and awaits worker shutdown.
 - One topology watch serves all shard sessions. A fresh route to another
   leader interrupts an in-progress registration or an established stream.
   `await client.topology()` queries seeds concurrently and selects the highest
-  epoch that responds within the discovery deadline.
+  epoch that responds within the discovery deadline. A worker uses the worker
+  credential for shard discovery and watch subscriptions, including when a
+  configured control credential has expired. An authentication error never
+  establishes the shard count. When discovery is explicitly unimplemented,
+  the client remembers the responding standalone endpoint. Do not put
+  unrelated standalone servers in one seed list.
+- `timeout=` on routed calls is a budget in seconds for the entire operation,
+  including discovery, retries and backoff. An expired budget raises
+  `RpcError` with `grpc.StatusCode.DEADLINE_EXCEEDED`. A timed-out write
+  may have committed. Check the original identity before issuing it again.
+  Closing a client closes all channels permanently.
 - Data placement uses `XXH3_64(UTF8(shard_key or entity_id)) % total_shards + 1`.
   Pass the original key to `job_with_key`, `cancel_job_with_key`, `monitor_with_key`,
   `ack_failure` and `ack_terminal`. The single-shard helpers `put_policy`, `job`,
@@ -28,7 +38,10 @@ fails on timeout and awaits worker shutdown.
 
 ## Worker lifetime
 
-Choose a unique worker ID of 1–128 UTF-8 bytes. Each shard grants credits
+Choose a unique worker ID of 1–128 UTF-8 bytes. A connected worker replaced
+on the same shard exits with `WorkerReplacedError` when it receives the
+takeover status. A broken connection can lose the final status, so keep IDs
+distinct for instances that may overlap. Each shard grants credits
 independently. A worker configured with four credits on sixteen shards can
 run 64 handlers. Handlers should yield to the event loop and propagate
 `asyncio.CancelledError` after releasing application resources.
@@ -47,6 +60,19 @@ during service in HA mode triggers reconnection. A failed drain raises
 `SessionError`. Reconcile unacknowledged work by idempotency key before
 repeating external effects. Cancelling the worker task directly aborts
 the session and awaits its child tasks.
+
+For a bounded graceful drain, call `await worker.run(stop, drain_timeout=10)`.
+The optional budget starts when the stop event is observed or a sibling
+fails. A healthy stream can otherwise keep waiting for an acknowledgement
+indefinitely. On expiry the worker cancels and joins its tasks, then raises
+`DrainTimeoutError` or reports the original sibling failure. A handler
+that ignores cancellation can delay cleanup.
+
+A bad registration, a dispatch token for another shard or an out-of-order
+acknowledgement ends the worker with `WorkerProtocolError`. A completion
+exceeding the 512 KiB frame limit becomes a small permanent failure for
+that attempt. Failure reasons over 256 UTF-8 bytes are replaced with
+fixed text while preserving the outcome type and retry time.
 
 ## Governed calls
 
@@ -74,6 +100,6 @@ counts raise `InvalidConfigError`. An empty `Outcome` is also rejected.
 
 Run `make generate-python` after schema changes and `make python-check`
 with a built daemon. The [release check](../sdks/python/check-release.sh)
-uses the actual wheel at both dependency bounds and verifies a typed
-external caller against the daemon. See the [Python README](../sdks/python/README.md)
+uses the actual wheel at both dependency bounds, runs the registration and
+cancellation race, and verifies a typed external caller against the daemon. See the [Python README](../sdks/python/README.md)
 for version selection.

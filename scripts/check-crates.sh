@@ -11,10 +11,12 @@ set -- --workspace
 if [ "${ALLOW_DIRTY:-0}" = 1 ]; then
     set -- "$@" --allow-dirty
 fi
-cargo package --offline --locked "$@"
-
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# A new staging registry prevents Cargo from using sources cached for a
+# previous rehearsal with the same version. Cargo places that registry
+# under the build directory even when the artifact directory is separate.
+CARGO_BUILD_BUILD_DIR="$tmp/staged" cargo package --offline --locked --target-dir "$tmp/staged" "$@"
 mkdir -p "$tmp/consumer/src"
 manifest="$tmp/consumer/Cargo.toml"
 # Resolve both ordinary version dependencies against only the local archives.
@@ -33,7 +35,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 [patch.crates-io]
 TOML
 for name in $libs; do
-    tar -xzf "$CARGO_TARGET_DIR/package/$name-$version.crate" -C "$tmp"
+    tar -xzf "$tmp/staged/package/$name-$version.crate" -C "$tmp"
     echo "$name = { path = \"../$name-$version\" }" >>"$manifest"
 done
 cmp crates/takt-proto/proto/takt/v1/takt.proto "$tmp/takt-proto-$version/proto/takt/v1/takt.proto"
@@ -59,3 +61,4 @@ for name in sys.argv[3:]:
 ' "$tmp" "$version" $libs
 cargo check --offline --locked --manifest-path "$manifest"
 cargo run --offline --locked --manifest-path "$manifest" --features takt -- "$tmp/node"
+scripts/check-compat.sh "$tmp" "$version"

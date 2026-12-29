@@ -4,12 +4,15 @@ import (
 	"context"
 	"io"
 	"math"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // Worker runs credit-paced bidirectional gRPC sessions across all data shards.
@@ -21,14 +24,11 @@ type Worker struct {
 	// Credits limits concurrent invocations on each shard stream (1–4096).
 	Credits uint32
 	// OnCancel observes the exact incoming Cancel frame before cancelling the handler context.
+	// It runs on the session loop and must return promptly.
 	OnCancel func(leaseID uint64)
-	// OnHandlerError optionally observes handler errors before they are mapped to Retryable.
+	// OnHandlerError observes handler errors, ErrHandlerPanic and ErrCompletionTooLarge.
+	// It can run concurrently and must return promptly.
 	OnHandlerError func(kind string, err error)
-}
-
-type event struct {
-	frame *v1.EngineFrame
-	err   error
 }
 
 // Run connects to all data shards and follows leader changes via a shared topology watch.
@@ -36,6 +36,20 @@ type event struct {
 // its last acknowledgement. Three heartbeat intervals without inbound frames
 // or with a blocked send interrupt the stream and cancel its invocations.
 func (w Worker) Run(ctx context.Context) error {
+	return w.run(ctx, 0)
+}
+
+// RunWithDrainTimeout works like Run and bounds the wait after cancellation.
+// A positive timeout applies to all in-flight work, including unacknowledged
+// results. ErrDrainTimeout means the caller needs to reconcile those results.
+func (w Worker) RunWithDrainTimeout(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		return ErrInvalid
+	}
+	return w.run(ctx, timeout)
+}
+
+func (w Worker) run(ctx context.Context, drainTimeout time.Duration) error {
 	if w.Client == nil || w.Client.routes == nil || len(w.ID) == 0 || len(w.ID) > 128 ||
 		len(w.Handlers) == 0 || len(w.Handlers) > 256 || w.Credits == 0 || w.Credits > 4096 {
 		return ErrInvalid
@@ -45,14 +59,15 @@ func (w Worker) Run(ctx context.Context) error {
 			return ErrInvalid
 		}
 	}
-	if r := w.Client.routes; r.ha {
+	r := w.Client.routes
+	if r.ha {
 		for attempt := 0; ; attempt++ {
-			r.refresh(ctx)
-			r.mu.RLock()
-			discovered := r.total != 0
-			r.mu.RUnlock()
-			if discovered {
+			err := r.discoverWorker(ctx)
+			if err == nil {
 				break
+			}
+			if err != ErrSession {
+				return err
 			}
 			if !backoff(ctx, attempt) {
 				return nil
@@ -60,17 +75,19 @@ func (w Worker) Run(ctx context.Context) error {
 		}
 	}
 	pool, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if w.Client.routes.ha {
-		go w.Client.routes.watchShared(pool)
+	var watches sync.WaitGroup
+	defer func() {
+		cancel()
+		watches.Wait()
+	}()
+	if r.ha {
+		watches.Go(func() { r.watchShared(pool) })
 	}
-	count := w.Client.routes.count()
-	if count == 1 {
-		return w.runShard(pool, 1)
-	}
+	count := r.count()
 	done := make(chan error, count)
 	for shard := uint32(1); shard <= count; shard++ {
-		go func(s uint32) { done <- w.runShard(pool, s) }(shard)
+		s := shardWorker{Worker: w, shard: shard, drainTimeout: drainTimeout}
+		go func() { done <- s.serve(pool) }()
 	}
 	var first error
 	for range count {
@@ -82,17 +99,25 @@ func (w Worker) Run(ctx context.Context) error {
 	return first
 }
 
-func (w Worker) runShard(ctx context.Context, shard uint32) error {
+type shardWorker struct {
+	Worker
+	shard        uint32
+	drainTimeout time.Duration
+}
+
+func (w shardWorker) serve(ctx context.Context) error {
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return nil
 		}
 		r := w.Client.routes
 		if r.ha && attempt > 0 {
-			r.refresh(ctx)
+			if err := r.discoverWorker(ctx); err == ErrInvalid {
+				return err
+			}
 		}
-		conn := r.connection(shard, "")
-		err := w.session(ctx, conn, &attempt, shard)
+		conn := r.connection(w.shard, "")
+		err := w.session(ctx, conn, &attempt)
 		if !r.ha || err != ErrSession || ctx.Err() != nil {
 			return err
 		}
@@ -102,17 +127,25 @@ func (w Worker) runShard(ctx context.Context, shard uint32) error {
 	}
 }
 
-func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int, shard uint32) error {
+const registrationTimeout = 3 * time.Second
+
+func (w shardWorker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int) error {
 	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
-	defer closeStream()
+	// A reconnect starts only after the old watch and transport pumps exit.
+	// User callbacks receive cancellation but may take longer to return.
+	var pumps sync.WaitGroup
+	defer func() {
+		closeStream()
+		pumps.Wait()
+	}()
 
 	// Observe route changes from the shared topology watcher and close this
 	// stream only if the shard moved to a different endpoint.
 	if w.Client.routes.ha {
-		go func() {
+		pumps.Go(func() {
 			for {
 				ch := w.Client.routes.waitChange()
-				if cur := w.Client.routes.connection(shard, ""); cur != conn {
+				if cur := w.Client.routes.connection(w.shard, ""); cur != conn {
 					closeStream()
 					return
 				}
@@ -122,29 +155,36 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	// Registration has no work to drain. Once Registered is accepted, the
 	// session loop owns shutdown and keeps the stream alive for final ACKs.
+	// Bound only the initial handshake. A deadline on the RPC context
+	// would eventually tear down a healthy long-lived session.
+	timer := time.AfterFunc(registrationTimeout, closeStream)
 	stopSetup := context.AfterFunc(ctx, closeStream)
-	stream, heartbeat, err := w.register(streamCtx, conn, shard)
+	stream, heartbeat, err := w.register(streamCtx, conn)
+	timedOut := !timer.Stop()
 	if !stopSetup() {
 		return nil
+	}
+	if timedOut {
+		return ErrSession
 	}
 	if err != nil {
 		return err
 	}
 	*attempt = 0
-	return w.drive(ctx, streamCtx, stream, heartbeat)
+	return w.drive(ctx, streamCtx, stream, heartbeat, &pumps)
 }
 
-func (w Worker) register(ctx context.Context, conn *grpc.ClientConn, shard uint32) (v1.WorkerService_SessionClient, time.Duration, error) {
+func (w shardWorker) register(ctx context.Context, conn *grpc.ClientConn) (v1.WorkerService_SessionClient, time.Duration, error) {
 	stream, err := v1.NewWorkerServiceClient(conn).Session(ctx)
 	if err != nil {
 		return nil, 0, sessionError(err)
 	}
-	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: shard}
+	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: w.shard}
 	for k := range w.Handlers {
 		r.Kinds = append(r.Kinds, k)
 	}
@@ -154,171 +194,54 @@ func (w Worker) register(ctx context.Context, conn *grpc.ClientConn, shard uint3
 	}
 	first, err := stream.Recv()
 	if err != nil {
-		if hint := redirect(stream.Trailer()); hint != nil && hint.shard == shard {
-			w.Client.routes.accept(hint, "")
-		}
-		return nil, 0, sessionError(err)
+		return nil, 0, w.receiveError(stream, err)
 	}
-	ms := first.GetRegistered().GetHeartbeatIntervalMs()
-	if !validFrame(first, false) || ms == 0 || ms > math.MaxInt64/(3*uint64(time.Millisecond)) {
-		return nil, 0, ErrSession
+	if !validFrame(first, false) || first.GetRegistered().ShardId != w.shard {
+		return nil, 0, ErrInvalid
+	}
+	ms := first.GetRegistered().HeartbeatIntervalMs
+	if ms == 0 || ms > math.MaxInt64/(3*uint64(time.Millisecond)) {
+		return nil, 0, ErrInvalid
 	}
 	return stream, time.Duration(ms) * time.Millisecond, nil
 }
 
-func receiveFrames(ctx context.Context, stream v1.WorkerService_SessionClient, events chan<- event) {
-	for {
-		f, err := stream.Recv()
-		select {
-		case events <- event{f, err}:
-		case <-ctx.Done():
-			return
+func (w shardWorker) receiveError(stream v1.WorkerService_SessionClient, err error) error {
+	// Recv is the only point at which the final gRPC trailers are available.
+	if status.Code(err) == codes.AlreadyExists && len(stream.Trailer().Get("takt-superseded-bin")) != 0 {
+		return ErrSuperseded
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		if hint := redirect(stream.Trailer()); hint != nil && hint.shard == w.shard {
+			w.Client.routes.accept(hint, "")
 		}
-		if err != nil {
-			return
-		}
+	}
+	return sessionError(err)
+}
+
+func sessionError(err error) error {
+	switch status.Code(err) {
+	case codes.AlreadyExists:
+		return ErrConflict
+	case codes.Unauthenticated, codes.PermissionDenied, codes.InvalidArgument:
+		return ErrInvalid
+	default:
+		return ErrSession
 	}
 }
 
-// Exactly one Send can be in flight. Report each result before accepting
-// another frame so an outstanding write has a single, unambiguous deadline.
-func sendFrames(ctx context.Context, stream v1.WorkerService_SessionClient, frames <-chan *v1.WorkerFrame, sent chan<- error) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case f := <-frames:
-			err := stream.Send(f)
-			select {
-			case sent <- err:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
+// Recover only panics raised in the application callback on this goroutine.
+// The panic value may contain invocation data and must never reach the wire.
+func callHandler(ctx context.Context, handler Handler, inv Invocation) (out Outcome, err error) {
+	defer func() {
+		if recover() != nil {
+			err = ErrHandlerPanic
 		}
-	}
+	}()
+	return handler(ctx, inv)
 }
 
-type sessionPhase uint8
-
-const (
-	serving sessionPhase = iota
-	drainRequested
-	drainSent
-)
-
-func (w Worker) drive(ctx, streamCtx context.Context, stream v1.WorkerService_SessionClient, heartbeat time.Duration) error {
-	events := make(chan event, 1)
-	outbound := make(chan *v1.WorkerFrame)
-	sent := make(chan error)
-	go receiveFrames(streamCtx, stream, events)
-	go sendFrames(streamCtx, stream, outbound, sent)
-
-	done := make(chan *v1.WorkerComplete, w.Credits)
-	active := map[uint64]context.CancelFunc{}
-	ticker := time.NewTicker(heartbeat)
-	defer ticker.Stop()
-	silence := 3 * heartbeat
-	readTimer := time.NewTimer(silence)
-	defer readTimer.Stop()
-	writeTimer := time.NewTimer(silence)
-	writeTimer.Stop()
-	defer writeTimer.Stop()
-
-	phase := serving
-	stop := ctx.Done()
-	var pending *v1.WorkerFrame
-	for {
-		if phase == drainRequested && pending == nil {
-			pending = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Drain{Drain: &v1.WorkerDrain{}}}
-		}
-
-		// Keep reading cancellation and ACK frames even under send backpressure.
-		var outCh chan<- *v1.WorkerFrame
-		var tickCh <-chan time.Time
-		var doneCh <-chan *v1.WorkerComplete
-		if pending != nil {
-			outCh = outbound
-		} else {
-			tickCh = ticker.C
-			doneCh = done
-		}
-
-		select {
-		case <-streamCtx.Done():
-			// A leader move cancels both pumps. Neither owes a terminal event.
-			return ErrSession
-		case <-stop:
-			stop = nil
-			phase = drainRequested
-		case <-readTimer.C:
-			return ErrSession
-		case <-writeTimer.C:
-			return ErrSession
-		case err := <-sent:
-			writeTimer.Stop()
-			if err != nil && err != io.EOF {
-				return sessionError(err)
-			}
-		case outCh <- pending:
-			writeTimer.Reset(silence)
-			if pending.GetDrain() != nil {
-				phase = drainSent
-			}
-			pending = nil
-		case <-tickCh:
-			hb := &v1.WorkerHeartbeat{InflightLeaseIds: make([]uint64, 0, len(active))}
-			for id := range active {
-				hb.InflightLeaseIds = append(hb.InflightLeaseIds, id)
-			}
-			pending = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Heartbeat{Heartbeat: hb}}
-		case v := <-doneCh:
-			pending = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: v}}
-		case e := <-events:
-			if e.err != nil {
-				if e.err == io.EOF && phase == drainSent && len(active) == 0 {
-					return nil
-				}
-				return sessionError(e.err)
-			}
-			if !validFrame(e.frame, true) {
-				return ErrSession
-			}
-			readTimer.Reset(silence)
-			switch p := e.frame.Payload.(type) {
-			case *v1.EngineFrame_Cancel:
-				if w.OnCancel != nil {
-					w.OnCancel(p.Cancel.LeaseId)
-				}
-				if cancel := active[p.Cancel.LeaseId]; cancel != nil {
-					cancel()
-				}
-			case *v1.EngineFrame_Dispatch:
-				d := p.Dispatch
-				handler := w.Handlers[d.Kind]
-				if handler == nil || active[d.LeaseId] != nil || len(active) >= int(w.Credits) {
-					return ErrSession
-				}
-				run, cancel := context.WithCancel(streamCtx)
-				active[d.LeaseId] = cancel
-				go func() {
-					defer cancel()
-					completion := w.invoke(run, handler, d)
-					select {
-					case done <- completion:
-					case <-streamCtx.Done():
-					}
-				}()
-			case *v1.EngineFrame_CompleteAck:
-				delete(active, p.CompleteAck.LeaseId)
-			}
-		}
-	}
-}
-
-func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatch) *v1.WorkerComplete {
+func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatch) *v1.WorkerFrame {
 	inv := Invocation{
 		ID:             d.EntityId,
 		Kind:           d.Kind,
@@ -337,45 +260,53 @@ func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatc
 			token: d.FencingToken,
 		},
 	}
-	o, err := handler(ctx, inv)
-	if err != nil {
-		if w.OnHandlerError != nil {
-			w.OnHandlerError(d.Kind, err)
-		}
-		o = Retryable(nil)
-	} else if o.value == nil {
+	o, err := callHandler(ctx, handler, inv)
+	if err != nil || o.value.GetKind() == nil {
 		o = Retryable(nil)
 	}
-	return &v1.WorkerComplete{
+	complete := &v1.WorkerComplete{
 		LeaseId:         d.LeaseId,
 		FencingToken:    d.FencingToken,
 		Outcome:         o.value,
 		CreditReplenish: 1,
 	}
+	frame := &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: complete}}
+	if sizeErr := validateCompletion(frame); sizeErr != nil {
+		err = sizeErr
+	}
+	if err != nil && w.OnHandlerError != nil {
+		w.OnHandlerError(d.Kind, err)
+	}
+	return frame
 }
 
-func validFrame(f *v1.EngineFrame, registered bool) bool {
-	switch p := f.GetPayload().(type) {
-	case *v1.EngineFrame_Registered:
-		return !registered && p != nil && p.Registered != nil
-	case *v1.EngineFrame_Dispatch:
-		return registered && p != nil && p.Dispatch != nil
-	case *v1.EngineFrame_Cancel:
-		return registered && p != nil && p.Cancel != nil
-	case *v1.EngineFrame_CompleteAck:
-		return registered && p != nil && p.CompleteAck != nil
-	case *v1.EngineFrame_HeartbeatAck:
-		return registered && p != nil && p.HeartbeatAck != nil
-	default:
-		return false
+// Check the encoded envelope, including the fencing token. Keep this
+// attempt local to the existing stream without mutating caller-owned data.
+func validateCompletion(frame *v1.WorkerFrame) error {
+	complete := frame.GetComplete()
+	if proto.Size(frame) > workerFrameLimit {
+		complete.Outcome = Failed("completion exceeds frame limit").value
+		return ErrCompletionTooLarge
 	}
-}
-
-func sessionError(err error) error {
-	switch status.Code(err) {
-	case codes.Unauthenticated, codes.PermissionDenied, codes.InvalidArgument:
-		return ErrInvalid
-	default:
-		return ErrSession
+	retry := complete.Outcome.GetRetryable()
+	reason := complete.Outcome.GetPermanentFailure().GetReason()
+	if retry != nil {
+		reason = retry.Reason
 	}
+	var err error
+	switch {
+	case len(reason) > 256:
+		reason, err = "failure reason exceeds limit", ErrCompletionTooLarge
+	case !utf8.ValidString(reason):
+		reason, err = "invalid failure reason", ErrInvalid
+	default:
+		return nil
+	}
+	if retry != nil {
+		complete.Outcome = Retryable(retry.UntilMs).value
+		complete.Outcome.GetRetryable().Reason = reason
+	} else {
+		complete.Outcome = Failed(reason).value
+	}
+	return err
 }

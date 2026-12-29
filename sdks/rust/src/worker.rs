@@ -49,20 +49,32 @@ pub trait LocalBackend: Send + Sync + 'static {
 
 /// A completion sent to the engine for one fenced attempt.
 #[non_exhaustive]
-pub struct Outcome(K);
+pub struct Outcome(
+    /// Original 0.1 wire field. Prefer [Self::kind] or [Self::into_kind].
+    /// Clearing this field's variant reports an invalid completion for this lease.
+    pub wire::Outcome,
+);
+
+// 0.1.0 exposed a mutable wire value. Validate at the handler boundary
+// as well as at construction, so invalid legacy edits cannot break the stream.
+static INVALID_COMPLETION: std::sync::LazyLock<K> = std::sync::LazyLock::new(|| {
+    K::PermanentFailure(wire::OutcomePermanentFailure {
+        reason: "invalid completion".into(),
+    })
+});
 
 impl TryFrom<wire::Outcome> for Outcome {
     type Error = Error;
 
     fn try_from(value: wire::Outcome) -> Result<Self> {
-        value.kind.map(Self).ok_or(Error::Invalid)
+        value.kind.map(Self::new).ok_or(Error::Invalid)
     }
 }
 
 impl From<Outcome> for wire::Outcome {
     fn from(value: Outcome) -> Self {
         Self {
-            kind: Some(value.0),
+            kind: Some(value.into_kind()),
         }
     }
 }
@@ -70,17 +82,17 @@ impl From<Outcome> for wire::Outcome {
 impl Outcome {
     /// Wrap a protocol outcome.
     pub fn new(kind: K) -> Self {
-        Self(kind)
+        Self(wire::Outcome { kind: Some(kind) })
     }
 
     /// Inspect the selected protocol variant without making it optional.
     pub fn kind(&self) -> &K {
-        &self.0
+        self.0.kind.as_ref().unwrap_or_else(|| &INVALID_COMPLETION)
     }
 
     /// Consume this outcome and return its protocol variant.
     pub fn into_kind(self) -> K {
-        self.0
+        self.0.kind.unwrap_or_else(|| INVALID_COMPLETION.clone())
     }
 
     /// Report successful completion.
@@ -123,7 +135,33 @@ pub trait Handler: Send + Sync + 'static {
 }
 
 type JobFuture = Pin<Box<dyn Future<Output = Outcome> + Send>>;
-type Handlers = HashMap<String, Box<dyn Fn(ExecutionContext, Bytes) -> JobFuture + Send + Sync>>;
+type Handlers = HashMap<String, Arc<dyn ErasedHandler>>;
+
+// Erase only at the heterogeneous registry boundary. A running task owns a
+// single handler reference, independently of the session and its registry.
+trait ErasedHandler: Send + Sync {
+    fn run(self: Arc<Self>, ctx: ExecutionContext, payload: Bytes) -> JobFuture;
+}
+
+impl<H: Handler> ErasedHandler for H {
+    fn run(self: Arc<Self>, ctx: ExecutionContext, payload: Bytes) -> JobFuture {
+        Box::pin(async move {
+            match self.execute(ctx, payload).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // Application Display and Debug may disclose invocation data.
+                    tracing::warn!(
+                        handler = std::any::type_name::<H>(),
+                        error_type = std::any::type_name::<H::Error>(),
+                        variant = ?std::mem::discriminant(&error),
+                        "handler failed, requesting retry"
+                    );
+                    Outcome::retryable()
+                }
+            }
+        })
+    }
+}
 
 #[derive(Clone)]
 enum Transport {
@@ -152,6 +190,7 @@ impl ExecutionContext {
     }
 }
 
+#[derive(Clone)]
 struct WorkerId(String);
 
 impl TryFrom<String> for WorkerId {
@@ -181,10 +220,11 @@ impl TryFrom<u32> for Credits {
 
 /// Accumulates handler registrations before the worker starts.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     handlers: Handlers,
-    id: Result<WorkerId>,
-    credits: Result<Credits>,
+    id: Option<WorkerId>,
+    credits: Option<Credits>,
 }
 
 // One immutable registry per worker. Each shard and each reconnect borrows
@@ -205,8 +245,8 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             handlers: HashMap::new(),
-            id: Ok(WorkerId("embedded".into())),
-            credits: Ok(Credits(16)),
+            id: Some(WorkerId("embedded".into())),
+            credits: Some(Credits(16)),
         }
     }
 }
@@ -214,14 +254,14 @@ impl Default for WorkerConfig {
 impl WorkerConfig {
     fn remote() -> Self {
         Self {
-            id: Ok(WorkerId(format!("rust-{:032x}", rand::random::<u128>()))),
+            id: Some(WorkerId(format!("rust-{:032x}", rand::random::<u128>()))),
             ..Self::default()
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.id.is_err()
-            || self.credits.is_err()
+        if self.id.is_none()
+            || self.credits.is_none()
             || self.handlers.len() > 256
             || self
                 .handlers
@@ -238,11 +278,31 @@ impl WorkerConfig {
         if self.is_empty() {
             return Err(Error::Invalid);
         }
+        self.freeze()
+    }
+
+    fn freeze(self) -> Result<Arc<Worker>> {
         Ok(Arc::new(Worker {
-            id: self.id?,
-            credits: self.credits?,
+            id: self.id.ok_or(Error::Invalid)?,
+            credits: self.credits.ok_or(Error::Invalid)?,
             handlers: self.handlers,
         }))
+    }
+
+    // These two adapters keep downstream 0.1.0 bridge users source compatible.
+    #[doc(hidden)]
+    pub async fn drive_local(
+        self,
+        backend: Arc<dyn LocalBackend>,
+        stop: CancellationToken,
+        tx: mpsc::Sender<wire::WorkerFrame>,
+        frames: Frames,
+        heartbeat_ms: u64,
+    ) -> Result<()> {
+        self.validate()?;
+        self.freeze()?
+            .drive(Transport::Local(backend), stop, tx, frames, heartbeat_ms)
+            .await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -250,38 +310,30 @@ impl WorkerConfig {
     }
 
     pub fn set_worker_id(&mut self, id: impl Into<String>) {
-        self.id = WorkerId::try_from(id.into());
+        self.id = WorkerId::try_from(id.into()).ok();
     }
 
     pub fn set_credits(&mut self, n: u32) {
-        self.credits = Credits::try_from(n);
+        self.credits = Credits::try_from(n).ok();
     }
 
     pub fn insert_handler<H: Handler>(&mut self, kind: impl Into<String>, handler: H) {
-        let h = Arc::new(handler);
-        self.handlers.insert(
-            kind.into(),
-            Box::new(move |ctx, payload| {
-                let h = h.clone();
-                Box::pin(async move {
-                    match h.execute(ctx, payload).await {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            // Display and Debug are application-controlled and may
-                            // contain payloads, credentials or checkpoint values.
-                            tracing::warn!(
-                                handler = std::any::type_name::<H>(),
-                                error_type = std::any::type_name::<H::Error>(),
-                                variant = ?std::mem::discriminant(&error),
-                                "handler failed, requesting retry"
-                            );
-                            Outcome::retryable()
-                        }
-                    }
-                })
-            }),
-        );
+        self.handlers.insert(kind.into(), Arc::new(handler));
     }
+}
+
+#[doc(hidden)]
+pub fn local_governor(
+    backend: Arc<dyn LocalBackend>,
+    key: takt_governor::LeaseKey,
+    cancel: CancellationToken,
+) -> GovernorClient {
+    GovernorClient::new(
+        Transport::Local(backend),
+        key,
+        cancel,
+        Duration::from_secs(15),
+    )
 }
 
 /// Start an in-process worker loop against a `LocalBackend`.
@@ -291,10 +343,11 @@ pub async fn start_local(
     backend: Arc<dyn LocalBackend>,
     stop: CancellationToken,
 ) -> Result<impl Future<Output = Result<()>> + Send> {
-    worker
+    let (_, run) = worker
         .prepare()?
         .start(Transport::Local(backend), stop)
-        .await
+        .await?;
+    Ok(run)
 }
 
 /// A remote worker with a shared session pool and registered handlers.
@@ -369,17 +422,35 @@ impl RemoteWorker {
         self
     }
 
+    /// Limit the time spent waiting for in-flight handlers and acknowledgements
+    /// after cancellation or a sibling session failure. This does not set a
+    /// lifetime for active sessions. On [Error::DrainTimeout] reconcile any
+    /// unacknowledged work before retrying it.
+    pub async fn run_with_drain_timeout(
+        self,
+        stop: CancellationToken,
+        budget: Duration,
+    ) -> Result<()> {
+        self.supervise(stop, Some(budget)).await
+    }
+
     /// Run shard sessions until cancellation, draining siblings on fatal errors.
     /// A stream that stops receiving frames or cannot send a pending frame
     /// for three negotiated heartbeats is interrupted, including during drain.
+    /// Healthy peers can keep a drain open indefinitely. Use
+    /// [Self::run_with_drain_timeout] for a bounded shutdown.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        self.supervise(stop, None).await
+    }
+
+    async fn supervise(self, stop: CancellationToken, budget: Option<Duration>) -> Result<()> {
         let worker = self.worker.prepare()?;
         let routes = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             result = async {
                 let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
-                routes.discover().await;
+                routes.discover().await?;
                 Ok::<_, Error>(routes)
             } => result?,
         };
@@ -397,8 +468,21 @@ impl RemoteWorker {
         tokio::pin!(watch);
         let mut watching = routes.ha();
         let mut failure = None;
+        let deadline = async {
+            child_stop.cancelled().await;
+            if let Some(limit) = budget {
+                tokio::time::sleep(limit).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(deadline);
         while !sessions.is_empty() {
             tokio::select! {
+                () = &mut deadline => {
+                    sessions.shutdown().await;
+                    return Err(failure.unwrap_or(Error::DrainTimeout));
+                }
                 () = &mut watch, if watching => watching = false,
                 Some(done) = sessions.join_next() => {
                     if let Err(error) = done.unwrap_or(Err(Error::Interrupted)) {
@@ -431,12 +515,19 @@ impl RemoteWorker {
             };
             let result = match registration {
                 Err(error) => Err(error),
-                Ok(run) => {
-                    attempt = 0;
-                    tokio::select! {
+                Ok((heartbeat, run)) => {
+                    // A peer can accept registration and immediately close
+                    // the stream. Only a stable session resets retry pacing.
+                    let started = tokio::time::Instant::now();
+                    let result = tokio::select! {
+                        biased;
                         result = run => result,
                         _ = moved => Err(Error::Interrupted),
+                    };
+                    if started.elapsed() >= heartbeat * 3 {
+                        attempt = 0;
                     }
+                    result
                 }
             };
             if let Err(error) = &result {
@@ -463,7 +554,6 @@ impl RemoteWorker {
                         tonic::Code::Unavailable
                         | tonic::Code::DeadlineExceeded
                         | tonic::Code::Cancelled
-                        | tonic::Code::Unknown
                         | tonic::Code::FailedPrecondition,
                     ),
                 ) => {}

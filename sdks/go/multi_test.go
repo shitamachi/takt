@@ -525,3 +525,48 @@ acquire_on_charge=false
 	}
 	t.Logf("64 monitors on shard %d dispatched at index %d", shard, position)
 }
+
+func TestWorkerDiscoveryIgnoresExpiredControlCredential(t *testing.T) {
+	const shards = 3
+	d := deployWithControl(t, shards, "", "test-current", func(dirs []string) {
+		for _, dir := range dirs {
+			path := filepath.Join(dir, "node.toml")
+			data, err := os.ReadFile(path)
+			must(t, err)
+			must(t, os.WriteFile(path, append([]byte("worker_token=\"test-worker\"\n"), data...), 0600))
+		}
+	})
+	var seeds []string
+	for _, cc := range d.cli.routes.seeds {
+		seeds = append(seeds, cc.Target())
+	}
+	connect := func(worker string) *Client {
+		c, err := NewClient(Config{Seeds: seeds, WorkerToken: worker, ControlToken: "test-expired"})
+		must(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := testWorker(connect("test-invalid")).Run(ctx); err != ErrInvalid {
+		t.Fatalf("both credentials rejected, got %v", err)
+	}
+	client := connect("test-worker")
+	start(t, testWorker(client))
+	jobs := make(map[uint32]int)
+	for i := 1; len(jobs) < shards; i++ {
+		shard := dataShard(shards, "", id(i))
+		if _, seen := jobs[shard]; seen {
+			continue
+		}
+		jobs[shard] = i
+		_, err := d.cli.Submit(t.Context(), job(i, "job"))
+		must(t, err)
+	}
+	for _, i := range jobs {
+		waitJob(t, d.cli, i, v1.JobPhase_JOB_PHASE_SUCCEEDED)
+	}
+	if client.routes.count() != shards {
+		t.Fatal("worker did not learn all shards")
+	}
+}

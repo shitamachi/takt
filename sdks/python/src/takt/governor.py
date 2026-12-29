@@ -68,7 +68,7 @@ class GovernorClient:
         )
 
         async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
         ) -> v1.AcquireBatchResponse:
             stub = rpc.GovernorServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(
@@ -76,7 +76,9 @@ class GovernorClient:
                 await stub.AcquireBatch(req, metadata=md, timeout=timeout),
             )
 
-        resp = await self._routes.invoke_unary(req, _call, safe=False, metadata_kind="worker")
+        resp = await self._routes.invoke_unary(
+            req, _call, timeout=timeout, safe=False, metadata_kind="worker"
+        )
         return [Grant(pool=g.pool, ticket=g.ticket) for g in resp.grants]
 
     async def report_all(
@@ -112,11 +114,15 @@ class GovernorClient:
             outcome=cast(v1.CallOutcome, int(outcome)),
         )
 
-        async def _call(ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]) -> v1.Empty:
+        async def _call(
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
+        ) -> v1.Empty:
             stub = rpc.GovernorServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(v1.Empty, await stub.ReportCall(req, metadata=md, timeout=timeout))
 
-        await self._routes.invoke_unary(req, _call, safe=False, metadata_kind="worker")
+        await self._routes.invoke_unary(
+            req, _call, timeout=timeout, safe=False, metadata_kind="worker"
+        )
 
     async def release(self, pool: str, *, timeout: float | None = None) -> None:
         """Release an eligible declared resource reservation early."""
@@ -126,8 +132,12 @@ class GovernorClient:
             pool=pool,
         )
 
-        async def _call(ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]) -> v1.Empty:
+        async def _call(
+            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...], timeout: float | None
+        ) -> v1.Empty:
             stub = rpc.GovernorServiceStub(ch)  # type: ignore[no-untyped-call]
             return cast(v1.Empty, await stub.ReleaseResource(req, metadata=md, timeout=timeout))
 
-        await self._routes.invoke_unary(req, _call, safe=False, metadata_kind="worker")
+        await self._routes.invoke_unary(
+            req, _call, timeout=timeout, safe=False, metadata_kind="worker"
+        )

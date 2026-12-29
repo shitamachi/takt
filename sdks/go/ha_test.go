@@ -247,3 +247,47 @@ func TestSeededStandaloneSession(t *testing.T) {
 	must(t, c.Cancel(t.Context(), id(31)))
 	waitJob(t, c, 31, v1.JobPhase_JOB_PHASE_CANCELLED)
 }
+
+func TestSupersededSessionStopsReconnecting(t *testing.T) {
+	ctl, addr, _ := launch(t)
+	// Seeds enables the automatic reconnect path even for one endpoint.
+	client, err := NewClient(Config{Seeds: []string{addr}})
+	must(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = ctl.Submit(ctx, job(1, "job"))
+	must(t, err)
+	first := testWorker(client)
+	started := make(chan struct{}, 1)
+	first.Handlers["job"] = func(ctx context.Context, _ Invocation) (Outcome, error) {
+		select {
+		case started <- struct{}{}:
+		case <-ctx.Done():
+		}
+		<-ctx.Done()
+		return Completed(), nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- first.Run(ctx) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first worker did not enter the handler")
+	}
+	start(t, testWorker(client))
+	select {
+	case err := <-done:
+		if err != ErrSuperseded {
+			t.Fatalf("old worker returned %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("old worker tried to reclaim the session")
+	}
+	waitJob(t, ctl, 1, v1.JobPhase_JOB_PHASE_SUCCEEDED)
+	view, err := ctl.Job(ctx, id(1))
+	must(t, err)
+	if view.Summary.LastAttempt != 2 || view.Summary.Failures != 0 {
+		t.Fatalf("expected one takeover, got %d attempts, %d failures", view.Summary.LastAttempt, view.Summary.Failures)
+	}
+}

@@ -43,7 +43,10 @@ pub use worker::{ExecutionContext, GovernorClient, Handler, Outcome, RemoteWorke
 /// and handler ABI with `EmbeddedEngine` without pulling server crates into `takt-sdk`.
 #[doc(hidden)]
 pub mod bridge {
-    pub use crate::worker::{Frames, LocalBackend, WorkerConfig, WorkerInput, start_local};
+    pub use crate::worker::{
+        Frames, LocalBackend, WorkerConfig, WorkerConfig as LocalWorker, WorkerInput,
+        local_governor, start_local,
+    };
 }
 
 /// Stable classification of failures while opening or shutting down a local engine.
@@ -114,6 +117,15 @@ pub enum Error {
     /// Resource wait cause and suggested delay in milliseconds.
     #[error("resource deferred ({0:?}, {1} ms)")]
     Deferred(wire::ResourceWaitCause, u64),
+    /// A new session took this worker identity. Do not reconnect automatically.
+    #[error("worker session replaced")]
+    Superseded,
+    /// The peer violated the worker stream protocol.
+    #[error("invalid worker protocol transition")]
+    Protocol,
+    /// The drain budget expired. Reconcile any unacknowledged effects.
+    #[error("worker drain timed out, completion status unknown")]
+    DrainTimeout,
     /// The session closed before all attempts were acknowledged.
     #[error("worker stream interrupted")]
     Interrupted,
@@ -130,6 +142,23 @@ impl std::fmt::Debug for Error {
                 .field("epoch", epoch)
                 .finish_non_exhaustive(),
             _ => std::fmt::Display::fmt(self, f),
+        }
+    }
+}
+
+impl Error {
+    // An unmarked ALREADY_EXISTS can also be an EmitBatch conflict.
+    fn session_status(status: Status) -> Self {
+        if status.code() == tonic::Code::AlreadyExists
+            && status.metadata().get_bin("takt-superseded-bin").is_some()
+        {
+            Self::Superseded
+        } else if status.code() == tonic::Code::Unknown
+            && std::error::Error::source(&status).is_some()
+        {
+            Self::Interrupted
+        } else {
+            status.into()
         }
     }
 }

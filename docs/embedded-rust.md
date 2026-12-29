@@ -32,6 +32,12 @@ Use one owner per durable directory. Opening recovers storage before handlers re
 
 Stop producers first. Await `shutdown()` while the runtime is alive. It signals the local worker, awaits the task and closes the engine. Dropping the engine or cancelling its shutdown future aborts any remaining local worker task. Only a completed shutdown guarantees that the directory can be reopened immediately. Keep a stable directory across restarts. Use the job identity or monitor window as a deduplication key at external boundaries.
 
+The default shutdown waits for all handlers and their acknowledgements.
+Use `shutdown_with_timeout(Duration::from_secs(10))` to bound worker drain.
+Storage shutdown still waits for the writers. After `Error::DrainTimeout`,
+reopen and reconcile by job ID or monitor window. `worker_stopped()` can
+detect unexpected exit of the configured worker before shutdown.
+
 ## Local errors and recovery
 
 Startup and shutdown failures retain `Error::Local { kind, source }`. Match on
@@ -70,11 +76,12 @@ values 1 through 128. Check the deployment's actual shard count in its
 topology. The existing `put_policy_on(u32, ...)` validates this protocol range
 before issuing the request.
 
-In v0.1.1, replace direct access to `Outcome.0` with `kind()` for inspection or
-`into_kind()` to take ownership. Convert using `wire::Outcome::from(outcome)`
-and `Outcome::try_from(wire_value)`. Missing variants return `Error::Invalid`.
-The hidden bridge is internal to the version-matched `takt` and `takt-sdk`
-pair. Implement the public `Handler` trait for applications.
+Use `Outcome::kind()` to inspect a result or `into_kind()` to take ownership.
+`Outcome::try_from(wire_value)` rejects a missing variant with `Error::Invalid`.
+The original `Outcome.0` field remains accessible to 0.1 clients. Clearing
+its variant causes a permanent failure for that attempt at conversion time.
+The old embedded facade can still link against the new SDK. Prefer the
+public `Handler` trait over direct use of the internal bridge.
 
 Keep the key used in the submitted specification. An explicit empty key requests hashing by ID. The three single-shard helpers return `Error::RoutingRequired` on a known multi-shard topology. Use the same deployment's configured seed URLs for redirects. Raw control and administration clients now expose an opaque `RpcChannel`. Use `RemoteClient::with_endpoints` to supply TLS and authentication. Low-level consensus adapters must implement the asynchronous `ConsensusPort::commit` contract.
 
@@ -92,6 +99,28 @@ A handler waiting for capacity with `acquire_batch` can run longer while its
 stream remains responsive. A timeout leaves the result uncertain. Avoid
 replaying a grant request and reconcile unacknowledged work using its
 idempotency key.
+
+## Attempt lifecycle
+
+A registered worker holds one credit for each running handler, queued
+completion or completion awaiting acknowledgement. The SDK cancels
+`ExecutionContext::cancellation()` on normal acknowledgement as well as
+explicit cancellation and stream loss. Own child tasks within the handler
+and join them before returning if they perform work required for success.
+The token is a cooperative signal. Blocking code cannot be forcibly stopped.
+
+A replacement server notification ends the old worker with `Error::Superseded`.
+An invalid acknowledgement or mismatched shard ends the session with
+`Error::Protocol`. Keep IDs unique whenever instances can overlap across a
+partition. A lost connection can also lose the replacement notification.
+A healthy peer can withhold the final acknowledgement indefinitely. Use
+`run_with_drain_timeout(stop, budget)` when the application needs a bound.
+
+An unwinding handler panic is reported as a retryable attempt. The host
+owns panic hooks, and `panic = "abort"` still terminates the process.
+A completion exceeding 512 KiB including its envelope becomes a permanent
+failure. Failure reasons exceeding 256 bytes are replaced with a fixed
+description. These local validation failures do not interrupt other leases.
 
 ## Diagnostics
 

@@ -13,7 +13,7 @@ import pytest
 import takt
 from takt.v1 import takt_pb2 as v1
 from takt.v1 import takt_pb2_grpc as rpc
-from takt.worker import _Session
+from takt.worker import _Session, _session_error
 
 
 class Stream:
@@ -59,7 +59,11 @@ class Stream:
             self.connected.set()
             await self.accept.wait()
             self.inbound.put_nowait(
-                v1.EngineFrame(registered=v1.EngineRegistered(heartbeat_interval_ms=self.interval))
+                v1.EngineFrame(
+                    registered=v1.EngineRegistered(
+                        shard_id=frame.register.shard_id, heartbeat_interval_ms=self.interval
+                    )
+                )
             )
             return
         self.writing.set()
@@ -86,7 +90,9 @@ class Stream:
 
 
 def dispatch(lease: int) -> v1.EngineDispatch:
-    return v1.EngineDispatch(kind="work", lease_id=lease, fencing_token=v1.FencingToken(term=lease))
+    return v1.EngineDispatch(
+        kind="work", lease_id=lease, fencing_token=v1.FencingToken(shard_id=1, term=lease)
+    )
 
 
 async def success(_: takt.Invocation) -> takt.Outcome:
@@ -98,6 +104,9 @@ async def running(
     monkeypatch: pytest.MonkeyPatch,
     stream: Stream,
     handler: takt.Handler = success,
+    *,
+    credits: int = 66,
+    drain_timeout: float | None = None,
     **hooks: Any,
 ) -> AsyncIterator[tuple[asyncio.Event, asyncio.Task[None]]]:
     monkeypatch.setattr(rpc.WorkerServiceStub, "__init__", lambda self, ch: None)
@@ -109,11 +118,11 @@ async def running(
             client=client,
             worker_id="session",
             handlers={"work": handler},
-            credits=66,
+            credits=credits,
             **hooks,
         )
         stop = asyncio.Event()
-        task = asyncio.create_task(worker.run(stop))
+        task = asyncio.create_task(worker.run(stop, drain_timeout=drain_timeout))
         try:
             await asyncio.wait_for(stream.connected.wait(), 1)
             yield stop, task
@@ -122,8 +131,23 @@ async def running(
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_cancel_before_first_handler_poll_still_returns_credit() -> None:
+async def test_cancel_before_first_handler_poll_still_returns_credit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen = False
+    sent: list[v1.WorkerFrame] = []
+
+    class Capture:
+        async def write(self, frame: v1.WorkerFrame) -> None:
+            sent.append(frame)
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr(rpc.WorkerServiceStub, "__init__", lambda self, ch: None)
+    monkeypatch.setattr(
+        rpc.WorkerServiceStub, "Session", lambda self, **kwargs: Capture(), raising=False
+    )
 
     async def handler(_: takt.Invocation) -> takt.Outcome:
         nonlocal seen
@@ -135,7 +159,9 @@ async def test_cancel_before_first_handler_poll_still_returns_credit() -> None:
         session = _Session(worker, v1.WorkerRegister(shard_id=1, max_credits=1))
         try:
             session._receive(
-                v1.EngineFrame(registered=v1.EngineRegistered(heartbeat_interval_ms=1000))
+                v1.EngineFrame(
+                    registered=v1.EngineRegistered(shard_id=1, heartbeat_interval_ms=1000)
+                )
             )
             session._wake.clear()  # consume the registration notification
             session._receive(v1.EngineFrame(dispatch=dispatch(1)))
@@ -143,11 +169,17 @@ async def test_cancel_before_first_handler_poll_still_returns_credit() -> None:
             await asyncio.wait_for(session._wake.wait(), 1)
             assert not seen
             assert list(session._ready) == [1]
-            complete = session._complete(session._ready.popleft()).complete
+            ack = v1.EngineFrame(complete_ack=v1.EngineCompleteAck(lease_id=1))
+            with pytest.raises(takt.WorkerProtocolError):
+                session._receive(ack)
+            await session._send_completion(session._ready.popleft())
+            complete = sent[0].complete
             assert complete.credit_replenish == 1
             assert complete.outcome.WhichOneof("kind") == "retryable"
-            session._receive(v1.EngineFrame(complete_ack=v1.EngineCompleteAck(lease_id=1)))
+            session._receive(ack)
             assert not session._active
+            with pytest.raises(takt.WorkerProtocolError):
+                session._receive(ack)
         finally:
             session._stream.cancel()
 
@@ -283,7 +315,8 @@ async def test_stop_during_seed_discovery_joins_pending_call(
 ) -> None:
     querying, joined, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def refresh() -> None:
+    async def refresh(*, worker: bool) -> None:
+        assert worker
         querying.set()
         try:
             await asyncio.Future()
@@ -309,7 +342,8 @@ async def test_route_move_retires_pending_registration_and_reuses_id(
     streams = [Stream(), Stream()]
     streams[0].accept.clear()
 
-    async def refresh() -> None:
+    async def refresh(*, worker: bool) -> None:
+        assert worker
         pass
 
     async def watch(stop: asyncio.Event) -> None:
@@ -394,3 +428,123 @@ async def test_external_cancellation_joins_live_handler(monkeypatch: pytest.Monk
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
         assert joined.is_set() and stream.closed and not stream.completions
+
+
+@pytest.mark.parametrize("mismatch", ["registration", "token", "heartbeat"])
+async def test_reject_wrong_shard_or_invalid_heartbeat_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, mismatch: str
+) -> None:
+    stream = Stream()
+    entered = False
+
+    async def handler(_: takt.Invocation) -> takt.Outcome:
+        nonlocal entered
+        entered = True
+        return takt.Outcome.completed()
+
+    stream.inbound.put_nowait(
+        v1.EngineFrame(
+            registered=v1.EngineRegistered(
+                shard_id=2 if mismatch == "registration" else 1,
+                heartbeat_interval_ms=0 if mismatch == "heartbeat" else 1000,
+            )
+        )
+    )
+    bad = dispatch(1)
+    if mismatch == "token":
+        bad.fencing_token.shard_id = 2
+    stream.inbound.put_nowait(v1.EngineFrame(dispatch=bad))
+    async with running(monkeypatch, stream, handler) as (_, task):
+        with pytest.raises(takt.WorkerProtocolError):
+            await asyncio.wait_for(task, 1)
+    assert stream.closed and not entered
+
+
+async def test_early_ack_cannot_free_a_running_credit(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = Stream()
+    started, joined = asyncio.Event(), asyncio.Event()
+    entries: list[int] = []
+
+    async def handler(inv: takt.Invocation) -> takt.Outcome:
+        entries.append(inv.lease_id)
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            joined.set()
+        return takt.Outcome.completed()
+
+    async with running(monkeypatch, stream, handler, credits=1) as (_, task):
+        stream.dispatch(1)
+        await asyncio.wait_for(started.wait(), 1)
+        stream.inbound.put_nowait(v1.EngineFrame(complete_ack=v1.EngineCompleteAck(lease_id=1)))
+        stream.dispatch(2)
+        with pytest.raises(takt.WorkerProtocolError, match="acknowledgement"):
+            await asyncio.wait_for(task, 1)
+    assert entries == [1] and joined.is_set() and stream.closed
+
+
+async def test_drain_budget_expires_waiting_for_ack(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = Stream()
+    stream.ack.clear()
+    async with running(monkeypatch, stream, drain_timeout=0.05) as (stop, task):
+        stream.dispatch(1)
+        await asyncio.wait_for(stream.handled.wait(), 1)
+        stop.set()
+        with pytest.raises(takt.DrainTimeoutError, match="unknown"):
+            await asyncio.wait_for(task, 1)
+    assert stream.completions == [1] and stream.closed
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_completion_limit_counts_the_entire_frame(offset: int) -> None:
+    from takt.routes import MAX_WORKER_FRAME_BYTES
+    from takt.worker import _completion_frame
+
+    token = v1.FencingToken(shard_id=1, term=7, log_index=9, attempt=1)
+    limit = MAX_WORKER_FRAME_BYTES
+    sample = v1.WorkerFrame(
+        complete=v1.WorkerComplete(
+            lease_id=1,
+            fencing_token=token,
+            outcome=takt.Outcome.yield_(1, bytes(limit)).proto,
+            credit_replenish=1,
+        )
+    )
+    envelope = sample.ByteSize() - limit
+    original = takt.Outcome.yield_(1, bytes(limit + offset - envelope))
+    sample.complete.outcome.CopyFrom(original.proto)
+    assert sample.ByteSize() == limit + offset
+    frame = _completion_frame(1, token, original)
+    assert frame.ByteSize() <= limit and frame.complete.fencing_token == token
+    assert frame.complete.credit_replenish == 1 and frame.complete.lease_id == 1
+    if offset > 0:
+        assert frame.complete.outcome == takt.Outcome.failed("completion exceeds frame limit").proto
+    else:
+        assert frame == sample
+
+
+@pytest.mark.parametrize("retry", [True, False])
+@pytest.mark.parametrize("reason", ["x" * 256, "界" * 86])
+def test_failure_reason_limit_preserves_retry_semantics(retry: bool, reason: str) -> None:
+    from takt.worker import _completion_frame
+
+    outcome = (
+        takt.Outcome.from_proto(
+            v1.Outcome(retryable=v1.OutcomeRetryable(until_ms=7, reason=reason))
+        )
+        if retry
+        else takt.Outcome.failed(reason)
+    )
+    expected = reason if len(reason.encode()) <= 256 else "failure reason exceeds limit"
+    result = _completion_frame(1, dispatch(1).fencing_token, outcome).complete.outcome
+    if retry:
+        assert result.retryable.until_ms == 7 and result.retryable.reason == expected
+    else:
+        assert result.permanent_failure.reason == expected
+
+def test_unmarked_session_conflict_is_not_replacement() -> None:
+    err = grpc.aio.AioRpcError(
+        grpc.StatusCode.ALREADY_EXISTS, grpc.aio.Metadata(), grpc.aio.Metadata()
+    )
+    assert isinstance(_session_error(err), takt.ConflictError)

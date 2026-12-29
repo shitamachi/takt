@@ -8,6 +8,8 @@ use wire::{
     worker_service_server::{WorkerService, WorkerServiceServer},
 };
 
+mod leases;
+
 const LIMIT: Duration = Duration::from_secs(4);
 type Rpc<T> = std::result::Result<Response<T>, Status>;
 
@@ -49,11 +51,7 @@ impl Peer {
                     assert_eq!(done.credit_replenish, 1);
                     assert!(matches!(done.outcome.unwrap().kind, Some(K::Completed(_))));
                     expect_completion = false;
-                    self.send(frame(E::CompleteAck(wire::EngineCompleteAck {
-                        lease_id: done.lease_id,
-                        position: None,
-                    })))
-                    .await;
+                    self.send(ack(done.lease_id)).await;
                 }
                 W::Drain(_) => {
                     assert!(expect_drain);
@@ -67,9 +65,16 @@ impl Peer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Acquire(wire::AcquireWaitMode),
+    Release,
+    Report,
+}
+
 struct Stub {
     peers: mpsc::Sender<Peer>,
-    acquisitions: mpsc::Sender<wire::AcquireWaitMode>,
+    calls: mpsc::UnboundedSender<Call>,
 }
 
 #[tonic::async_trait]
@@ -102,16 +107,17 @@ impl GovernorService for Stub {
         &self,
         req: Request<wire::AcquireBatchRequest>,
     ) -> Rpc<wire::AcquireBatchResponse> {
-        self.acquisitions
-            .send(req.into_inner().wait_mode())
-            .await
+        self.calls
+            .send(Call::Acquire(req.into_inner().wait_mode()))
             .unwrap();
         std::future::pending().await
     }
     async fn release_resource(&self, _: Request<wire::ReleaseResourceRequest>) -> Rpc<wire::Empty> {
+        self.calls.send(Call::Release).unwrap();
         std::future::pending().await
     }
     async fn report_call(&self, _: Request<wire::ReportCallRequest>) -> Rpc<wire::Empty> {
+        self.calls.send(Call::Report).unwrap();
         std::future::pending().await
     }
     async fn get_pool_policies(
@@ -128,7 +134,7 @@ impl GovernorService for Stub {
 struct Service {
     endpoint: String,
     peers: mpsc::Receiver<Peer>,
-    acquisitions: mpsc::Receiver<wire::AcquireWaitMode>,
+    calls: mpsc::UnboundedReceiver<Call>,
     _server: tokio::task::JoinSet<()>,
 }
 
@@ -137,10 +143,10 @@ impl Service {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (peer_tx, peers) = mpsc::channel(8);
-        let (acquire_tx, acquisitions) = mpsc::channel(8);
+        let (call_tx, calls) = mpsc::unbounded_channel();
         let stub = Arc::new(Stub {
             peers: peer_tx,
-            acquisitions: acquire_tx,
+            calls: call_tx,
         });
         let mut server = tokio::task::JoinSet::new();
         server.spawn(async move {
@@ -154,7 +160,7 @@ impl Service {
         Self {
             endpoint,
             peers,
-            acquisitions,
+            calls,
             _server: server,
         }
     }
@@ -277,10 +283,10 @@ async fn cancellation_interrupts_both_acquire_modes_while_session_is_healthy() {
             let (peer, stop, task) = service.connect(worker).await;
             peer.register(500).await;
             peer.send(dispatch()).await;
-            assert_eq!(service.acquisitions.recv().await, Some(mode));
+            assert_eq!(service.calls.recv().await, Some(Call::Acquire(mode)));
             peer.send(cancel()).await;
             peer.finish(&stop, task, true).await;
-            assert!(service.acquisitions.try_recv().is_err());
+            assert!(service.calls.try_recv().is_err());
         }
     })
     .await
@@ -314,11 +320,18 @@ async fn stalled_immediate_resource_calls_timeout_without_replay() {
         for op in [acquire.map(drop), report, release] {
             assert!(matches!(op, Err(Error::Rpc(tonic::Code::DeadlineExceeded))));
         }
-        assert_eq!(
-            service.acquisitions.try_recv().unwrap(),
-            wire::AcquireWaitMode::NonBlocking
-        );
-        assert!(service.acquisitions.try_recv().is_err());
+        let mut observed = Vec::new();
+        while let Ok(call) = service.calls.try_recv() {
+            observed.push(call);
+        }
+        assert_eq!(observed.len(), 3);
+        for call in [
+            Call::Acquire(wire::AcquireWaitMode::NonBlocking),
+            Call::Report,
+            Call::Release,
+        ] {
+            assert!(observed.contains(&call), "missing {call:?} in {observed:?}");
+        }
     })
     .await
     .unwrap();

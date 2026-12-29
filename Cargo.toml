@@ -27,7 +27,7 @@ thiserror = "2"
 proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread","macros","time","sync","net","io-util","fs","signal","test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
 prost = "0.14"
 tempfile = "3"
@@ -46,6 +46,5 @@ takt-core = {path="crates/takt-core"}
 takt-storage = {path="crates/takt-storage"}
 openraft = { version = "=0.10.2", default-features=false, features=["serde","tokio-rt","type-alias"] }
 futures-util = "0.3"
-futures-executor = "0.3"
 arc-swap = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

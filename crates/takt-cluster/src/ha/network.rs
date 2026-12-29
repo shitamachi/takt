@@ -122,42 +122,29 @@ impl RaftNetworkV2<Types> for Peer {
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let shard = self.shard;
         let mut client = self.client()?;
-        let (tx, rx) = tokio::sync::mpsc::channel(3);
         let head = encode(&self.cid, shard, &(vote, s.meta, s.snapshot.meta))
             .map_err(|_| unreachable())?;
         let cid = self.cid.clone();
-        let mut file = tokio::fs::File::from_std(s.snapshot.file);
-        tokio::spawn(async move {
-            if tx.send(head).await.is_err() {
-                return;
+        use futures_util::{StreamExt, stream};
+        let file = tokio::fs::File::from_std(s.snapshot.file);
+        // HTTP/2 demand drives reads and dropping the RPC closes the file.
+        let chunks = stream::unfold((file, cid, 0), move |(mut file, cid, offset)| async move {
+            let mut chunk = vec![0; 256 << 10];
+            let n = file.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
             }
-            let mut offset = 0;
-            loop {
-                let mut chunk = vec![0; 256 << 10];
-                let Ok(n) = file.read(&mut chunk).await else {
-                    break;
-                };
-                if n == 0 {
-                    break;
-                }
-                chunk.truncate(n);
-                if tx
-                    .send(Frame {
-                        cluster_id: cid.clone(),
-                        shard_id: shard,
-                        chunk,
-                        offset,
-                        ..Default::default()
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                offset += n as u64;
-            }
+            chunk.truncate(n);
+            let frame = Frame {
+                cluster_id: cid.clone(),
+                shard_id: shard,
+                chunk,
+                offset,
+                ..Default::default()
+            };
+            Some((frame, (file, cid, offset + n as u64)))
         });
-        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let stream = stream::iter([head]).chain(chunks);
         tokio::select! {
             e=cancel=>Err(e.into()),
             r=tokio::time::timeout(option.hard_ttl(),client.install_snapshot(stream))=>{

@@ -69,7 +69,18 @@ impl ConsensusPort for Node {
     fn state(&self) -> &ShardState {
         &self.s
     }
-    fn commit(&mut self, d: CommittedDelta) -> takt_cluster::Result<takt_proto::v1::LogPosition> {
+    async fn commit(
+        &mut self,
+        d: CommittedDelta,
+    ) -> takt_cluster::Result<takt_proto::v1::LogPosition> {
+        self.persist(d)
+    }
+}
+
+impl Node {
+    // This simulator advances virtual time explicitly. A simulated disk
+    // barrier must not let Tokio auto-advance to the next lease deadline.
+    fn persist(&mut self, d: CommittedDelta) -> takt_cluster::Result<takt_proto::v1::LogPosition> {
         let delta = Arc::new(d);
         self.store
             .as_ref()
@@ -115,7 +126,7 @@ impl Node {
                 )
             });
         }
-        self.commit(tx.into_delta_batch()).unwrap();
+        self.persist(tx.into_delta_batch()).unwrap();
         self.check();
         last
     }
@@ -357,7 +368,7 @@ async fn scenario(seed: u64, coverage: &mut random::Coverage) {
         1 => n.disk.enospc_after(rng.random_range(1..25)),
         _ => n.disk.fail_next_sync(),
     }
-    assert!(n.commit(tx.into_delta_batch()).is_err());
+    assert!(n.commit(tx.into_delta_batch()).await.is_err());
     n.crash();
     n.stage([Command::RecoverInFlight {
         entity: j,

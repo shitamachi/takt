@@ -98,12 +98,12 @@ async fn multi_scrape_has_ordered_unique_headers_and_node_ingress() {
             if id > 0 {
                 p.rpc("control", "get_job", Instant::now(), None)
             }
-            p.publish();
             p
         })
         .collect();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let p = Probes::aggregate(|| true, &gov, groups, stop.clone());
+    let scope = crate::scope::Scope::default();
+    let (_membership, changes) = tokio::sync::watch::channel(0);
+    let p = Probes::aggregate(|| true, &gov, groups, &scope, changes);
     p.rpc("worker", "session", Instant::now(), None);
     p.rpc(
         "governor",
@@ -112,25 +112,14 @@ async fn multi_scrape_has_ordered_unique_headers_and_node_ingress() {
         Some(&tonic::Status::invalid_argument("denied")),
     );
     p.acquire("slots", Duration::from_millis(3), false);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while p
-            .0
-            .cache
-            .load()
-            .as_ref()
-            .is_none_or(|s| !s.contains("service=\"worker\""))
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await
-        }
-    })
-    .await
-    .unwrap();
+    tokio::task::yield_now().await;
+    assert!(p.0.cache.load().is_none());
     let response = p
         .http()
         .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    stop.cancel();
+    scope.shutdown().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let text = String::from_utf8(
         to_bytes(response.into_body(), 1 << 20)

@@ -82,6 +82,7 @@ struct Journal<D: WalIo> {
     limit: u64,
     slots: BTreeMap<u64, Slot>,
     segments: BTreeMap<u64, u64>,
+    active: Option<D::File>,
 }
 impl<D: WalIo> Journal<D> {
     fn open(
@@ -160,6 +161,7 @@ impl<D: WalIo> Journal<D> {
             limit,
             slots: BTreeMap::new(),
             segments: BTreeMap::new(),
+            active: None,
         };
         j.recover()?;
         Ok(j)
@@ -276,7 +278,7 @@ impl<D: WalIo> Journal<D> {
         Ok(())
     }
     fn append(&mut self, entries: Vec<Entry>) -> io::Result<()> {
-        let mut active: Option<D::File> = None;
+        let mut active = self.active.take();
         let mut written = 0;
         let mut count = 0;
         for e in entries {
@@ -291,7 +293,9 @@ impl<D: WalIo> Journal<D> {
                     (first, len)
                 }
                 _ => {
-                    if let Some(mut f) = active.take() {
+                    if let Some(mut f) = active.take()
+                        && count > 0
+                    {
                         self.flush(&mut f, written, count)?;
                         count = 0;
                         written = 0;
@@ -326,8 +330,11 @@ impl<D: WalIo> Journal<D> {
                 },
             );
         }
-        if let Some(mut f) = active {
-            self.flush(&mut f, written, count)?;
+        if let Some(mut file) = active {
+            if count > 0 {
+                self.flush(&mut file, written, count)?;
+            }
+            self.active = Some(file);
         }
         Ok(())
     }
@@ -346,6 +353,13 @@ impl<D: WalIo> Journal<D> {
         Ok(e)
     }
     fn remove(&mut self, first: u64) -> io::Result<()> {
+        if self
+            .segments
+            .last_key_value()
+            .is_some_and(|(&id, _)| id == first)
+        {
+            self.active = None;
+        }
         self.disk.remove(&self.path(first))?;
         self.disk.sync_dir(&self.dir.join("wal"))?;
         self.used -= self.segments.remove(&first).ok_or_else(bad)?;
@@ -353,6 +367,7 @@ impl<D: WalIo> Journal<D> {
         Ok(())
     }
     fn truncate(&mut self, keep: Option<Id>) -> io::Result<()> {
+        self.active = None;
         let from = keep.map_or(0, |l| l.index.saturating_add(1));
         if self.hard.committed.is_some_and(|v| v.index >= from) {
             return Err(bad());
@@ -404,9 +419,80 @@ fn valid(b: &[u8]) -> Option<(usize, &[u8])> {
     let body = b.get(24..24 + size)?;
     (crc32c::crc32c(body) == wal::u32_at(b, 20).ok()?).then_some((24 + size, body))
 }
-type Task<D> = Box<dyn FnOnce(&mut Journal<D>) -> bool + Send>;
-#[derive(Clone)]
-pub struct TaktLogStore<D: WalIo>(mpsc::Sender<Task<D>>);
+
+// Dropping any queued callback (including a send to a failed writer) must
+// notify Raft. A failed sync cannot be acknowledged as durable.
+struct PendingFlush(Option<IOFlushed<Types>>);
+
+impl Drop for PendingFlush {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback.io_completed(Err(io::Error::other("WAL unavailable")));
+        }
+    }
+}
+
+type Barrier<D> = Box<dyn FnOnce(&mut Journal<D>) -> io::Result<()> + Send>;
+
+enum Request<D: WalIo> {
+    Append(Vec<Entry>, PendingFlush),
+    Barrier(Barrier<D>),
+}
+
+impl<D: WalIo> Journal<D> {
+    fn run(mut self, rx: mpsc::Receiver<Request<D>>) -> io::Result<()> {
+        let mut callbacks = Vec::new();
+        while let Ok(request) = rx.recv() {
+            let (mut entries, first) = match request {
+                Request::Barrier(call) => {
+                    call(&mut self)?;
+                    continue;
+                }
+                Request::Append(entries, first) => (entries, first),
+            };
+            callbacks.push(first);
+            let mut barrier = None;
+            while entries.len() < 128 && callbacks.len() < 64 {
+                match rx.try_recv() {
+                    Ok(Request::Append(more, callback)) => {
+                        entries.extend(more);
+                        callbacks.push(callback);
+                    }
+                    Ok(Request::Barrier(call)) => {
+                        barrier = Some(call);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            self.append(entries)?;
+            for mut pending in callbacks.drain(..) {
+                if let Some(callback) = pending.0.take() {
+                    callback.io_completed(Ok(()));
+                }
+            }
+            if let Some(call) = barrier {
+                call(&mut self)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct TaktLogStore<D: WalIo> {
+    tx: mpsc::Sender<Request<D>>,
+    worker: Option<IoThread>,
+}
+
+impl<D: WalIo> Clone for TaktLogStore<D> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            worker: None,
+        }
+    }
+}
+
 impl<D: WalIo> TaktLogStore<D> {
     pub fn open(d: D, root: &Path, identity: &[u8], segment_bytes: u64) -> io::Result<Self> {
         Self::open_with_observer(d, root, identity, segment_bytes, None)
@@ -432,30 +518,34 @@ impl<D: WalIo> TaktLogStore<D> {
         let mut journal = Journal::open(d, root, identity, segment_bytes, shard, commits)?;
         journal.observer = observer;
         journal.report_usage();
-        let (tx, rx) = mpsc::channel::<Task<D>>();
-        std::thread::Builder::new()
-            .name("takt-raft-wal".into())
-            .spawn(move || {
-                for task in rx {
-                    if !task(&mut journal) {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self(tx))
+        let (tx, rx) = mpsc::channel();
+        let worker = IoThread::spawn("takt-raft-wal", move || journal.run(rx))?;
+        Ok(Self {
+            tx,
+            worker: Some(worker),
+        })
     }
+
+    /// Take before passing the store to OpenRaft. Reader clones have no thread.
+    pub fn take_worker(&mut self) -> Option<IoThread> {
+        self.worker.take()
+    }
+
     async fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Journal<D>) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let (tx, rx) = oneshot::channel();
-        self.0
-            .send(Box::new(move |j| {
+        self.tx
+            .send(Request::Barrier(Box::new(move |j| {
                 let result = f(j);
-                let ok = result.is_ok();
+                let status = result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|e| io::Error::from(e.kind()));
                 let _ = tx.send(result);
-                ok
-            }))
+                status
+            })))
             .map_err(|_| bad())?;
         rx.await.map_err(|_| bad())?
     }
@@ -519,9 +609,9 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
         I::IntoIter: Send,
     {
         let entries = entries.into_iter().collect();
-        self.call(move |j| j.append(entries)).await?;
-        callback.io_completed(Ok(()));
-        Ok(())
+        self.tx
+            .send(Request::Append(entries, PendingFlush(Some(callback))))
+            .map_err(|_| bad())
     }
     async fn truncate_after(&mut self, last: Option<Id>) -> io::Result<()> {
         self.call(move |j| j.truncate(last)).await
@@ -597,5 +687,34 @@ mod tests {
         let img = d.durable_image();
         img.flip(&j.dir.join("shard.meta"), 0).unwrap();
         assert!(open(img).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_sync_fails_the_entire_queued_group() {
+        use openraft::type_config::TypeConfigExt;
+        let disk = SimDisk::default();
+        let mut journal = open(disk.clone()).unwrap();
+        journal.append(vec![entry(0, 1)]).unwrap();
+        disk.fail_next_sync();
+        let (tx, rx) = mpsc::channel();
+        let mut replies = Vec::new();
+        for index in 1..=3 {
+            let (done, reply) = Types::oneshot();
+            replies.push(reply);
+            let callback = PendingFlush(Some(IOFlushed::signal(done)));
+            assert!(
+                tx.send(Request::Append(vec![entry(index, 1)], callback))
+                    .is_ok()
+            );
+        }
+        drop(tx);
+        assert!(journal.run(rx).is_err());
+        for reply in replies {
+            assert!(reply.await.unwrap().is_err());
+        }
+        assert_eq!(
+            open(disk.durable_image()).unwrap().last(),
+            Some(entry(0, 1).log_id)
+        );
     }
 }

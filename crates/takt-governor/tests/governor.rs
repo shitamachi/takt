@@ -170,3 +170,38 @@ async fn deadline_wakes_capacity_and_declared_release_is_guarded() {
     g.close(key(2));
     assert_eq!(g.usage()[1].used, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn one_slot_wakes_one_waiter_in_order() {
+    let gov = Governor::new([("p".into(), pool())].into()).unwrap();
+    add(&gov, 1);
+    gov.acquire_batch(key(1), &[call("p")], false)
+        .await
+        .unwrap();
+    let mut waiting = Vec::new();
+    for id in 2..=33 {
+        add(&gov, id);
+        let g = gov.clone();
+        waiting.push(tokio::spawn(async move {
+            g.acquire_batch(key(id), &[call("p")], true).await.unwrap();
+        }));
+        tokio::task::yield_now().await;
+    }
+    for (i, waiter) in waiting.into_iter().enumerate() {
+        let before = gov.evaluations();
+        gov.close(key(i as u64 + 1));
+        tokio::task::yield_now().await;
+        assert!(waiter.is_finished());
+        waiter.await.unwrap();
+        assert_eq!(gov.evaluations(), before + 1);
+    }
+}
+
+#[test]
+fn synchronous_deadlines_do_not_require_a_runtime() {
+    let gov = Governor::default();
+    gov.reserve(key(1), Instant::now() + Duration::from_millis(5), &[])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    add(&gov, 1);
+}

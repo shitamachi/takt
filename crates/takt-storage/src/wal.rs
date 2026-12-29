@@ -211,7 +211,23 @@ fn recover_segment<F: WalFile>(
     Ok((index, tail))
 }
 
-type Reply = mpsc::Sender<Result<()>>;
+enum Reply {
+    Blocking(mpsc::Sender<Result<()>>),
+    Async(tokio::sync::oneshot::Sender<Result<()>>),
+}
+
+impl Reply {
+    fn send(self, result: Result<()>) {
+        match self {
+            Self::Blocking(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
 struct Request {
     delta: Arc<CommittedDelta>,
     reply: Reply,
@@ -236,10 +252,22 @@ pub struct WalWriter {
 }
 impl WalWriter {
     pub fn submit(&self, delta: Arc<CommittedDelta>) -> Result<Ack> {
+        let (reply, rx) = mpsc::channel();
+        self.enqueue(delta, Reply::Blocking(reply))?;
+        Ok(Ack(rx))
+    }
+
+    /// Suspend until the WAL owner has synced the entire group.
+    pub async fn append(&self, delta: Arc<CommittedDelta>) -> Result<()> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.enqueue(delta, Reply::Async(reply))?;
+        rx.await.map_err(|_| Fenced)?
+    }
+
+    fn enqueue(&self, delta: Arc<CommittedDelta>, reply: Reply) -> Result<()> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Fenced);
         }
-        let (reply, rx) = mpsc::channel();
         self.sender
             .as_ref()
             .ok_or(Fenced)?
@@ -247,8 +275,7 @@ impl WalWriter {
             .map_err(|e| match e {
                 TrySendError::Full(_) => Busy,
                 TrySendError::Disconnected(_) => Fenced,
-            })?;
-        Ok(Ack(rx))
+            })
     }
 }
 impl Drop for WalWriter {
@@ -344,12 +371,12 @@ impl<D: WalIo> Worker<D> {
             let rollover = self.len + size > cfg.segment_bytes;
             if let Err(e) = result {
                 self.buffer.truncate(end);
-                let _ = r.reply.send(Err(e));
+                r.reply.send(Err(e));
                 break;
             }
             if size - end as u64 + 32 > cfg.segment_bytes {
                 self.buffer.truncate(end);
-                let _ = r.reply.send(Err(TooLarge));
+                r.reply.send(Err(TooLarge));
                 break;
             }
             if end != 0 && (size > GROUP as u64 || rollover) {
@@ -365,7 +392,7 @@ impl<D: WalIo> Worker<D> {
                 || d.admits() && projected > cfg.max_wal_bytes - cfg.max_wal_bytes / 4
             {
                 self.buffer.truncate(end);
-                let _ = r.reply.send(Err(StoragePressure));
+                r.reply.send(Err(StoragePressure));
                 break;
             }
             self.term = d.term();
@@ -399,7 +426,7 @@ impl<D: WalIo> Worker<D> {
         self.s.durable.store(self.index - 1, Ordering::Release);
         self.buffer.drain(..end);
         for reply in replies {
-            let _ = reply.send(Ok(()));
+            reply.send(Ok(()));
         }
         Ok(())
     }
@@ -439,7 +466,11 @@ mod tests {
             let delta = Arc::new(overlay.into_delta_batch());
             source.apply_batch(&delta);
             let (reply, result) = mpsc::channel();
-            tx.send(Request { delta, reply }).map_err(|_| Busy)?;
+            tx.send(Request {
+                delta,
+                reply: Reply::Blocking(reply),
+            })
+            .map_err(|_| Busy)?;
             receipts.push(Ack(result));
         }
         let before = disk.sync_count();
@@ -491,7 +522,11 @@ mod tests {
             }
             source.apply_batch(&delta);
             let (reply, result) = mpsc::channel();
-            tx.send(Request { delta, reply }).map_err(|_| Busy)?;
+            tx.send(Request {
+                delta,
+                reply: Reply::Blocking(reply),
+            })
+            .map_err(|_| Busy)?;
             replies.push(Ack(result));
         }
         let syncs = disk.sync_count();

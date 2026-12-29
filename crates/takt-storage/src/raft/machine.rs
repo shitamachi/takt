@@ -10,6 +10,7 @@ use openraft::{
     storage::{EntryResponder, RaftStateMachine},
 };
 use sha2::Digest;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs::File,
@@ -17,7 +18,7 @@ use std::{
 };
 use takt_core::{BudgetConfig, CutHeader, ShardId, ShardState};
 use tempfile::{NamedTempFile, TempPath};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 pub type Checks = (u64, [u8; 32], [u8; 32]);
 // OpenRaft 0.10 has no SnapshotMeta.snapshot_id. Carry our build
@@ -169,7 +170,7 @@ impl Files {
         meta: Meta,
         image: ImageMeta,
     ) -> io::Result<Snap> {
-        let _guard = self.publication.blocking_lock();
+        let _guard = self.publication.lock().map_err(|_| bad())?;
         if let Some(current) = self.current()?
             && current.meta.last_log_id > meta.last_log_id
         {
@@ -451,7 +452,7 @@ impl RaftStateMachine<Types> for TaktStateMachine {
     async fn get_current_snapshot(&mut self) -> io::Result<Option<Snap>> {
         let files = self.files.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = files.publication.blocking_lock();
+            let _guard = files.publication.lock().map_err(|_| bad())?;
             files.current()
         })
         .await?

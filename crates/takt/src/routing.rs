@@ -19,6 +19,7 @@ struct Routes {
     seeds: Vec<(String, Connection)>,
     table: Mutex<Table>,
     fallback: Connection,
+    changes: tokio::sync::watch::Sender<()>,
 }
 #[derive(Clone)]
 pub struct RemoteClient(Arc<Routes>, pub(crate) u32);
@@ -59,6 +60,7 @@ impl RemoteClient {
                 fallback: seeds.first().ok_or(Error::Invalid)?.1.clone(),
                 seeds,
                 table: Mutex::default(),
+                changes: tokio::sync::watch::channel(()).0,
             }),
             1,
         );
@@ -162,13 +164,15 @@ impl RemoteClient {
         if epoch < table.epoch {
             return false;
         }
-        table.leaders.insert(shard_id, id);
+        if table.leaders.insert(shard_id, id) != Some(id) {
+            self.0.changes.send_replace(());
+        }
         true
     }
-    fn learn(&self, t: wire::ClusterTopology) -> bool {
+    fn learn(&self, t: wire::ClusterTopology) {
         let mut table = self.table();
         if t.epoch < table.epoch {
-            return false;
+            return;
         }
         table.epoch = t.epoch;
         table.total = t.total_shards.clamp(1, 128);
@@ -184,11 +188,10 @@ impl RemoteClient {
                     .map(|i| (n.node_id, i))
             })
             .collect::<HashMap<_, _>>();
-        let mut accepted = false;
+        let mut changed = false;
         for s in t.shards {
             if let Some(&i) = nodes.get(&s.leader_node_id) {
-                table.leaders.insert(s.shard_id, i);
-                accepted |= s.shard_id == self.1;
+                changed |= table.leaders.insert(s.shard_id, i) != Some(i);
             }
         }
         table.pools = t
@@ -196,7 +199,9 @@ impl RemoteClient {
             .into_iter()
             .filter_map(|(p, id)| nodes.get(&id).map(|&i| (p, i)))
             .collect();
-        accepted
+        if changed {
+            self.0.changes.send_replace(());
+        }
     }
     async fn refresh(&self) {
         let mut queries = tokio::task::JoinSet::new();
@@ -230,13 +235,21 @@ impl RemoteClient {
             }
         }
     }
-    // A false result disables this select branch for the rest of the
-    // session. Only an accepted route to another endpoint returns true.
-    pub(crate) async fn watch(&self, conn: Connection) -> bool {
+    /// A session takes both values before connecting so a concurrent
+    /// topology update cannot be lost between registration and the first read.
+    pub(crate) fn session_target(&self) -> (Connection, impl Future<Output = ()> + Send + '_) {
+        let mut changes = self.0.changes.subscribe();
         let index = self.selected();
-        let mut client = ClusterServiceClient::new(conn);
+        (self.channel(index), async move {
+            while self.selected() == index && changes.changed().await.is_ok() {}
+        })
+    }
+
+    // The worker supervisor polls this one stream for the entire session pool.
+    pub(crate) async fn watch(&self) {
         let mut attempt = 0u32;
         loop {
+            let mut client = ClusterServiceClient::new(self.current());
             let result = client
                 .watch_topology(wire::WatchTopologyRequest::default())
                 .await;
@@ -248,9 +261,7 @@ impl RemoteClient {
                         match stream.message().await {
                             Ok(Some(top)) => {
                                 attempt = 0;
-                                if self.learn(top) && self.selected() != index {
-                                    return true;
-                                }
+                                self.learn(top);
                             }
                             Ok(None) => break None,
                             Err(status) => break Some(status),
@@ -266,9 +277,9 @@ impl RemoteClient {
                         | tonic::Code::Unimplemented
                 )
             }) {
-                return false;
+                return;
             }
-            backoff(attempt).await;
+            self.retry(attempt).await;
             attempt = attempt.saturating_add(1);
         }
     }
@@ -528,5 +539,32 @@ mod tests {
             assert_eq!(attempts.get(), calls);
             assert_eq!(c.group(target).selected(), calls - 1);
         }
+    }
+
+    #[tokio::test]
+    async fn one_topology_update_only_interrupts_moved_sessions() {
+        let client = undiscovered().await;
+        let other = client.group(2);
+        let (_, stayed) = client.session_target();
+        let (_, moved) = other.session_target();
+        client.learn(wire::ClusterTopology {
+            epoch: 1,
+            total_shards: 2,
+            nodes: vec![wire::NodeInfo {
+                node_id: 2,
+                client_addr: SECOND.into(),
+                ..Default::default()
+            }],
+            shards: vec![wire::ShardRoute {
+                shard_id: 2,
+                leader_node_id: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(1), moved)
+            .await
+            .unwrap();
+        assert!(futures_util::FutureExt::now_or_never(stayed).is_none());
     }
 }

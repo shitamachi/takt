@@ -15,7 +15,6 @@ futures-util.workspace=true
 openraft.workspace = true
 serde.workspace = true
 postcard.workspace = true
-futures-executor.workspace = true
 arc-swap.workspace = true
 tokio-util.workspace = true
 sha2.workspace = true

@@ -220,7 +220,7 @@ fn restart(n: &mut Node, workers: &mut Vec<SimWorker>, rng: &mut StdRng, coverag
         let mut tx = TxOverlay::new(&n.s, n.term, n.clock.now()).unwrap();
         tx.stage(Command::InternClass(format!("cut-{}", n.ack)))
             .unwrap();
-        n.commit(tx.into_delta_batch()).unwrap();
+        n.persist(tx.into_delta_batch()).unwrap();
         // Release only the in-memory cursor so check() can hash the live state.
         // The encoder still owns the incomplete snapshot until power loss.
         n.s.abort_cut();
@@ -230,7 +230,7 @@ fn restart(n: &mut Node, workers: &mut Vec<SimWorker>, rng: &mut StdRng, coverag
         tx.stage(Command::InternClass(format!("lost-{}", n.ack)))
             .unwrap();
         n.disk.power_cut_after(1 + (n.ack % 24) as usize);
-        assert!(n.commit(tx.into_delta_batch()).is_err());
+        assert!(n.persist(tx.into_delta_batch()).is_err());
         coverage.torn_writes += 1;
     }
     let before = digest(&mut n.s);

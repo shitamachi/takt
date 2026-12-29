@@ -98,51 +98,55 @@ async fn replicate(n: usize) {
     wait(|| a.probes.readiness().is_success()).await;
     let start_time = Instant::now();
     for start in (0..n).step_by(60) {
-        a.call(move |a| {
-            a.port.transact(|tx| {
-                let work = Work {
-                    kind: KindId(0),
-                    class: ClassId(0),
-                    exec_spec: ExecutionSpecId(0),
-                    payload_version: 1,
-                    payload: Bytes::new(),
-                };
-                if start == 0 {
-                    tx.stage(Command::InternKind("test".into()))?;
-                    tx.stage(Command::InternExecution(ExecutionSpec {
-                        timeout_ms: 1000,
-                        max_failures: 1,
-                        retry_delay_ms: 0,
-                        retry_backoff: RetryBackoff::Fixed,
-                        resources: Default::default(),
-                    }))?;
-                    tx.stage(Command::PutPolicy(SchedulePolicy {
-                        name: "policy".into(),
-                        default_cadence_ms: NonZeroU64::MIN,
-                        rules: vec![],
-                    }))?;
-                }
-                for i in start..(start + 60).min(n) {
-                    let id = Uuid::from_u128(i as u128 + 1);
-                    let cmd = Command::UpsertMonitor {
-                        spec: MonitorSpec {
-                            id: MonitorId(id),
-                            work: work.clone(),
-                            enabled: true,
-                            cadence: Cadence::PolicyDriven {
-                                policy: PolicyId(0),
-                                healthy_class: ClassId(0),
-                                phase_seed: i as u32,
-                            },
-                            initial_due: Timestamp(i as u64),
-                            reset_first_window: None,
-                        },
-                        expected: Revision(0),
-                        mode: UpdateMode::ApplyWhenIdle,
-                    };
-                    tx.stage(cmd)?;
-                }
-                Ok(StageResult::Applied)
+        a.mutate(move |a| {
+            Box::pin(async move {
+                a.port
+                    .transact(|tx| {
+                        let work = Work {
+                            kind: KindId(0),
+                            class: ClassId(0),
+                            exec_spec: ExecutionSpecId(0),
+                            payload_version: 1,
+                            payload: Bytes::new(),
+                        };
+                        if start == 0 {
+                            tx.stage(Command::InternKind("test".into()))?;
+                            tx.stage(Command::InternExecution(ExecutionSpec {
+                                timeout_ms: 1000,
+                                max_failures: 1,
+                                retry_delay_ms: 0,
+                                retry_backoff: RetryBackoff::Fixed,
+                                resources: Default::default(),
+                            }))?;
+                            tx.stage(Command::PutPolicy(SchedulePolicy {
+                                name: "policy".into(),
+                                default_cadence_ms: NonZeroU64::MIN,
+                                rules: vec![],
+                            }))?;
+                        }
+                        for i in start..(start + 60).min(n) {
+                            let id = Uuid::from_u128(i as u128 + 1);
+                            let cmd = Command::UpsertMonitor {
+                                spec: MonitorSpec {
+                                    id: MonitorId(id),
+                                    work: work.clone(),
+                                    enabled: true,
+                                    cadence: Cadence::PolicyDriven {
+                                        policy: PolicyId(0),
+                                        healthy_class: ClassId(0),
+                                        phase_seed: i as u32,
+                                    },
+                                    initial_due: Timestamp(i as u64),
+                                    reset_first_window: None,
+                                },
+                                expected: Revision(0),
+                                mode: UpdateMode::ApplyWhenIdle,
+                            };
+                            tx.stage(cmd)?;
+                        }
+                        Ok(StageResult::Applied)
+                    })
+                    .await
             })
         })
         .await
@@ -242,9 +246,12 @@ async fn single_voter_restart_and_identity() {
     })
     .await;
     let first = e.cluster.as_ref().unwrap().term().unwrap();
-    e.call(|a| {
-        a.port
-            .transact(|tx| Ok(tx.stage(Command::InternKind("once".into()))?))
+    e.mutate(|a| {
+        Box::pin(async move {
+            a.port
+                .transact(|tx| Ok(tx.stage(Command::InternKind("once".into()))?))
+                .await
+        })
     })
     .await
     .unwrap();
@@ -252,12 +259,15 @@ async fn single_voter_restart_and_identity() {
     // outer actor loop. Every commit waits for a distinct apply message.
     tokio::time::timeout(
         Duration::from_secs(15),
-        e.call(|a| {
-            for i in 1..=160 {
-                a.port
-                    .transact(|tx| Ok(tx.stage(Command::InternKind(format!("burst-{i}")))?))?;
-            }
-            Ok(())
+        e.mutate(|a| {
+            Box::pin(async move {
+                for i in 1..=160 {
+                    a.port
+                        .transact(|tx| Ok(tx.stage(Command::InternKind(format!("burst-{i}")))?))
+                        .await?;
+                }
+                Ok(())
+            })
         }),
     )
     .await
@@ -550,51 +560,55 @@ async fn phase3_fixture() {
             for (batch, chunk) in rows.chunks(56).enumerate() {
                 let chunk = chunk.to_owned();
                 target = leader
-                    .call(move |a| {
-                        a.port.transact(|tx| {
-                            if batch == 0 {
-                                for kind in ["refresh", "inspect", "sync"] {
-                                    tx.stage(Command::InternKind(kind.into()))?;
-                                }
-                                tx.stage(Command::InternExecution(ExecutionSpec {
-                                    timeout_ms: 15000,
-                                    max_failures: 2,
-                                    retry_delay_ms: 0,
-                                    retry_backoff: RetryBackoff::Fixed,
-                                    resources: Default::default(),
-                                }))?;
-                                tx.stage(Command::PutPolicy(SchedulePolicy {
-                                    name: "periodic".into(),
-                                    default_cadence_ms: NonZeroU64::new(60000).unwrap(),
-                                    rules: vec![],
-                                }))?;
-                            }
-                            for id in chunk {
-                                tx.define(
-                                    MonitorSpec {
-                                        id: MonitorId(id),
-                                        enabled: true,
-                                        initial_due: now,
-                                        reset_first_window: None,
-                                        cadence: Cadence::PolicyDriven {
-                                            policy: PolicyId(0),
-                                            phase_seed: id.as_u128() as u32,
-                                            healthy_class: ClassId(0),
-                                        },
-                                        work: Work {
-                                            kind: KindId((id.as_u128() % 3) as u16),
-                                            class: ClassId(0),
-                                            exec_spec: ExecutionSpecId(0),
-                                            payload_version: 1,
-                                            payload: Bytes::from_static(b"private-body"),
-                                        },
-                                    },
-                                    Revision(0),
-                                    UpdateMode::ApplyWhenIdle,
-                                    String::new(),
-                                )?;
-                            }
-                            Ok(StageResult::Applied)
+                    .mutate(move |a| {
+                        Box::pin(async move {
+                            a.port
+                                .transact(|tx| {
+                                    if batch == 0 {
+                                        for kind in ["refresh", "inspect", "sync"] {
+                                            tx.stage(Command::InternKind(kind.into()))?;
+                                        }
+                                        tx.stage(Command::InternExecution(ExecutionSpec {
+                                            timeout_ms: 15000,
+                                            max_failures: 2,
+                                            retry_delay_ms: 0,
+                                            retry_backoff: RetryBackoff::Fixed,
+                                            resources: Default::default(),
+                                        }))?;
+                                        tx.stage(Command::PutPolicy(SchedulePolicy {
+                                            name: "periodic".into(),
+                                            default_cadence_ms: NonZeroU64::new(60000).unwrap(),
+                                            rules: vec![],
+                                        }))?;
+                                    }
+                                    for id in chunk {
+                                        tx.define(
+                                            MonitorSpec {
+                                                id: MonitorId(id),
+                                                enabled: true,
+                                                initial_due: now,
+                                                reset_first_window: None,
+                                                cadence: Cadence::PolicyDriven {
+                                                    policy: PolicyId(0),
+                                                    phase_seed: id.as_u128() as u32,
+                                                    healthy_class: ClassId(0),
+                                                },
+                                                work: Work {
+                                                    kind: KindId((id.as_u128() % 3) as u16),
+                                                    class: ClassId(0),
+                                                    exec_spec: ExecutionSpecId(0),
+                                                    payload_version: 1,
+                                                    payload: Bytes::from_static(b"private-body"),
+                                                },
+                                            },
+                                            Revision(0),
+                                            UpdateMode::ApplyWhenIdle,
+                                            String::new(),
+                                        )?;
+                                    }
+                                    Ok(StageResult::Applied)
+                                })
+                                .await
                         })
                     })
                     .await
@@ -622,4 +636,34 @@ async fn phase3_fixture() {
     for result in futures_util::future::join_all(nodes.iter().map(Engine::shutdown)).await {
         result.unwrap();
     }
+}
+
+#[tokio::test]
+async fn drop_and_partial_startup_release_listener_and_all_volume_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: root.path().into(),
+        ..Default::default()
+    };
+    let mut ha = configs().remove(0);
+    ha.total_shards = Some(2);
+    let blocked = root.path().join("shards/shard-00000002");
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, []).unwrap();
+    let open = || Engine::open_ha(cfg.clone(), ha.clone(), None);
+    assert!(open().await.is_err());
+    std::fs::remove_file(blocked).unwrap();
+    let engine = open().await.unwrap();
+    let tasks = engine.scope.tasks.clone();
+    let last = engine.clone();
+    drop(engine);
+    assert!(!last.scope.cancel.is_cancelled());
+    drop(last);
+    tasks.close();
+    tokio::time::timeout(Duration::from_secs(5), tasks.wait())
+        .await
+        .unwrap();
+    let restarted = open().await.unwrap();
+    restarted.shutdown().await.unwrap();
+    open().await.unwrap().shutdown().await.unwrap();
 }

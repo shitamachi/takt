@@ -18,7 +18,7 @@ use prometheus_client::{
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -56,7 +56,9 @@ struct Metrics {
     scope: Scope,
     ready: AtomicBool,
     joined: AtomicBool,
-    cache: arc_swap::ArcSwapOption<String>,
+    cache: arc_swap::ArcSwapOption<(Instant, String)>,
+    groups: OnceLock<Vec<Probes>>,
+    readiness_changed: OnceLock<Arc<tokio::sync::Notify>>,
     registry: Registry,
     gauges: HashMap<&'static str, Gauges>,
     gov: Governor,
@@ -221,6 +223,8 @@ impl Probes {
             ready: AtomicBool::new(false),
             joined: AtomicBool::new(!ha),
             cache: Default::default(),
+            groups: OnceLock::new(),
+            readiness_changed: OnceLock::new(),
             registry,
             gauges,
             gov: gov.clone(),
@@ -260,7 +264,15 @@ impl Probes {
         self.0.ready.load(Ordering::Acquire)
     }
     pub(crate) fn ready(&self, v: bool) {
-        self.0.ready.store(v, Ordering::Release);
+        self.update(&self.0.ready, v);
+    }
+
+    fn update(&self, flag: &AtomicBool, value: bool) {
+        if flag.swap(value, Ordering::AcqRel) != value
+            && let Some(signal) = self.0.readiness_changed.get()
+        {
+            signal.notify_one();
+        }
     }
     pub fn readiness(&self) -> StatusCode {
         if self.is_ready() && self.0.joined.load(Ordering::Acquire) {
@@ -279,26 +291,37 @@ impl Probes {
             .route(
                 "/metrics",
                 get(|State(p): State<Probes>| async move {
-                    (
+                    Ok::<_, StatusCode>((
                         [(
                             header::CONTENT_TYPE,
                             "application/openmetrics-text; version=1.0.0; charset=utf-8",
                         )],
-                        p.render(),
-                    )
+                        tokio::task::spawn_blocking(move || p.render())
+                            .await
+                            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+                    ))
                 }),
             )
             .with_state(self.clone())
     }
-    pub(crate) fn publish(&self) {
-        self.0.cache.store(Some(Arc::new(self.collect_metrics())));
-    }
+    /// Encode only on demand. A node scrape shares one short-lived merged
+    /// projection across collectors. Individual registries stay live.
     pub fn render(&self) -> String {
-        if let Some(c) = self.0.cache.load_full() {
-            return (*c).clone();
+        let Some(groups) = self.0.groups.get() else {
+            return self.collect_metrics();
+        };
+        if let Some(cache) = self.0.cache.load_full()
+            && cache.0.elapsed() < Duration::from_millis(250)
+        {
+            return cache.1.clone();
         }
-        self.collect_metrics()
+        let text = self.merged(groups);
+        self.0
+            .cache
+            .store(Some(Arc::new((Instant::now(), text.clone()))));
+        text
     }
+
     fn collect_metrics(&self) -> String {
         if !matches!(self.0.scope, Scope::Shard(_)) {
             if let Some(mem) = memory_stats::memory_stats() {
@@ -550,9 +573,9 @@ mod tests;
 
 impl Probes {
     pub(crate) fn raft(&self, m: &openraft::RaftMetrics<takt_storage::raft::Types>, installs: u64) {
-        self.0.joined.store(
+        self.update(
+            &self.0.joined,
             m.last_applied.is_some() && m.current_leader.is_some(),
-            Ordering::Release,
         );
         let role = match m.state {
             openraft::ServerState::Leader => "leader",
@@ -593,7 +616,7 @@ impl Probes {
 }
 
 impl Probes {
-    // Merge the encoded families off the scrape path. The node registry
+    // Merge the encoded families on the blocking pool. The node registry
     // owns ingress and pools. Each shard owns only its replica samples.
     fn merged(&self, groups: &[Probes]) -> String {
         #[derive(Default)]
@@ -646,22 +669,31 @@ impl Probes {
         eligible: impl Fn() -> bool + Send + 'static,
         gov: &Governor,
         groups: Vec<Probes>,
-        cancel: tokio_util::sync::CancellationToken,
+        scope: &crate::scope::Scope,
+        mut membership: tokio::sync::watch::Receiver<u64>,
     ) -> Self {
         let output = Self::registry(gov, true, Scope::Node);
-        let p = output.clone();
-        tokio::spawn(async move {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        for group in &groups {
+            let _ = group.0.readiness_changed.set(signal.clone());
+        }
+        let _ = output.0.groups.set(groups.clone());
+        let probes = output.clone();
+        let stop = scope.cancel.clone();
+        scope.tasks.spawn(async move {
             loop {
-                let text = p.merged(&groups);
-                p.0.cache.store(Some(Arc::new(text)));
-                p.0.joined.store(
-                    eligible() && groups.iter().all(|g| g.readiness().is_success()),
+                probes.0.joined.store(
+                    eligible() && groups.iter().all(|group| group.readiness().is_success()),
                     Ordering::Release,
                 );
-                p.ready(true);
-                tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(100))=>()}
+                probes.ready(true);
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = signal.notified() => {}
+                    changed = membership.changed() => if changed.is_err() { break; },
+                }
             }
-            p.ready(false)
+            probes.ready(false);
         });
         output
     }

@@ -165,7 +165,13 @@ impl RaftConsensus {
             if let Ok(frame) =
                 network::encode(&top.cluster_id, key.token.shard.0, &(key.id, key.token))
             {
-                self.handle.spawn(async move {
+                // Bound best-effort closes under disconnect storms. Expiry
+                // at the remote owner is authoritative if the queue is full.
+                let Ok(permit) = self.shared.releases.clone().try_acquire_owned() else {
+                    break;
+                };
+                self.shared.scope.background(async move {
+                    let _permit = permit;
                     let _ =
                         tokio::time::timeout(Duration::from_secs(1), peer.close_lease(frame)).await;
                 });
@@ -174,7 +180,7 @@ impl RaftConsensus {
     }
     // Release uses exactly the peers that received Reserve even after a
     // placement change. No state or topology borrow crosses the wait.
-    pub(crate) fn prepare(
+    pub(crate) async fn prepare(
         &mut self,
         state: &mut ShardState,
         key: LeaseKey,
@@ -203,39 +209,36 @@ impl RaftConsensus {
             });
         }
         self.reservations.insert(key, peers);
-        let result = self.handle.spawn(async move {
+        let result = async move {
             futures_util::future::join_all(jobs)
                 .await
                 .into_iter()
                 .all(|ok| ok)
-        });
-        wait_for_reservations(state, &mut self.rx, &self.shared.cancel, result)
+        };
+        wait_for_reservations(state, &mut self.rx, &self.shared.scope.cancel, result).await
             && self.shared.term() == Some(key.token.term)
             && crate::runtime::now().0 < deadline
     }
 }
 
-// The actor runs on a dedicated OS thread. As with commit, the outer
-// Tokio task cannot replenish its cooperative budget during this turn.
-fn wait_for_reservations(
+async fn wait_for_reservations(
     state: &mut ShardState,
     rx: &mut mpsc::UnboundedReceiver<MachineEvent>,
     cancel: &CancellationToken,
-    mut result: tokio::task::JoinHandle<bool>,
+    result: impl Future<Output = bool>,
 ) -> bool {
     let base = (state.term(), state.index());
-    futures_executor::block_on(tokio::task::unconstrained(async {
-        loop {
-            tokio::select! {
-                reply=&mut result=>return matches!(reply,Ok(true)) && (state.term(),state.index())==base,
-                _=cancel.cancelled()=>{result.abort();return false},
-                msg=rx.recv()=>match msg{
-                    Some(event)=>event.apply(state),
-                    None=>{result.abort();return false}
-                },
-            }
+    tokio::pin!(result);
+    loop {
+        tokio::select! {
+            accepted = &mut result => return accepted && (state.term(), state.index()) == base,
+            _ = cancel.cancelled() => return false,
+            event = rx.recv() => match event {
+                Some(event) => event.apply(state),
+                None => return false,
+            },
         }
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -316,11 +319,11 @@ mod tests {
         let (mut sm, mut state) =
             TaktStateMachine::open(root.path(), Default::default(), tx).unwrap();
         let (release, slow) = tokio::sync::oneshot::channel();
-        let result = tokio::spawn(async move { slow.await.is_ok() });
+        let result = async move { slow.await.is_ok() };
         let stop = CancellationToken::new();
         let signal = stop.clone();
-        let owner = tokio::task::spawn_blocking(move || {
-            let allowed = wait_for_reservations(&mut state, &mut rx, &signal, result);
+        let owner = tokio::spawn(async move {
+            let allowed = wait_for_reservations(&mut state, &mut rx, &signal, result).await;
             (allowed, state.index())
         });
         // The delayed owner cannot reply until both machine operations

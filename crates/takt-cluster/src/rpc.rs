@@ -12,20 +12,36 @@ pub struct Auth {
     pub control: Option<String>,
     pub worker: Option<String>,
 }
-pub(crate) fn auth(token: Option<String>) -> impl tonic::service::Interceptor + Clone {
-    let expected = token.map(|s| Arc::new(format!("Bearer {s}")));
-    move |r: Request<()>| {
-        if let Some(key) = &expected
-            && !r
-                .metadata()
-                .get("authorization")
-                .is_some_and(|v| bool::from(v.as_encoded_bytes().ct_eq(key.as_bytes())))
-        {
-            return Err(Status::unauthenticated("invalid credentials"));
-        }
-        Ok(r)
+#[derive(Clone)]
+pub(crate) struct Credentials(Option<Arc<str>>);
+
+impl Credentials {
+    pub(crate) fn new(token: Option<String>) -> Self {
+        Self(token.map(|token| Arc::from(format!("Bearer {token}"))))
+    }
+
+    pub(crate) fn accepts<T>(&self, request: &Request<T>) -> bool {
+        let mut values = request.metadata().get_all("authorization").iter();
+        let value = values.next();
+        values.next().is_none()
+            && self.0.as_ref().is_none_or(|expected| {
+                value.is_some_and(|value| {
+                    bool::from(value.as_encoded_bytes().ct_eq(expected.as_bytes()))
+                })
+            })
     }
 }
+
+impl tonic::service::Interceptor for Credentials {
+    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
+        if self.accepts(&request) {
+            Ok(request)
+        } else {
+            Err(Status::unauthenticated("invalid credentials"))
+        }
+    }
+}
+
 impl Engine {
     pub fn routes(&self, keys: Auth) -> Routes {
         let control = control_service_server::ControlServiceServer::new(self.clone())
@@ -38,7 +54,7 @@ impl Engine {
             .max_decoding_message_size(INPUT)
             .max_encoding_message_size(OUTPUT);
         let cluster = self.cluster.clone();
-        let mut check = auth(keys.worker.clone());
+        let mut check = Credentials::new(keys.worker.clone());
         let worker_auth = move |r: Request<()>| {
             use tonic::service::Interceptor;
             let r = check.call(r)?;
@@ -50,9 +66,12 @@ impl Engine {
             }
             Ok(r)
         };
-        let routes = Routes::new(InterceptedService::new(control, auth(keys.control.clone())))
-            .add_service(InterceptedService::new(worker, worker_auth.clone()))
-            .add_service(InterceptedService::new(governor, worker_auth));
+        let routes = Routes::new(InterceptedService::new(
+            control,
+            Credentials::new(keys.control.clone()),
+        ))
+        .add_service(InterceptedService::new(worker, worker_auth.clone()))
+        .add_service(InterceptedService::new(governor, worker_auth));
         self.topology_routes(routes, keys)
     }
 }
@@ -230,5 +249,27 @@ impl governor_service_server::GovernorService for Engine {
         self.probes
             .rpc("governor", "get_pool_usage", start, result.as_ref().err());
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_authorization_is_always_rejected() {
+        let credentials = Credentials::new(Some("example".into()));
+        let mut request = Request::new(());
+        request.metadata_mut().append(
+            "authorization",
+            tonic::metadata::MetadataValue::from_static("Bearer example"),
+        );
+        assert!(credentials.accepts(&request));
+        request.metadata_mut().append(
+            "authorization",
+            tonic::metadata::MetadataValue::from_static("Bearer example"),
+        );
+        assert!(!credentials.accepts(&request));
+        assert!(!Credentials::new(None).accepts(&request));
     }
 }

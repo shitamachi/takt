@@ -55,3 +55,38 @@ pub use machine::{Checks, Image, ImageMeta, MachineEvent, TaktStateMachine};
 fn directory(root: &std::path::Path, shard: takt_core::ShardId) -> std::path::PathBuf {
     root.join(format!("shards/shard-{:08}", shard.0))
 }
+
+/// A completion handle never owns a request sender. The channel closes
+/// naturally when OpenRaft releases its last reader, including on startup errors.
+pub struct IoThread {
+    finished: tokio::sync::oneshot::Receiver<()>,
+    thread: std::thread::JoinHandle<io::Result<()>>,
+}
+
+impl IoThread {
+    fn spawn(
+        name: &str,
+        run: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let result = run();
+                let _ = done.send(());
+                result
+            })?;
+        Ok(Self { finished, thread })
+    }
+
+    /// Wait for file locks to be released without occupying an executor thread.
+    pub async fn join(self) -> io::Result<()> {
+        let _ = self.finished.await;
+        tokio::task::spawn_blocking(move || {
+            self.thread
+                .join()
+                .map_err(|_| io::Error::other("writer panicked"))?
+        })
+        .await?
+    }
+}

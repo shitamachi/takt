@@ -54,12 +54,33 @@ pub(super) enum Edit {
 }
 pub(super) async fn edit(raft: &Raft, edit: Edit) -> Result<(), Status> {
     use openraft::ChangeMembers;
-    let voters = raft
-        .metrics()
-        .borrow_watched()
-        .membership_config
-        .voter_ids()
-        .collect::<BTreeSet<_>>();
+    // Discovery can see a new leader before it has committed its blank.
+    // OpenRaft rejects membership changes until then. Wait on that term's
+    // applied prefix, never replay an edit after an ambiguous RPC failure.
+    let mut metrics = raft.metrics();
+    let term = metrics.borrow_watched().current_term;
+    let voters = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            {
+                let current = metrics.borrow_and_update();
+                if current.current_term != term || !current.state.is_leader() {
+                    return Err(unavailable(()));
+                }
+                if current
+                    .last_applied
+                    .is_some_and(|id| id.leader_id.term == term)
+                {
+                    return Ok(current
+                        .membership_config
+                        .voter_ids()
+                        .collect::<BTreeSet<_>>());
+                }
+            }
+            metrics.changed().await.map_err(unavailable)?;
+        }
+    })
+    .await
+    .map_err(unavailable)??;
     match edit {
         Edit::Join(id, addr, voter) => {
             if !voters.contains(&id) {
@@ -168,18 +189,22 @@ impl Directory {
         let epoch = t.epoch;
         t.epoch = epoch.checked_add(1).ok_or_else(bad)?;
         let bytes = t.encode_to_vec();
-        meta.call(move |a| {
-            let current = a
-                .port
-                .state
-                .topology()
-                .and_then(|b| ClusterTopology::decode(b.clone()).ok())
-                .map_or(0, |t| t.epoch);
-            if current != epoch {
-                return Err(Error::Closed);
-            }
-            a.port.transact(|tx| Ok(tx.set_topology(bytes.into())?))?;
-            Ok(())
+        meta.mutate(move |a| {
+            Box::pin(async move {
+                let current = a
+                    .port
+                    .state
+                    .topology()
+                    .and_then(|b| ClusterTopology::decode(b.clone()).ok())
+                    .map_or(0, |t| t.epoch);
+                if current != epoch {
+                    return Err(Error::Closed);
+                }
+                a.port
+                    .transact(|tx| Ok(tx.set_topology(bytes.into())?))
+                    .await?;
+                Ok(())
+            })
         })
         .await?;
         self.publish(t.clone());
@@ -275,18 +300,14 @@ impl Directory {
         }
         Ok(())
     }
-    pub fn start(self: &Arc<Self>, groups: Arc<Fleet>, cancel: CancellationToken) {
+    pub fn start(self: &Arc<Self>, groups: Arc<Fleet>, scope: &Scope) {
         let this = self.clone();
-        tokio::spawn(async move {
+        scope.background(async move {
             let mut count = 0u8;
             loop {
-                tokio::select! {
-                    _=cancel.cancelled()=>break,
-                    _=tokio::time::sleep(Duration::from_millis(80))=>{
-                        let _=this.tick(&groups,count==0).await;
-                        count=(count+1)%10;
-                    }
-                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = this.tick(&groups, count == 0).await;
+                count = (count + 1) % 10;
             }
         });
     }

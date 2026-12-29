@@ -278,3 +278,10 @@ and carries CRC32C. Recovery merges the latest position with shard.meta
 before validating the WAL. Vote and purge writes still synchronously
 checkpoint shard.meta. This coalesces flushes only and creates no
 cross-shard transaction or shared volume between nodes.
+
+### Raft write completion
+
+The WAL owner may coalesce consecutive append requests up to a bounded batch.
+A read, vote, truncation, purge or commit marker is a FIFO barrier. Returning
+from append means queued. Only IOFlushed after sync acknowledges durability.
+Failure fences the writer and fails outstanding callbacks.

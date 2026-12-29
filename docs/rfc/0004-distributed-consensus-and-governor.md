@@ -208,3 +208,14 @@ that support acquisition on charge need a dispatch reservation. The shard
 owner processes ordered machine events while waiting and discards a plan
 if its base has advanced. Removal requires a healthy majority of each
 resulting voter set, including the metadata group.
+
+### Runtime ownership and shutdown
+
+Actor isolation means a single task owns the shard on the shared Tokio runtime.
+Only the disk writers need blocking threads. While awaiting quorum or resource
+owners, the task continues to apply state machine events to avoid a circular
+wait. A changed prefix invalidates a pending reservation plan. Raft metrics
+changes and the quorum lease deadline drive role changes. Metrics text is
+encoded on demand from published counters, so idle replicas do no formatting.
+The last external engine handle initiates cancellation. Explicit shutdown also
+waits for tracked tasks and disk threads, including on partial startup failure.

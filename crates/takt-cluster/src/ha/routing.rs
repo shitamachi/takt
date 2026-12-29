@@ -1,5 +1,5 @@
 use super::*;
-use crate::rpc::auth;
+use crate::rpc::Credentials;
 use prost::Message;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -186,7 +186,8 @@ impl Engine {
         let svc = Discovery {
             fleet: self.fleet.clone(),
             cluster: c.clone(),
-            keys,
+            control: Credentials::new(keys.control),
+            worker: Credentials::new(keys.worker),
         };
         let mut routes = routes.add_service(cluster_service_server::ClusterServiceServer::new(svc));
         let layer = middleware::from_fn(move |req: HttpRequest, next: Next| {
@@ -207,21 +208,16 @@ impl Engine {
 struct Discovery {
     fleet: Option<Arc<Fleet>>,
     cluster: Arc<Cluster>,
-    keys: crate::Auth,
+    control: Credentials,
+    worker: Credentials,
 }
 impl Discovery {
     fn check<T>(&self, r: &Request<T>, admin: bool) -> Result<(), Status> {
-        use tonic::service::Interceptor;
-        let check = |key| {
-            let mut copy = Request::new(());
-            *copy.metadata_mut() = r.metadata().clone();
-            auth(key).call(copy).map(drop)
-        };
-        let result = check(self.keys.control.clone());
-        if result.is_err() && !admin {
-            return check(self.keys.worker.clone());
+        if self.control.accepts(r) || (!admin && self.worker.accepts(r)) {
+            Ok(())
+        } else {
+            Err(Status::unauthenticated("invalid credentials"))
         }
-        result
     }
 }
 type Rpc<T> = Result<Response<T>, Status>;
@@ -245,7 +241,7 @@ impl cluster_service_server::ClusterService for Discovery {
         };
         let (tx, rx) = mpsc::channel(4);
         let mut last = r.into_inner().since_epoch;
-        tokio::spawn(async move {
+        self.cluster.scope.background(async move {
             loop {
                 let epoch = *changes.borrow_and_update();
                 if epoch > last {
@@ -255,7 +251,10 @@ impl cluster_service_server::ClusterService for Discovery {
                         break;
                     }
                 }
-                tokio::select! {_=tx.closed()=>break,_=c.cancel.cancelled()=>break,r=changes.changed()=>if r.is_err(){break}}
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    result = changes.changed() => if result.is_err() { break; },
+                }
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))

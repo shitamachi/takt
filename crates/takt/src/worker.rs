@@ -138,31 +138,37 @@ impl GovernorClient {
         }
     }
     pub async fn report_all(&self, grants: &[Grant], outcome: CallOutcome) -> Result<()> {
-        for g in grants {
-            match &self.transport {
-                Transport::Local(e) => e
-                    .governor
-                    .report(self.key, &g.pool, g.ticket, outcome)
-                    .map_err(takt_cluster::Error::from)?,
-                Transport::Remote(_, routes) => {
-                    let o = match outcome {
-                        CallOutcome::Healthy => wire::CallOutcome::Healthy,
-                        CallOutcome::ResourceFailure => wire::CallOutcome::ResourceFailure,
-                        CallOutcome::Neutral => wire::CallOutcome::Neutral,
-                    };
-                    owner_call!(
-                        routes,
-                        &g.pool,
-                        report_call,
-                        wire::ReportCallRequest {
-                            lease_id: self.key.id,
-                            fencing_token: Some(takt_proto::view::token(self.key.token)),
-                            pool: g.pool.clone(),
-                            ticket: g.ticket,
-                            outcome: o as i32,
-                        }
-                    )?;
-                }
+        let reports = grants.iter().map(|grant| self.report(grant, outcome));
+        futures_util::future::join_all(reports)
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    async fn report(&self, g: &Grant, outcome: CallOutcome) -> Result<()> {
+        match &self.transport {
+            Transport::Local(e) => e
+                .governor
+                .report(self.key, &g.pool, g.ticket, outcome)
+                .map_err(takt_cluster::Error::from)?,
+            Transport::Remote(_, routes) => {
+                let o = match outcome {
+                    CallOutcome::Healthy => wire::CallOutcome::Healthy,
+                    CallOutcome::ResourceFailure => wire::CallOutcome::ResourceFailure,
+                    CallOutcome::Neutral => wire::CallOutcome::Neutral,
+                };
+                owner_call!(
+                    routes,
+                    &g.pool,
+                    report_call,
+                    wire::ReportCallRequest {
+                        lease_id: self.key.id,
+                        fencing_token: Some(takt_proto::view::token(self.key.token)),
+                        pool: g.pool.clone(),
+                        ticket: g.ticket,
+                        outcome: o as i32,
+                    }
+                )?;
             }
         }
         Ok(())
@@ -281,47 +287,60 @@ impl RemoteWorker {
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
-        tokio::select! {_=stop.cancelled()=>return Ok(()),_=routes.discover()=>{}}
+        tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            _ = routes.discover() => {}
+        }
+        let child_stop = stop.child_token();
         let mut sessions = tokio::task::JoinSet::new();
+        let _cancel = child_stop.clone().drop_guard();
         for shard in 1..=routes.total() {
             sessions.spawn(Self::session(
                 self.worker.clone(),
                 routes.group(shard),
-                stop.clone(),
+                child_stop.clone(),
             ));
         }
-        while let Some(done) = sessions.join_next().await {
-            done.map_err(|_| Error::Interrupted)??;
+        let watch = routes.watch();
+        tokio::pin!(watch);
+        let mut watching = routes.ha();
+        let mut failure = None;
+        while !sessions.is_empty() {
+            tokio::select! {
+                () = &mut watch, if watching => watching = false,
+                Some(done) = sessions.join_next() => {
+                    if let Err(error) = done.unwrap_or(Err(Error::Interrupted)) {
+                        failure.get_or_insert(error);
+                        child_stop.cancel();
+                    }
+                }
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
+
     async fn session(worker: Worker, routes: RemoteClient, stop: CancellationToken) -> Result<()> {
         let mut attempt = 0;
         loop {
-            let conn = routes.current();
-            if !routes.ha() {
-                return worker
-                    .start(Transport::Remote(conn, routes.clone()), stop)
-                    .await?
-                    .await;
-            }
-            let result = match worker
-                .clone()
-                .start(
-                    Transport::Remote(conn.clone(), routes.clone()),
-                    stop.clone(),
-                )
-                .await
-            {
-                Err(err) => Err(err),
+            let (connection, moved) = routes.session_target();
+            let transport = Transport::Remote(connection, routes.clone());
+            let registration = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                result = worker.clone().start(transport, stop.clone()) => result,
+            };
+            let result = match registration {
+                Err(error) => Err(error),
                 Ok(run) => {
                     attempt = 0;
                     tokio::select! {
-                        r=run=>r,
-                        true=routes.watch(conn)=>Err(Error::Interrupted),
+                        result = run => result,
+                        _ = moved => Err(Error::Interrupted),
                     }
                 }
             };
+            if !routes.ha() {
+                return result;
+            }
             match result {
                 Ok(()) => return Ok(()),
                 Err(Error::NotLeader {
@@ -346,8 +365,8 @@ impl RemoteWorker {
                 Err(e) => return Err(e),
             }
             tokio::select! {
-                _=stop.cancelled()=>return Ok(()),
-                _=routes.retry(attempt)=>{}
+                _ = stop.cancelled() => return Ok(()),
+                _ = routes.retry(attempt) => {}
             }
             attempt = attempt.saturating_add(1);
         }
@@ -387,7 +406,7 @@ registration!(RemoteWorker);
 type Frames = Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;
 impl Worker {
     async fn start(
-        self,
+        mut self,
         t: Transport,
         stop: CancellationToken,
     ) -> Result<impl Future<Output = Result<()>> + Send> {
@@ -396,7 +415,7 @@ impl Worker {
         }
         let (tx, rx) = mpsc::channel(64);
         let register = wire::WorkerRegister {
-            worker_id: self.id,
+            worker_id: std::mem::take(&mut self.id),
             shard_id: match &t {
                 Transport::Local(_) => 1,
                 Transport::Remote(_, r) => r.1,
@@ -426,76 +445,94 @@ impl Worker {
         else {
             return Err(Error::Interrupted);
         };
-        Ok(async move {
-            let root = CancellationToken::new();
-            let _guard = root.clone().drop_guard();
-            let mut active = HashMap::<u64, CancellationToken>::new();
-            let mut tasks = tokio::task::JoinSet::new();
-            let mut tick =
-                tokio::time::interval(Duration::from_millis(r.heartbeat_interval_ms.max(1)));
-            let mut draining = false;
-            loop {
-                let send = tokio::select! {
-                    _ = stop.cancelled(), if !draining => {
-                        draining = true;
-                        W::Drain(wire::WorkerDrain::default())
-                    }
-                    _ = tick.tick() => W::Heartbeat(wire::WorkerHeartbeat {
-                        inflight_lease_ids: active.keys().copied().collect(),
-                    }),
-                    Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                        W::Complete(result.map_err(|_| Error::Interrupted)?)
-                    }
-                    frame = frames.next() => {
-                        let Some(p) = frame.transpose()?.and_then(|f| f.payload) else {
-                            return if draining && active.is_empty() { Ok(()) } else { Err(Error::Interrupted) };
-                        };
-                        match p {
-                            E::Cancel(c) => {
-                                if let Some(token) = active.get(&c.lease_id) {
-                                    token.cancel();
-                                }
+        Ok(self.drive(t, stop, tx, frames, r.heartbeat_interval_ms))
+    }
+
+    async fn drive(
+        self,
+        transport: Transport,
+        stop: CancellationToken,
+        tx: mpsc::Sender<wire::WorkerFrame>,
+        mut frames: Frames,
+        heartbeat_ms: u64,
+    ) -> Result<()> {
+        let root = CancellationToken::new();
+        let mut active = HashMap::<u64, CancellationToken>::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        // Drop order matters: signal handlers before JoinSet aborts them.
+        let _guard = root.clone().drop_guard();
+        let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(1)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Keep only one unsent frame. Backpressure stops polling new
+        // completions, never incoming cancellation or acknowledgements.
+        let mut pending = None;
+        let mut draining = false;
+        loop {
+            let send = tokio::select! {
+                permit = tx.reserve(), if pending.is_some() => {
+                    permit.map_err(|_| Error::Interrupted)?.send(wire::WorkerFrame {
+                        payload: pending.take(),
+                    });
+                    continue;
+                }
+                _ = stop.cancelled(), if !draining && pending.is_none() => {
+                    draining = true;
+                    W::Drain(wire::WorkerDrain::default())
+                }
+                _ = tick.tick(), if pending.is_none() => W::Heartbeat(wire::WorkerHeartbeat {
+                    inflight_lease_ids: active.keys().copied().collect(),
+                }),
+                Some(result) = tasks.join_next(), if pending.is_none() && !tasks.is_empty() => {
+                    W::Complete(result.map_err(|_| Error::Interrupted)?)
+                }
+                frame = frames.next() => {
+                    let Some(p) = frame.transpose()?.and_then(|f| f.payload) else {
+                        return if draining && active.is_empty() { Ok(()) } else { Err(Error::Interrupted) };
+                    };
+                    match p {
+                        E::Cancel(c) => {
+                            if let Some(token) = active.get(&c.lease_id) {
+                                token.cancel();
                             }
-                            E::CompleteAck(a) => { active.remove(&a.lease_id); }
-                            E::Dispatch(mut d) => {
-                                let id = d.lease_id;
-                                if active.contains_key(&id) || active.len() >= self.credits as usize {
-                                    return Err(Error::Invalid);
-                                }
-                                let token = d.fencing_token;
-                                let key = takt_governor::LeaseKey {
-                                    id,
-                                    token: takt_proto::decode::token(token).map_err(|_| Error::Invalid)?,
-                                };
-                                let handler = self.handlers.get(&d.kind).ok_or(Error::Invalid)?;
-                                let payload = std::mem::take(&mut d.payload).into();
-                                let cancel = root.child_token();
-                                active.insert(id, cancel.clone());
-                                let governor = GovernorClient {
-                                    transport: t.clone(), key, cancel: cancel.clone(),
-                                };
-                                let run = handler(ExecutionContext { dispatch: d, cancel, governor }, payload);
-                                tasks.spawn(async move {
-                                    wire::WorkerComplete {
-                                        lease_id: id,
-                                        fencing_token: token,
-                                        outcome: Some(run.await.0),
-                                        credit_replenish: 1,
-                                    }
-                                });
-                            }
-                            E::HeartbeatAck(_) => {}
-                            E::Registered(_) => return Err(Error::Invalid),
                         }
-                        continue
+                        E::CompleteAck(a) => { active.remove(&a.lease_id); }
+                        E::Dispatch(mut d) => {
+                            let id = d.lease_id;
+                            if active.contains_key(&id) || active.len() >= self.credits as usize {
+                                return Err(Error::Invalid);
+                            }
+                            let token = d.fencing_token;
+                            let key = takt_governor::LeaseKey {
+                                id,
+                                token: takt_proto::decode::token(token).map_err(|_| Error::Invalid)?,
+                            };
+                            let handler = self.handlers.get(&d.kind).ok_or(Error::Invalid)?;
+                            let payload = std::mem::take(&mut d.payload).into();
+                            let cancel = root.child_token();
+                            active.insert(id, cancel.clone());
+                            let governor = GovernorClient {
+                                transport: transport.clone(), key, cancel: cancel.clone(),
+                            };
+                            let run = handler(ExecutionContext { dispatch: d, cancel, governor }, payload);
+                            tasks.spawn(async move {
+                                wire::WorkerComplete {
+                                    lease_id: id,
+                                    fencing_token: token,
+                                    outcome: Some(run.await.0),
+                                    credit_replenish: 1,
+                                }
+                            });
+                        }
+                        E::HeartbeatAck(_) => {}
+                        E::Registered(_) => return Err(Error::Invalid),
                     }
-                };
-                tx.send(wire::WorkerFrame {
-                    payload: Some(send),
-                })
-                .await
-                .map_err(|_| Error::Interrupted)?;
-            }
-        })
+                    continue
+                }
+            };
+            pending = Some(send);
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

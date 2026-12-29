@@ -1,3 +1,4 @@
+use crate::scope::Scope;
 use openraft::Instant as _;
 mod directory;
 mod network;
@@ -77,13 +78,13 @@ pub(crate) struct Cluster {
     forwarding: bool,
     clients: BTreeMap<u64, Channel>,
     serving: AtomicU64,
-    cancel: CancellationToken,
+    scope: Scope,
+    releases: Arc<tokio::sync::Semaphore>,
 }
 pub struct RaftConsensus {
     pub(crate) shared: Arc<Cluster>,
     pub(crate) rx: mpsc::UnboundedReceiver<MachineEvent>,
     reservations: std::collections::HashMap<takt_governor::LeaseKey, Vec<pools::Peer>>,
-    handle: tokio::runtime::Handle,
 }
 fn closed<T>(_: T) -> Error {
     Error::Closed
@@ -119,15 +120,15 @@ fn raft_endpoint(
     endpoint(addr, tls)
 }
 impl ClusterConfig {
-    fn tls(&self) -> crate::Result<Option<(ServerTlsConfig, ClientTlsConfig)>> {
+    async fn tls(&self) -> crate::Result<Option<(ServerTlsConfig, ClientTlsConfig)>> {
         use tonic::transport::{Certificate, Identity};
         match (&self.tls_cert, &self.tls_key, &self.tls_ca) {
             (Some(cert), Some(key), Some(ca)) => {
                 let identity = Identity::from_pem(
-                    std::fs::read(cert).map_err(invalid)?,
-                    std::fs::read(key).map_err(invalid)?,
+                    tokio::fs::read(cert).await.map_err(invalid)?,
+                    tokio::fs::read(key).await.map_err(invalid)?,
                 );
-                let ca = Certificate::from_pem(std::fs::read(ca).map_err(invalid)?);
+                let ca = Certificate::from_pem(tokio::fs::read(ca).await.map_err(invalid)?);
                 Ok(Some((
                     ServerTlsConfig::new()
                         .identity(identity.clone())
@@ -141,6 +142,23 @@ impl ClusterConfig {
     }
 }
 impl Cluster {
+    pub(crate) fn metrics(
+        &self,
+    ) -> openraft::alias::WatchReceiverOf<Types, openraft::RaftMetrics<Types>> {
+        self.raft.metrics()
+    }
+
+    // A silent partition can expire the lease without a metrics change.
+    pub(crate) fn quorum_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.clients.len() == 1 || self.serving.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let metrics = self.raft.metrics();
+        let watched = metrics.borrow_watched();
+        let elapsed = watched.last_quorum_acked.as_ref()?.elapsed();
+        Some(tokio::time::Instant::now() + Duration::from_millis(500).saturating_sub(elapsed))
+    }
+
     pub(crate) fn term(&self) -> Option<u64> {
         let metrics = self.raft.metrics();
         let m = metrics.borrow_watched();
@@ -170,9 +188,8 @@ impl Cluster {
     pub(crate) fn epoch(&self) -> u64 {
         self.routes.load().epoch
     }
-    pub(crate) async fn shutdown(&self) {
-        self.cancel.cancel();
-        let _ = self.raft.shutdown().await;
+    pub(crate) async fn shutdown(&self) -> crate::Result<()> {
+        self.raft.shutdown().await.map_err(closed)
     }
     pub(crate) async fn snapshot(&self) -> crate::Result<LogPosition> {
         let mut rx = self.raft.metrics();
@@ -194,17 +211,8 @@ impl Cluster {
         .map_err(closed)?
     }
     fn observe(self: &Arc<Self>, p: Probes, installs: Arc<AtomicU64>) {
-        let cancel = self.cancel.clone();
-        let metrics = p.clone();
-        metrics.raft(&self.raft.metrics().borrow_watched(), 0);
-        metrics.publish();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(100))=>metrics.publish()}
-            }
-        });
         let cluster = self.clone();
-        tokio::spawn(async move {
+        self.scope.background(async move {
             let mut rx = cluster.raft.metrics();
             loop {
                 {
@@ -212,7 +220,7 @@ impl Cluster {
                     if m.running_state.is_err() {
                         // During an intentional stop the actor still needs to
                         // acknowledge shutdown after Raft has closed its log.
-                        if !cluster.cancel.is_cancelled() {
+                        if !cluster.scope.cancel.is_cancelled() {
                             p.ready(false);
                         }
                         break;
@@ -242,56 +250,74 @@ impl Cluster {
                     }
                     p.raft(&m, installs.load(Ordering::Acquire));
                 }
-                tokio::select! {_=cluster.cancel.cancelled()=>break,r=rx.changed()=>if r.is_err(){break}}
+                if rx.changed().await.is_err() {
+                    break;
+                }
             }
         });
     }
 }
 impl RaftConsensus {
-    // Only the OS shard owner calls this. Continue processing state machine
-    // messages while waiting for quorum, including the apply that resolves us.
-    pub(crate) fn commit(&mut self, s: &mut ShardState, d: CommittedDelta) -> crate::Result<()> {
-        let term = d.term();
-        if self.shared.term() != Some(term) {
-            return Err(Error::Closed);
-        }
-        let raft = self.shared.raft.clone();
-        let mut changed = raft.metrics();
-        let mut result = self
-            .handle
-            .spawn(async move { raft.client_write(Proposal(Arc::new(d))).await });
-        // The outer Tokio task cannot return its cooperative budget until
-        // this synchronous OS-thread turn finishes. Waiting for a new budget
-        // here would deadlock the very apply that acknowledges this write.
-        futures_executor::block_on(tokio::task::unconstrained(async {
-            loop {
-                tokio::select! {
-                    r=&mut result=>{
-                        let reply=r.map_err(closed)?.map_err(closed)?;
-                        if !reply.data || self.shared.term()!=Some(term){return Err(Error::Closed)}
-                        return Ok(())
-                    },
-                    r=changed.changed()=>if r.is_err()||self.shared.term()!=Some(term){
-                        result.abort();
-                        return Err(Error::Closed)
-                    },
-                    _=self.shared.cancel.cancelled()=>{result.abort();return Err(Error::Closed)},
-                    msg=self.rx.recv()=>msg.ok_or(Error::Closed)?.apply(s),
-                }
+    /// While awaiting quorum the same owner must process the apply that
+    /// resolves client_write. No other mailbox command can interleave.
+    pub(crate) async fn commit(
+        &mut self,
+        state: &mut ShardState,
+        delta: CommittedDelta,
+    ) -> crate::Result<()> {
+        let term = delta.term();
+        let mut metrics = self.shared.metrics();
+        let write = self.shared.raft.client_write(Proposal(Arc::new(delta)));
+        tokio::pin!(write);
+        loop {
+            if self.shared.term() != Some(term) {
+                return Err(Error::Closed);
             }
-        }))
+            tokio::select! {
+                result = &mut write => {
+                    let reply = result.map_err(closed)?;
+                    return (reply.data && self.shared.term() == Some(term))
+                        .then_some(()).ok_or(Error::Closed);
+                }
+                changed = metrics.changed() => changed.map_err(closed)?,
+                _ = self.shared.scope.cancel.cancelled() => return Err(Error::Closed),
+                event = self.rx.recv() => event.ok_or(Error::Closed)?.apply(state),
+            }
+        }
     }
 }
+
 impl Engine {
+    /// Start all replicas atomically from the caller's perspective.
     pub async fn open_ha(
+        cfg: Config,
+        ha: ClusterConfig,
+        public_tls: Option<ClientTlsConfig>,
+    ) -> crate::Result<Self> {
+        let scope = Scope::default();
+        let guard = scope.cancel.clone().drop_guard();
+        match Self::build_ha(cfg, ha, public_tls, &scope).await {
+            Ok(mut engine) => {
+                engine.owner = Some(Arc::new(guard));
+                Ok(engine)
+            }
+            Err(error) => {
+                let _ = scope.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn build_ha(
         cfg: Config,
         mut ha: ClusterConfig,
         public_tls: Option<ClientTlsConfig>,
+        scope: &Scope,
     ) -> crate::Result<Self> {
         ha.members.sort_by_key(|n| n.id);
         let id = ha.node_id;
         let listen = ha.listen.unwrap_or(([127, 0, 0, 1], 7420).into());
-        let tls = ha.tls()?;
+        let tls = ha.tls().await?;
         let mut members = BTreeMap::new();
         let mut channels = BTreeMap::new();
         let mut clients = BTreeMap::new();
@@ -354,7 +380,7 @@ impl Engine {
             .iter()
             .position(|n| n.id == ha.bootstrap_node)
             .ok_or(Error::Closed)?;
-        let commits = if total > 1 {
+        let mut commits = if total > 1 {
             let root = root_dir.clone();
             Some(
                 tokio::task::spawn_blocking(move || {
@@ -367,6 +393,12 @@ impl Engine {
         } else {
             None
         };
+        if let Some(worker) = commits
+            .as_mut()
+            .and_then(takt_storage::raft::CommitLog::take_worker)
+        {
+            scope.supervise(worker);
+        }
         for shard in first..=total {
             let commits = commits.clone();
             let sid = takt_core::ShardId(shard);
@@ -398,8 +430,9 @@ impl Engine {
             };
             probes.configure(storage.max_wal_bytes);
             let observer = probes.wal_observer();
+            let supervisor = scope.clone();
             let (log, mut sm, mut state) = tokio::task::spawn_blocking(move || {
-                let log = TaktLogStore::open_shard(
+                let mut log = TaktLogStore::open_shard(
                     LocalDisk,
                     &root,
                     &identity,
@@ -408,6 +441,9 @@ impl Engine {
                     sid,
                     commits,
                 )?;
+                if let Some(worker) = log.take_worker() {
+                    supervisor.supervise(worker);
+                }
                 let (sm, state) = TaktStateMachine::open_shard(&root, sid, storage.budget, link)?;
                 Ok::<_, std::io::Error>((log, sm, state))
             })
@@ -482,19 +518,20 @@ impl Engine {
                 forwarding: ha.forwarding.unwrap_or(true),
                 clients: clients.clone(),
                 serving: AtomicU64::new(0),
-                cancel: CancellationToken::new(),
+                scope: scope.clone(),
+                releases: Arc::new(tokio::sync::Semaphore::new(128)),
             });
             let consensus = RaftConsensus {
                 reservations: Default::default(),
                 shared: cluster.clone(),
                 rx,
-                handle: tokio::runtime::Handle::current(),
             };
             let engine = Self::start(
                 cfg.clone(),
                 Some((state, consensus)),
                 governor.clone(),
                 probes,
+                scope.clone(),
             )
             .await?;
             let installs = Arc::new(AtomicU64::new(0));
@@ -516,7 +553,7 @@ impl Engine {
             }
         }
         let mut engine = groups.get(&1).ok_or(Error::Closed)?.clone();
-        let cluster = engine.cluster.clone().ok_or(Error::Closed)?;
+
         let groups = Arc::new(groups);
         let service = network::Internal {
             groups: groups.clone(),
@@ -529,19 +566,16 @@ impl Engine {
         let service = raft_internal_service_server::RaftInternalServiceServer::new(service)
             .max_decoding_message_size(network::MAX)
             .max_encoding_message_size(network::MAX);
-        let cancel = cluster.cancel.clone();
-        let p = engine.probes.clone();
-        tokio::spawn(async move {
+        let supervisor = scope.clone();
+        scope.background(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             if server
                 .add_service(service)
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    cancel.cancelled(),
-                )
+                .serve_with_incoming(incoming)
                 .await
                 .is_err()
             {
-                p.ready(false);
+                supervisor.fail();
             }
         });
         for raft in initializers {
@@ -559,9 +593,10 @@ impl Engine {
                 },
                 &engine.governor,
                 groups.values().map(|g| g.probes.clone()).collect(),
-                cluster.cancel.clone(),
+                scope,
+                dir.changes.subscribe(),
             );
-            dir.start(groups.clone(), cluster.cancel.clone());
+            dir.start(groups.clone(), scope);
             engine.fleet = Some(groups);
         }
         Ok(engine)

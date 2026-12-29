@@ -1,4 +1,4 @@
-//! The local shard is owned by one OS thread. No async executor worker waits
+//! The local shard is owned by one Tokio task. No async executor worker waits
 //! for disk and no state lock is shared with RPC, metrics or readiness readers.
 #![forbid(unsafe_code)]
 mod admin;
@@ -8,6 +8,7 @@ mod hub;
 mod metrics;
 mod rpc;
 mod runtime;
+mod scope;
 pub use hub::WorkerSessionHub;
 pub use metrics::Probes;
 use prost::Message;

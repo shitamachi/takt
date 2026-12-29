@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 rand.workspace = true
+futures-util.workspace = true
 prost.workspace = true
 takt-cluster.workspace = true
 takt-governor.workspace = true

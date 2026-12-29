@@ -161,18 +161,24 @@ impl Admin {
     async fn mutate(
         &self,
         id: u32,
-        f: impl FnOnce(&mut crate::runtime::Actor) -> crate::Result<Value> + Send + 'static,
+        f: impl for<'a> FnOnce(
+            &'a mut crate::runtime::Actor,
+        ) -> futures_util::future::BoxFuture<'a, crate::Result<Value>>
+        + Send
+        + 'static,
     ) -> Reply {
         if id == 0 {
             return Err(Failure::Invalid);
         }
         let e = self.leader(id)?;
         Ok(Json(
-            e.call(move |a| {
-                if a.quiescing || a.port.raft.as_ref().is_some_and(|r| !r.shared.serving()) {
-                    return Err(CoreError::NotReady.into());
-                }
-                f(a)
+            e.mutate(move |a| {
+                Box::pin(async move {
+                    if a.quiescing || a.port.raft.as_ref().is_some_and(|r| !r.shared.serving()) {
+                        return Err(CoreError::NotReady.into());
+                    }
+                    f(a).await
+                })
             })
             .await?,
         ))
@@ -190,17 +196,21 @@ async fn dispatch(
 ) -> Reply {
     let Json(d) = body.map_err(|_| Failure::Invalid)?;
     a.mutate(id, move |actor| {
-        actor.dispatch = d.enabled;
-        Ok(json!({"enabled":d.enabled}))
+        Box::pin(async move {
+            actor.dispatch = d.enabled;
+            Ok(json!({"enabled":d.enabled}))
+        })
     })
     .await
 }
 async fn cancel(State(a): State<Admin>, Path((id, key)): Path<(u32, String)>) -> Reply {
     a.mutate(id, move |actor| {
-        let job = c::JobId(takt_proto::decode::uuid(&key)?);
-        actor.port.command(c::Command::CancelJob(job))?;
-        actor.cancel(c::Entity::Job(job), false)?;
-        Ok(json!({"accepted":true}))
+        Box::pin(async move {
+            let job = c::JobId(takt_proto::decode::uuid(&key)?);
+            actor.port.command(c::Command::CancelJob(job)).await?;
+            actor.cancel(c::Entity::Job(job), false).await?;
+            Ok(json!({"accepted":true}))
+        })
     })
     .await
 }
@@ -210,36 +220,39 @@ async fn toggle(
     axum::Extension(enabled): axum::Extension<bool>,
 ) -> Reply {
     a.mutate(id, move |actor| {
-        let id = c::MonitorId(takt_proto::decode::uuid(&key)?);
-        let s = &actor.port.state;
-        let m = s.monitor(id).ok_or(CoreError::Missing)?;
-        let expected = m.revision;
-        if m.status == c::MonitorStatus::Deleted {
-            return Err(CoreError::Missing.into());
-        }
-        if (m.status == c::MonitorStatus::Enabled) == enabled {
-            return Ok(json!({"revision":expected.0}));
-        }
-        let def = s.definition(id);
-        let key = def.map(|d| d.shard_key.clone()).unwrap_or_default();
-        let spec = c::MonitorSpec {
-            id,
-            enabled,
-            cadence: m.cadence,
-            initial_due: def.map_or_else(crate::runtime::now, |d| d.initial_due),
-            reset_first_window: None,
-            work: c::Work {
-                kind: m.kind,
-                class: m.initial_class,
-                exec_spec: m.exec_spec,
-                payload_version: m.payload_version,
-                payload: m.payload.clone(),
-            },
-        };
-        let r = actor
-            .port
-            .transact(|tx| Ok(tx.define(spec, expected, c::UpdateMode::ApplyWhenIdle, key)?))?;
-        Ok(json!({"revision":r.revision}))
+        Box::pin(async move {
+            let id = c::MonitorId(takt_proto::decode::uuid(&key)?);
+            let s = &actor.port.state;
+            let m = s.monitor(id).ok_or(CoreError::Missing)?;
+            let expected = m.revision;
+            if m.status == c::MonitorStatus::Deleted {
+                return Err(CoreError::Missing.into());
+            }
+            if (m.status == c::MonitorStatus::Enabled) == enabled {
+                return Ok(json!({"revision":expected.0}));
+            }
+            let def = s.definition(id);
+            let key = def.map(|d| d.shard_key.clone()).unwrap_or_default();
+            let spec = c::MonitorSpec {
+                id,
+                enabled,
+                cadence: m.cadence,
+                initial_due: def.map_or_else(crate::runtime::now, |d| d.initial_due),
+                reset_first_window: None,
+                work: c::Work {
+                    kind: m.kind,
+                    class: m.initial_class,
+                    exec_spec: m.exec_spec,
+                    payload_version: m.payload_version,
+                    payload: m.payload.clone(),
+                },
+            };
+            let r = actor
+                .port
+                .transact(|tx| Ok(tx.define(spec, expected, c::UpdateMode::ApplyWhenIdle, key)?))
+                .await?;
+            Ok(json!({"revision":r.revision}))
+        })
     })
     .await
 }
@@ -248,7 +261,7 @@ async fn snapshot(State(a): State<Admin>, Path(id): Path<u32>) -> Result<Code, F
     if e.probes.pending().swap(true, Ordering::AcqRel) {
         return Err(Failure::Busy);
     }
-    tokio::spawn(async move {
+    a.engine.scope.background(async move {
         if e.snapshot().await.is_err() {
             e.probes.snapshot_error();
         }

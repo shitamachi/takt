@@ -242,7 +242,7 @@ impl Actor {
             self.unblock(b);
         }
     }
-    fn register(
+    async fn register(
         &mut self,
         r: WorkerRegister,
         out: mpsc::Sender<Output>,
@@ -262,7 +262,7 @@ impl Actor {
             return Err(CoreError::Invalid.into());
         }
         if let Some(&old) = self.hub.workers.get(&r.worker_id) {
-            self.disconnect(old)?;
+            self.disconnect(old).await?;
         }
         let sid = self.hub.next()?;
         let s = Session {
@@ -292,23 +292,25 @@ impl Actor {
         self.credit(sid, r.max_credits.into());
         Ok(sid)
     }
-    fn timeout(&mut self, f: Flight) -> Result<()> {
+    async fn timeout(&mut self, f: Flight) -> Result<()> {
         self.close_lease(f.key);
         if !f.retired {
             let outcome = c::Outcome::Retryable {
                 until: None,
                 reason: "deadline".into(),
             };
-            self.port.command(Command::Complete {
-                entity: f.entity,
-                token: f.key.token,
-                outcome,
-            })?;
+            self.port
+                .command(Command::Complete {
+                    entity: f.entity,
+                    token: f.key.token,
+                    outcome,
+                })
+                .await?;
             self.budget_changed();
         }
         Ok(())
     }
-    pub(crate) fn disconnect(&mut self, sid: u64) -> Result<()> {
+    pub(crate) async fn disconnect(&mut self, sid: u64) -> Result<()> {
         let Some(s) = self.hub.sessions.get_mut(&sid) else {
             return Ok(());
         };
@@ -336,29 +338,32 @@ impl Actor {
                 }
             }
         }
-        self.flush_interrupted()
+        self.flush_interrupted().await
     }
     // The stream is gone, but the durable leases still need a transition.
     // Retain the uncommitted suffix under WAL pressure for the next turn.
-    fn flush_interrupted(&mut self) -> Result<()> {
+    async fn flush_interrupted(&mut self) -> Result<()> {
         let mut limit = self.port.batch_limit;
         while !self.hub.interrupted.is_empty() {
             let n = limit.min(self.hub.interrupted.len());
             let at = now();
-            let result = self.port.transact(|tx| {
-                for f in self.hub.interrupted.iter().take(n) {
-                    match tx.stage(Command::Complete {
-                        entity: f.entity,
-                        token: f.key.token,
-                        outcome: c::Outcome::Deferred(at),
-                    }) {
-                        // A control mutation may have retired this attempt during backoff.
-                        Ok(_) | Err(CoreError::StaleLease) => (),
-                        Err(e) => return Err(e.into()),
+            let result = self
+                .port
+                .transact(|tx| {
+                    for f in self.hub.interrupted.iter().take(n) {
+                        match tx.stage(Command::Complete {
+                            entity: f.entity,
+                            token: f.key.token,
+                            outcome: c::Outcome::Deferred(at),
+                        }) {
+                            // A control mutation may have retired this attempt during backoff.
+                            Ok(_) | Err(CoreError::StaleLease) => (),
+                            Err(e) => return Err(e.into()),
+                        }
                     }
-                }
-                Ok(StageResult::Applied)
-            });
+                    Ok(StageResult::Applied)
+                })
+                .await;
             if matches!(result, Err(Error::Storage(StorageError::TooLarge))) && n > 1 {
                 limit = n / 2;
                 continue;
@@ -369,7 +374,7 @@ impl Actor {
         }
         Ok(())
     }
-    fn cancel_one(&mut self, id: u64, retire: bool) -> Result<()> {
+    async fn cancel_one(&mut self, id: u64, retire: bool) -> Result<()> {
         let Some(f) = self.hub.owners.get(&id).copied() else {
             return Ok(());
         };
@@ -387,38 +392,38 @@ impl Actor {
             }))
             .is_err()
         {
-            self.disconnect(f.sid)?;
+            self.disconnect(f.sid).await?;
         }
         Ok(())
     }
-    pub(crate) fn cancel(&mut self, e: Entity, retire: bool) -> Result<()> {
+    pub(crate) async fn cancel(&mut self, e: Entity, retire: bool) -> Result<()> {
         self.wake_entity(e);
         if let Some(ids) = self.hub.by_entity.get(&e).cloned() {
             for id in ids {
-                self.cancel_one(id, retire)?;
+                self.cancel_one(id, retire).await?;
             }
         }
         self.budget_changed();
         Ok(())
     }
-    pub(crate) fn expire(&mut self) -> Result<()> {
-        self.flush_interrupted()?;
+    pub(crate) async fn expire(&mut self) -> Result<()> {
+        self.flush_interrupted().await?;
         let at = Instant::now();
         while let Some(&(until, sid)) = self.hub.heartbeat.first()
             && until <= at
         {
-            self.disconnect(sid)?;
+            self.disconnect(sid).await?;
         }
         while let Some(&(until, id)) = self.hub.deadlines.first()
             && until <= at
         {
             let f = *self.hub.owners.get(&id).ok_or(Error::Closed)?;
-            self.timeout(f)?;
-            self.cancel_one(id, true)?;
+            self.timeout(f).await?;
+            self.cancel_one(id, true).await?;
         }
         Ok(())
     }
-    fn complete_batch(&mut self, sid: u64, batch: Vec<WorkerComplete>) -> Result<()> {
+    async fn complete_batch(&mut self, sid: u64, batch: Vec<WorkerComplete>) -> Result<()> {
         use outcome::Kind as K;
         let mut seen = HashSet::new();
         let mut commits = Vec::with_capacity(batch.len());
@@ -480,7 +485,7 @@ impl Actor {
             };
             commits.push((f, label, w.credit_replenish));
         }
-        let pos = self.port.commit(tx.into_delta_batch())?;
+        let pos = self.port.commit(tx.into_delta_batch()).await?;
         // Nothing fallible between the durability barrier and retiring the
         // entire batch. A closed output must not strand a committed suffix.
         for &(f, label, replenish) in &commits {
@@ -503,16 +508,16 @@ impl Actor {
                 }))
                 .is_err()
             {
-                self.disconnect(sid)?;
+                self.disconnect(sid).await?;
                 return Err(Error::Closed);
             }
         }
         Ok(())
     }
-    fn receive(&mut self, sid: u64, frames: Vec<W>) -> Result<bool> {
+    async fn receive(&mut self, sid: u64, frames: Vec<W>) -> Result<bool> {
         let mut frames = frames.into_iter().peekable();
         while let Some(p) = frames.next() {
-            self.expire()?;
+            self.expire().await?;
             let s = self
                 .hub
                 .sessions
@@ -543,7 +548,7 @@ impl Actor {
                             batch.push(w);
                         }
                     }
-                    self.complete_batch(sid, batch)?;
+                    self.complete_batch(sid, batch).await?;
                 }
             }
         }
@@ -576,7 +581,7 @@ impl Actor {
         }
         Ok(())
     }
-    pub(crate) fn dispatch_batch(&mut self, time: Timestamp) -> Result<bool> {
+    pub(crate) async fn dispatch_batch(&mut self, time: Timestamp) -> Result<bool> {
         let state = &self.port.state;
         let job = state.next_job().and_then(|id| state.job(id));
         let monitor = state.next_monitor(time);
@@ -715,7 +720,7 @@ impl Actor {
         let delta = tx.into_delta_batch();
         if let Some(plan) = remote
             && let Some(r) = &mut self.port.raft
-            && !r.prepare(&mut self.port.state, key, deadline, plan)
+            && !r.prepare(&mut self.port.state, key, deadline, plan).await
         {
             self.close_lease(key);
             self.block(b);
@@ -726,7 +731,7 @@ impl Actor {
             self.hub.pending.insert(entity, (b, handle));
             return Ok(true);
         }
-        if let Err(e) = self.port.commit(delta) {
+        if let Err(e) = self.port.commit(delta).await {
             for (f, _) in batch {
                 self.close_lease(f.key);
             }
@@ -760,7 +765,7 @@ impl Actor {
                 .send(E::Dispatch(d))
                 .is_err()
             {
-                self.disconnect(sid)?;
+                self.disconnect(sid).await?;
                 break;
             }
         }
@@ -790,12 +795,14 @@ impl Engine {
         }
         let (stop, mut closed) = tokio::sync::oneshot::channel();
         let sid = engine
-            .call({
+            .mutate({
                 let out = out.clone();
-                move |a| a.register(r, out, stop)
+                move |a| Box::pin(a.register(r, out, stop))
             })
             .await?;
-        tokio::spawn(async move {
+        let mut engine = engine;
+        engine.owner = None;
+        self.scope.background(async move {
             loop {
                 let frame = tokio::select! {
                     _ = &mut closed => break,
@@ -824,7 +831,10 @@ impl Engine {
                     Poll::Ready(false)
                 })
                 .await;
-                match engine.call(move |a| a.receive(sid, frames)).await {
+                match engine
+                    .mutate(move |a| Box::pin(a.receive(sid, frames)))
+                    .await
+                {
                     Ok(true) if eof => break,
                     Ok(true) => (),
                     Ok(false) => break,
@@ -834,7 +844,7 @@ impl Engine {
                     }
                 }
             }
-            let _ = engine.call(move |a| a.disconnect(sid)).await;
+            let _ = engine.mutate(move |a| Box::pin(a.disconnect(sid))).await;
         });
         Ok(ReceiverStream::new(rx))
     }

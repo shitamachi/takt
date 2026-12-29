@@ -39,6 +39,23 @@ impl Engine {
             .rpc("control", method, start, result.as_ref().err());
         result
     }
+    async fn mutation_rpc<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        f: impl for<'a> FnOnce(&'a mut Actor) -> futures_util::future::BoxFuture<'a, Result<T>>
+        + Send
+        + 'static,
+    ) -> std::result::Result<Response<T>, Status> {
+        let start = std::time::Instant::now();
+        let result = self
+            .mutate(f)
+            .await
+            .map(Response::new)
+            .map_err(Status::from);
+        self.probes
+            .rpc("control", method, start, result.as_ref().err());
+        result
+    }
 }
 // Explicit redirects occur before executing the request. Never retry an
 // ambiguous forwarded mutation, and never forward a worker session.
@@ -86,10 +103,14 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, put_policy, write);
         let r = request.into_inner();
-        self.control_rpc("put_policy", move |a| {
-            a.port.transact(|tx| {
-                let policy = decode::policy(tx, r.policy.ok_or(Invalid)?)?;
-                Ok(tx.stage(Command::PutPolicy(policy))?)
+        self.mutation_rpc("put_policy", move |a| {
+            Box::pin(async move {
+                a.port
+                    .transact(|tx| {
+                        let policy = decode::policy(tx, r.policy.ok_or(Invalid)?)?;
+                        Ok(tx.stage(Command::PutPolicy(policy))?)
+                    })
+                    .await
             })
         })
         .await
@@ -127,17 +148,19 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, upsert_monitor, write);
         let r = request.into_inner();
-        self.control_rpc("upsert_monitor", move |a| {
-            let spec = r.spec.as_ref().ok_or(Invalid)?;
-            a.validate(spec.execution.as_ref())?;
-            let id = monitor(&spec.id)?;
-            let cancel = r.update_mode() == UpdateMode::ImmediateCancelInFlight;
-            let v = a.port.transact(|tx| Ok(decode::upsert(tx, r)?))?;
-            a.wake_entity(Entity::Monitor(id));
-            if cancel {
-                a.cancel(Entity::Monitor(id), true)?;
-            }
-            Ok(v)
+        self.mutation_rpc("upsert_monitor", move |a| {
+            Box::pin(async move {
+                let spec = r.spec.as_ref().ok_or(Invalid)?;
+                a.validate(spec.execution.as_ref())?;
+                let id = monitor(&spec.id)?;
+                let cancel = r.update_mode() == UpdateMode::ImmediateCancelInFlight;
+                let v = a.port.transact(|tx| Ok(decode::upsert(tx, r)?)).await?;
+                a.wake_entity(Entity::Monitor(id));
+                if cancel {
+                    a.cancel(Entity::Monitor(id), true).await?;
+                }
+                Ok(v)
+            })
         })
         .await
     }
@@ -147,14 +170,19 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, delete_monitor, write);
         let r = request.into_inner();
-        self.control_rpc("delete_monitor", move |a| {
-            let id = monitor(&r.id)?;
-            let v = a.port.command(Command::DeleteMonitor {
-                id,
-                expected: c::Revision(r.expected_revision),
-            })?;
-            a.cancel(Entity::Monitor(id), true)?;
-            Ok(v)
+        self.mutation_rpc("delete_monitor", move |a| {
+            Box::pin(async move {
+                let id = monitor(&r.id)?;
+                let v = a
+                    .port
+                    .command(Command::DeleteMonitor {
+                        id,
+                        expected: c::Revision(r.expected_revision),
+                    })
+                    .await?;
+                a.cancel(Entity::Monitor(id), true).await?;
+                Ok(v)
+            })
         })
         .await
     }
@@ -256,12 +284,16 @@ impl control_service_server::ControlService for Engine {
         let result = async {
             let term = self.cluster.as_ref().and_then(|c| c.term());
             let receipt = self
-                .call(move |a| {
-                    let spec = r.spec.ok_or(Invalid)?;
-                    a.validate(spec.execution.as_ref())?;
-                    a.port.transact(|tx| {
-                        let j = decode::job(tx, spec)?;
-                        Ok(tx.stage(Command::SubmitJob(j))?)
+                .mutate(move |a| {
+                    Box::pin(async move {
+                        let spec = r.spec.ok_or(Invalid)?;
+                        a.validate(spec.execution.as_ref())?;
+                        a.port
+                            .transact(|tx| {
+                                let j = decode::job(tx, spec)?;
+                                Ok(tx.stage(Command::SubmitJob(j))?)
+                            })
+                            .await
                     })
                 })
                 .await?;
@@ -288,11 +320,13 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, cancel_job, write);
         let r = request.into_inner();
-        self.control_rpc("cancel_job", move |a| {
-            let id = job(&r.id)?;
-            let v = a.port.command(Command::CancelJob(id))?;
-            a.cancel(Entity::Job(id), false)?;
-            Ok(v)
+        self.mutation_rpc("cancel_job", move |a| {
+            Box::pin(async move {
+                let id = job(&r.id)?;
+                let v = a.port.command(Command::CancelJob(id)).await?;
+                a.cancel(Entity::Job(id), false).await?;
+                Ok(v)
+            })
         })
         .await
     }
@@ -302,8 +336,12 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, acknowledge_failure, write);
         let r = request.into_inner();
-        self.control_rpc("acknowledge_failure", move |a| {
-            a.port.command(Command::AcknowledgeFailure(job(&r.id)?))
+        self.mutation_rpc("acknowledge_failure", move |a| {
+            Box::pin(async move {
+                a.port
+                    .command(Command::AcknowledgeFailure(job(&r.id)?))
+                    .await
+            })
         })
         .await
     }
@@ -313,8 +351,12 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
         route!(self, request, acknowledge_terminal, write);
         let r = request.into_inner();
-        self.control_rpc("acknowledge_terminal", move |a| {
-            a.port.command(Command::AcknowledgeTerminal(job(&r.id)?))
+        self.mutation_rpc("acknowledge_terminal", move |a| {
+            Box::pin(async move {
+                a.port
+                    .command(Command::AcknowledgeTerminal(job(&r.id)?))
+                    .await
+            })
         })
         .await
     }
@@ -324,19 +366,24 @@ impl control_service_server::ControlService for Engine {
     ) -> std::result::Result<Response<ReclaimJobsResponse>, Status> {
         route!(self, request, reclaim_jobs, write);
         let r = request.into_inner();
-        self.control_rpc("reclaim_jobs", move |a| {
-            let n = limit(r.limit, 1024)?;
-            let mut reclaimed = 0;
-            let v = a.port.transact(|tx| {
-                let result = tx.stage(Command::ReclaimJobs(n as u16))?;
-                if let StageResult::Reclaimed(m) = result {
-                    reclaimed = m as u32;
-                }
-                Ok(result)
-            })?;
-            Ok(ReclaimJobsResponse {
-                position: v.position,
-                reclaimed,
+        self.mutation_rpc("reclaim_jobs", move |a| {
+            Box::pin(async move {
+                let n = limit(r.limit, 1024)?;
+                let mut reclaimed = 0;
+                let v = a
+                    .port
+                    .transact(|tx| {
+                        let result = tx.stage(Command::ReclaimJobs(n as u16))?;
+                        if let StageResult::Reclaimed(m) = result {
+                            reclaimed = m as u32;
+                        }
+                        Ok(result)
+                    })
+                    .await?;
+                Ok(ReclaimJobsResponse {
+                    position: v.position,
+                    reclaimed,
+                })
             })
         })
         .await

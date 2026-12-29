@@ -4,12 +4,12 @@
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     time::Duration,
 };
 use takt_core::{FencingToken, ResourceDemand};
 use tokio::{
-    sync::oneshot,
+    sync::{Notify, oneshot},
     time::{Instant, sleep_until},
 };
 
@@ -120,7 +120,7 @@ struct Ticket {
     probe: bool,
 }
 struct Lease {
-    expiry: Option<tokio::task::AbortHandle>,
+    serial: u64,
     key: LeaseKey,
     deadline: Instant,
     next: u64,
@@ -130,6 +130,7 @@ struct Lease {
 }
 struct Waiter {
     cause: Cause,
+    debit: Debit,
     wake: oneshot::Sender<()>,
 }
 struct Pool {
@@ -194,12 +195,21 @@ impl Pool {
         }
         Some(w)
     }
+    // A wake is permission to recheck the whole batch, never a debit.
+    // A successful charge passes the wake along if there is still room.
     fn wake(&mut self) {
-        self.counts = [0; 3];
-        for (_, w) in std::mem::take(&mut self.waiters) {
-            let _ = w.wake.send(());
+        while let Some((&id, waiter)) = self.waiters.first_key_value() {
+            if self.blocks(Instant::now(), &waiter.debit).is_some() {
+                break;
+            }
+            if let Some(waiter) = self.remove(id)
+                && waiter.wake.send(()).is_ok()
+            {
+                break;
+            }
         }
     }
+
     fn finish(&mut self, t: Ticket, result: CallOutcome, now: Instant) {
         self.used = self.used.saturating_sub(t.units);
         if let Some(c) = &self.policy.circuit
@@ -231,7 +241,7 @@ impl Pool {
 }
 #[derive(Default)]
 struct State {
-    timers: Option<tokio::runtime::Handle>,
+    deadlines: BTreeMap<(Instant, u64), LeaseKey>,
     pools: Vec<Pool>,
     names: HashMap<String, Id>,
     leases: HashMap<LeaseKey, Lease>,
@@ -239,7 +249,56 @@ struct State {
     evaluations: u64,
 }
 #[derive(Clone, Default)]
-pub struct Governor(Arc<Mutex<State>>);
+pub struct Governor(Arc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    changed: Arc<Notify>,
+    timer: OnceLock<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Synchronous users without a runtime observe the same deadlines.
+        let now = Instant::now();
+        while let Some((&(deadline, _), &key)) = state.deadlines.first_key_value()
+            && deadline <= now
+        {
+            state.close(key);
+        }
+        state
+    }
+
+    async fn expire(owner: Weak<Self>, changed: Arc<Notify>) {
+        loop {
+            let deadline = {
+                let Some(inner) = owner.upgrade() else { return };
+                let state = inner.lock();
+                state.deadlines.first_key_value().map(|(&(at, _), _)| at)
+            };
+            if let Some(at) = deadline {
+                tokio::select! {
+                    _ = sleep_until(at) => {}
+                    _ = changed.notified() => {}
+                }
+            } else {
+                changed.notified().await;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Debit {
     pool: Id,
     tokens: u32,
@@ -258,8 +317,12 @@ pub struct Subscription {
 }
 impl Subscription {
     pub async fn wait(mut self) {
+        self.gov.ensure_timer();
         if let Some(at) = self.at {
-            tokio::select! {_=sleep_until(at)=>(),_=&mut self.rx=>()}
+            tokio::select! {
+                _ = sleep_until(at) => {}
+                _ = &mut self.rx => {}
+            }
         } else {
             let _ = (&mut self.rx).await;
         }
@@ -269,7 +332,15 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut s = self.gov.lock();
         if let Some(p) = s.pools.get_mut(self.pool) {
+            let first = p
+                .waiters
+                .first_key_value()
+                .is_some_and(|(&id, _)| id == self.id);
             p.remove(self.id);
+            // Cancellation can race a successful send. Hand its slot on.
+            if first || self.rx.try_recv().is_ok() {
+                p.wake();
+            }
         }
         if let Some(l) = self.lease.and_then(|i| s.leases.get_mut(&i)) {
             l.waiting.remove(&self.id);
@@ -354,7 +425,14 @@ impl State {
                 if let Some(n) = p.counts.get_mut(cause as usize) {
                     *n += 1;
                 }
-                p.waiters.insert(id, Waiter { cause, wake });
+                p.waiters.insert(
+                    id,
+                    Waiter {
+                        cause,
+                        debit: *d,
+                        wake,
+                    },
+                );
                 let mut until = at;
                 if let Some(l) = lease.and_then(|i| self.leases.get_mut(&i)) {
                     l.waiting.insert(id, d.pool);
@@ -408,19 +486,31 @@ impl State {
                     },
                 );
             }
+            p.wake();
         }
         Ok(grants)
     }
 }
 impl Governor {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock()
     }
+
+    fn ensure_timer(&self) {
+        if self.0.timer.get().is_none()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            self.0.timer.get_or_init(|| {
+                runtime.spawn(Inner::expire(
+                    Arc::downgrade(&self.0),
+                    self.0.changed.clone(),
+                ))
+            });
+        }
+    }
+
     pub fn new(policies: BTreeMap<String, ResourcePoolPolicy>) -> Result<Self, Error> {
-        let mut s = State {
-            timers: tokio::runtime::Handle::try_current().ok(),
-            ..Default::default()
-        };
+        let mut s = State::default();
         for (name, p) in policies {
             if name.is_empty()
                 || name.len() > 64
@@ -450,7 +540,11 @@ impl Governor {
                 waiters: BTreeMap::new(),
             });
         }
-        Ok(Self(Arc::new(Mutex::new(s))))
+        Ok(Self(Arc::new(Inner {
+            state: Mutex::new(s),
+            changed: Arc::default(),
+            timer: OnceLock::new(),
+        })))
     }
     pub fn policies(&self) -> Vec<(String, ResourcePoolPolicy)> {
         self.lock()
@@ -497,6 +591,7 @@ impl Governor {
         deadline: Instant,
         resources: &[ResourceDemand],
     ) -> Result<Option<Subscription>, Error> {
+        self.ensure_timer();
         let mut s = self.lock();
         let now = Instant::now();
         if deadline <= now || s.leases.contains_key(&key) {
@@ -506,27 +601,17 @@ impl Governor {
         if let Some(w) = s.check(self, &ds, None, now, true)? {
             return Ok(Some(w));
         }
-        // Hub deadlines also drive durable timeouts. The independent timer
-        // ensures resource cleanup even when that owner is waiting on disk.
-        let expiry = s
-            .timers
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-            .map(|handle| {
-                let state = Arc::downgrade(&self.0);
-                handle
-                    .spawn(async move {
-                        sleep_until(deadline).await;
-                        if let Some(state) = state.upgrade() {
-                            Governor(state).close(key);
-                        }
-                    })
-                    .abort_handle()
-            });
+        let earlier = s
+            .deadlines
+            .first_key_value()
+            .is_none_or(|(&(at, _), _)| deadline < at);
+        s.serial = s.serial.checked_add(1).ok_or(Error::Invalid)?;
+        let serial = s.serial;
+        s.deadlines.insert((deadline, serial), key);
         s.leases.insert(
             key,
             Lease {
-                expiry,
+                serial,
                 key,
                 deadline,
                 next: 0,
@@ -536,6 +621,10 @@ impl Governor {
             },
         );
         s.charge(key, ds, now)?;
+        drop(s);
+        if earlier {
+            self.0.changed.notify_one();
+        }
         Ok(None)
     }
     pub async fn acquire_batch(
@@ -608,26 +697,26 @@ impl Governor {
         Ok(())
     }
     pub fn close(&self, key: LeaseKey) {
-        let mut s = self.lock();
-        if !s.leases.get(&key).is_some_and(|l| l.key == key) {
-            return;
-        }
-        if let Some(l) = s.leases.remove(&key) {
-            if let Some(handle) = l.expiry {
-                handle.abort();
-            }
+        self.lock().close(key);
+    }
+}
+
+impl State {
+    fn close(&mut self, key: LeaseKey) {
+        if let Some(l) = self.leases.remove(&key) {
+            self.deadlines.remove(&(l.deadline, l.serial));
             for (id, pool) in l.waiting {
-                if let Some(w) = s.pools.get_mut(pool).and_then(|p| p.remove(id)) {
+                if let Some(w) = self.pools.get_mut(pool).and_then(|p| p.remove(id)) {
                     let _ = w.wake.send(());
                 }
             }
             for (_, t) in l.calls {
-                if let Some(p) = s.pools.get_mut(t.pool) {
+                if let Some(p) = self.pools.get_mut(t.pool) {
                     p.finish(t, CallOutcome::Neutral, Instant::now());
                 }
             }
             for (id, h) in l.held {
-                if let Some(p) = s.pools.get_mut(id) {
+                if let Some(p) = self.pools.get_mut(id) {
                     p.used -= h.units;
                     p.wake();
                 }

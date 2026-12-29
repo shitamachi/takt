@@ -12,11 +12,21 @@ type Write = (Record, mpsc::Sender<()>);
 const FILE: &str = "commits.log";
 const WIDTH: usize = 52;
 const LIMIT: usize = 8192;
-#[derive(Clone)]
 pub struct CommitLog {
+    worker: Option<IoThread>,
     initial: Arc<BTreeMap<Identity, Id>>,
     tx: mpsc::Sender<Write>,
 }
+impl Clone for CommitLog {
+    fn clone(&self) -> Self {
+        Self {
+            initial: self.initial.clone(),
+            tx: self.tx.clone(),
+            worker: None,
+        }
+    }
+}
+
 fn append(buf: &mut Vec<u8>, (identity, term, index): Record) {
     let from = buf.len();
     buf.extend(identity);
@@ -64,41 +74,48 @@ impl CommitLog {
         let initial = Arc::new(positions.clone());
         let (tx, rx) = mpsc::channel::<Write>();
         let root = root.to_owned();
-        std::thread::Builder::new()
-            .name("takt-raft-commits".into())
-            .spawn(move || -> io::Result<()> {
-                let _lock = lock;
-                let mut buf = Vec::new();
-                let mut batch = Vec::new();
-                while let Ok(first) = rx.recv() {
-                    batch.push(first);
-                    batch.extend(rx.try_iter().take(255));
-                    buf.clear();
-                    for &(record, _) in &batch {
-                        let (identity, t, i) = record;
-                        positions.insert(identity, log_id(t, i));
-                        append(&mut buf, record);
-                    }
-                    count += batch.len();
-                    if count >= LIMIT {
-                        buf.clear();
-                        for (&identity, id) in &positions {
-                            append(&mut buf, (identity, id.leader_id.term, id.index));
-                        }
-                        atomic(&disk, &root, FILE, &buf).map_err(super::disk)?;
-                        file = disk.open(&root.join(FILE))?;
-                        count = positions.len();
-                    } else {
-                        file.write_vectored_all(&[IoSlice::new(&buf)])?;
-                        file.sync_data()?;
-                    }
-                    for (_, reply) in batch.drain(..) {
-                        let _ = reply.send(());
-                    }
+        let worker = IoThread::spawn("takt-raft-commits", move || -> io::Result<()> {
+            let _lock = lock;
+            let mut buf = Vec::new();
+            let mut batch = Vec::new();
+            while let Ok(first) = rx.recv() {
+                batch.push(first);
+                batch.extend(rx.try_iter().take(255));
+                buf.clear();
+                for &(record, _) in &batch {
+                    let (identity, t, i) = record;
+                    positions.insert(identity, log_id(t, i));
+                    append(&mut buf, record);
                 }
-                Ok(())
-            })?;
-        Ok(Self { initial, tx })
+                count += batch.len();
+                if count >= LIMIT {
+                    buf.clear();
+                    for (&identity, id) in &positions {
+                        append(&mut buf, (identity, id.leader_id.term, id.index));
+                    }
+                    atomic(&disk, &root, FILE, &buf).map_err(super::disk)?;
+                    file = disk.open(&root.join(FILE))?;
+                    count = positions.len();
+                } else {
+                    file.write_vectored_all(&[IoSlice::new(&buf)])?;
+                    file.sync_data()?;
+                }
+                for (_, reply) in batch.drain(..) {
+                    let _ = reply.send(());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            initial,
+            tx,
+            worker: Some(worker),
+        })
+    }
+
+    /// Only the original owner can transfer the thread to a supervisor.
+    pub fn take_worker(&mut self) -> Option<IoThread> {
+        self.worker.take()
     }
     pub(super) fn initial(&self, id: &Identity) -> Option<Id> {
         self.initial.get(id).copied()

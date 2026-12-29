@@ -283,3 +283,11 @@ retain their existing labels. Only the node registry exports pool usage.
 An SDK redirect identifies its own shard. A mismatch with a guessed shard
 requires rediscovery. Administrative commands follow at most one matching
 redirect to an explicitly configured endpoint.
+
+### Rust SDK routing and session ownership
+
+The client shares one topology subscription across shard sessions. A job lookup
+or cancellation must use the submission key in a multi-shard cluster. Helpers
+without routing information fail closed when the topology has multiple shards.
+Policy writes use an explicit shard number. Handler diagnostics record safe
+error classifications only. Raw application errors can contain request data.

@@ -324,8 +324,14 @@ impl RemoteWorker {
             };
             match result {
                 Ok(()) => return Ok(()),
-                Err(Error::NotLeader { epoch, addr }) => {
-                    routes.accept(epoch, &addr);
+                Err(Error::NotLeader {
+                    shard_id,
+                    epoch,
+                    addr,
+                }) => {
+                    if shard_id == routes.1 {
+                        routes.accept(shard_id, epoch, &addr);
+                    }
                 }
                 Err(
                     Error::Interrupted

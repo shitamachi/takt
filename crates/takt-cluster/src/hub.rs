@@ -149,9 +149,9 @@ impl WorkerSessionHub {
     }
 }
 impl Actor {
-    fn close_lease(&self, key: LeaseKey) {
+    fn close_lease(&mut self, key: LeaseKey) {
         self.gov.close(key);
-        if let Some(r) = &self.port.raft {
+        if let Some(r) = &mut self.port.raft {
             r.release_peers(key);
         }
     }
@@ -628,22 +628,24 @@ impl Actor {
         d.deadline_ms = time.0.saturating_add(spec.timeout_ms);
         let id = self.hub.next()?;
         let key = LeaseKey { id, token };
-        let remote = self.port.raft.as_ref().filter(|r| r.shared.distributed());
-        let local = remote.map(|r| r.local_demands(&spec.resources));
-        let reservation =
-            match self
-                .gov
-                .reserve(key, until, local.as_deref().unwrap_or(&spec.resources))
-            {
-                Err(GovError::Invalid) => {
-                    // Persisted work may refer to a removed or downsized pool.
-                    // Editing/removing the head or restarting re-evaluates this group.
-                    self.block(b);
-                    self.hub.invalid.insert(entity, b);
-                    return Ok(true);
-                }
-                other => other?,
-            };
+        let remote = match &self.port.raft {
+            Some(r) => r.reservations(&spec.resources)?,
+            None => None,
+        };
+        let local = remote.as_ref().map(|plan| plan.local.as_slice());
+        let reservation = match self
+            .gov
+            .reserve(key, until, local.unwrap_or(&spec.resources))
+        {
+            Err(GovError::Invalid) => {
+                // Persisted work may refer to a removed or downsized pool.
+                // Editing/removing the head or restarting re-evaluates this group.
+                self.block(b);
+                self.hub.invalid.insert(entity, b);
+                return Ok(true);
+            }
+            other => other?,
+        };
         if let Some(w) = reservation {
             self.block(b);
             let handle = self.waits.spawn(async move {
@@ -653,19 +655,7 @@ impl Actor {
             self.hub.pending.insert(entity, (b, handle));
             return Ok(true);
         }
-        if let Some(r) = remote
-            && !r.prepare(key, d.deadline_ms, &spec.resources)
-        {
-            r.release_peers(key);
-            self.gov.close(key);
-            self.block(b);
-            let handle = self.waits.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                entity
-            });
-            self.hub.pending.insert(entity, (b, handle));
-            return Ok(true);
-        }
+        let deadline = d.deadline_ms;
         let mut batch = vec![(
             Flight {
                 entity,
@@ -700,7 +690,7 @@ impl Actor {
                     // The suffix is already staged. Discard the overlay and
                     // retry with a fresh deadline, never commit an unowned lease.
                     for (f, _) in batch {
-                        self.close_lease(f.key);
+                        self.gov.close(f.key);
                     }
                     return Err(e.into());
                 }
@@ -720,7 +710,23 @@ impl Actor {
                 ));
             }
         }
-        if let Err(e) = self.port.commit(tx.into_delta_batch()) {
+        // Finish the overlay before pumping machine events. The delta
+        // remains uncommitted until all required owners have confirmed.
+        let delta = tx.into_delta_batch();
+        if let Some(plan) = remote
+            && let Some(r) = &mut self.port.raft
+            && !r.prepare(&mut self.port.state, key, deadline, plan)
+        {
+            self.close_lease(key);
+            self.block(b);
+            let handle = self.waits.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                entity
+            });
+            self.hub.pending.insert(entity, (b, handle));
+            return Ok(true);
+        }
+        if let Err(e) = self.port.commit(delta) {
             for (f, _) in batch {
                 self.close_lease(f.key);
             }

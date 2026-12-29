@@ -11,11 +11,35 @@ pub(super) struct Directory {
     pub top: ArcSwap<ClusterTopology>,
     pub changes: watch::Sender<u64>,
     pub policies: BTreeMap<String, ResourcePoolPolicy>,
+    pub charge_pools: Vec<String>,
     channels: BTreeMap<u64, Channel>,
     listen: SocketAddr,
     tls: Option<ClientTlsConfig>,
     pub public_tls: Option<ClientTlsConfig>,
     serial: tokio::sync::Mutex<()>,
+}
+// Validate every resulting membership before issuing the first edit.
+// Count missing descriptors as unavailable and never count learners.
+fn check_removal(t: &ClusterTopology, id: u64) -> Result<(), Status> {
+    for route in &t.shards {
+        let mut remaining = 0;
+        let mut healthy = 0;
+        for &voter in &route.voters {
+            if voter == id {
+                continue;
+            }
+            remaining += 1;
+            if t.nodes.iter().any(|n| n.node_id == voter && !n.unavailable) {
+                healthy += 1;
+            }
+        }
+        if healthy <= remaining / 2 {
+            return Err(Status::failed_precondition(
+                "removal would lose voter quorum",
+            ));
+        }
+    }
+    Ok(())
 }
 fn unavailable<T>(_: T) -> Status {
     Status::unavailable("metadata unavailable")
@@ -104,6 +128,11 @@ impl Directory {
             tls,
             listen,
             public_tls,
+            charge_pools: policies
+                .iter()
+                .filter(|(_, p)| p.acquire_on_charge)
+                .map(|(k, _)| k.clone())
+                .collect(),
             policies,
             serial: Default::default(),
         }
@@ -155,6 +184,20 @@ impl Directory {
         .await?;
         self.publish(t.clone());
         Ok(t)
+    }
+    async fn probe(&self, t: &mut ClusterTopology) {
+        let cid = &t.cluster_id;
+        futures_util::future::join_all(t.nodes.iter_mut().map(|n| async move {
+            n.unavailable = n.node_id != self.id
+                && !matches!(
+                    tokio::time::timeout(Duration::from_millis(300), async {
+                        self.peer(n)?.health(network::encode(cid, 0, &())?).await
+                    })
+                    .await,
+                    Ok(Ok(_))
+                );
+        }))
+        .await;
     }
     fn place(&self, t: &mut ClusterTopology) {
         t.pool_owners = self
@@ -224,18 +267,7 @@ impl Directory {
             }
         }
         if probe {
-            let cid = &t.cluster_id;
-            futures_util::future::join_all(t.nodes.iter_mut().map(|n| async move {
-                n.unavailable = n.node_id != self.id
-                    && !matches!(
-                        tokio::time::timeout(Duration::from_millis(300), async {
-                            self.peer(n)?.health(network::encode(cid, 0, &())?).await
-                        })
-                        .await,
-                        Ok(Ok(_))
-                    );
-            }))
-            .await;
+            self.probe(&mut t).await;
         }
         self.place(&mut t);
         if t != *current || t.epoch == 0 {
@@ -323,6 +355,10 @@ impl Directory {
                 {
                     return Err(bad());
                 }
+                check_removal(&t, id)?;
+                // Close the gap between the periodic health check and removal.
+                self.probe(&mut t).await;
+                check_removal(&t, id)?;
                 t.nodes.retain(|n| n.node_id != id);
                 Edit::Remove(id)
             }
@@ -364,5 +400,41 @@ impl Directory {
         }
         self.place(&mut t);
         self.store(meta, t).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn removal_requires_majority_on_every_resulting_group() {
+        let route = |shard_id, voters| ShardRoute {
+            shard_id,
+            voters,
+            ..Default::default()
+        };
+        let mut t = ClusterTopology {
+            nodes: (1..=4)
+                .map(|node_id| NodeInfo {
+                    node_id,
+                    draining: node_id == 2,
+                    unavailable: node_id == 3,
+                    ..Default::default()
+                })
+                .collect(),
+            shards: vec![route(0, vec![1, 2, 4]), route(1, vec![1, 2, 3])],
+            ..Default::default()
+        };
+        // Voter 4 is healthy but cannot contribute to shard 1's quorum.
+        assert!(check_removal(&t, 2).is_err());
+        assert!(check_removal(&t, 3).is_ok());
+        t.shards.reverse();
+        assert!(check_removal(&t, 2).is_err());
+        for n in &mut t.nodes {
+            n.unavailable = false;
+        }
+        assert!(check_removal(&t, 2).is_ok());
+        t.shards.push(route(2, vec![2]));
+        assert!(check_removal(&t, 2).is_err());
     }
 }

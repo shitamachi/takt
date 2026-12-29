@@ -268,3 +268,12 @@ Workers register one stream per data shard. Credits are per stream.
 A cross-shard EmitBatch fails before staging any child. Pool routes are
 part of the versioned topology. Private reservation traffic shares the
 internal Raft listener and its authentication policy.
+
+In Multi-Raft the RPC counter and duration families always carry a shard
+label. Control uses the numeric shard ID, including 1. Node-wide Worker
+and Governor ingress use `shard="node"` because registration and rejected
+requests can precede a trustworthy shard selection. Single-shard series
+retain their existing labels. Only the node registry exports pool usage.
+An SDK redirect identifies its own shard. A mismatch with a guessed shard
+requires rediscovery. Administrative commands follow at most one matching
+redirect to an explicitly configured endpoint.

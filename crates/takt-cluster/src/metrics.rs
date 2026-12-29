@@ -37,8 +37,23 @@ fn series(r: &mut Registry, name: &str) -> Histograms {
     r.register(name, name, f.clone());
     f
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Single,
+    Shard(u32),
+    Node,
+}
+impl Scope {
+    fn shard(self) -> Option<u32> {
+        match self {
+            Self::Single => Some(1),
+            Self::Shard(id) => Some(id),
+            Self::Node => None,
+        }
+    }
+}
 struct Metrics {
-    id: u32,
+    scope: Scope,
     ready: AtomicBool,
     joined: AtomicBool,
     cache: arc_swap::ArcSwapOption<String>,
@@ -59,7 +74,12 @@ struct Metrics {
 pub struct Probes(Arc<Metrics>);
 impl Probes {
     fn labels(&self) -> Labels {
-        vec![("shard", self.0.id.to_string())]
+        let id = self
+            .0
+            .scope
+            .shard()
+            .map_or_else(|| "node".into(), |id| id.to_string());
+        vec![("shard", id)]
     }
 }
 fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
@@ -89,9 +109,12 @@ impl Probes {
         })
     }
     pub(crate) fn new(gov: &Governor, ha: bool) -> Self {
-        Self::group(gov, ha, 1)
+        Self::registry(gov, ha, Scope::Single)
     }
-    pub(crate) fn group(gov: &Governor, ha: bool, id: u32) -> Self {
+    pub(crate) fn group(gov: &Governor, id: u32) -> Self {
+        Self::registry(gov, true, Scope::Shard(id))
+    }
+    fn registry(gov: &Governor, ha: bool, scope: Scope) -> Self {
         let mut registry = Registry::default();
         let mut gauges = HashMap::new();
         for name in [
@@ -119,6 +142,10 @@ impl Probes {
             "takt_governor_waiters",
             "takt_governor_circuit_state",
         ] {
+            let node = name == "takt_build_info" || name.starts_with("takt_governor_");
+            if scope != Scope::Single && node != (scope == Scope::Node) {
+                continue;
+            }
             let f = Gauges::default();
             registry.register(name, name, f.clone());
             gauges.insert(name, f);
@@ -137,12 +164,14 @@ impl Probes {
         let written = Counter::default();
         let fsync = seconds();
         let batch = Histogram::new(exponential_buckets(1., 2., 9));
-        let r = registry.sub_registry_with_label(("shard".into(), id.to_string().into()));
-        r.register("takt_wal_written_bytes", "WAL frame bytes", written.clone());
-        r.register("takt_wal_fsync_duration_seconds", "WAL sync", fsync.clone());
-        r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
+        if let Some(id) = scope.shard() {
+            let r = registry.sub_registry_with_label(("shard".into(), id.to_string().into()));
+            r.register("takt_wal_written_bytes", "WAL frame bytes", written.clone());
+            r.register("takt_wal_fsync_duration_seconds", "WAL sync", fsync.clone());
+            r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
+        }
         let probes = Self(Arc::new(Metrics {
-            id,
+            scope,
             ready: AtomicBool::new(false),
             joined: AtomicBool::new(!ha),
             cache: Default::default(),
@@ -223,27 +252,29 @@ impl Probes {
         self.collect_metrics()
     }
     fn collect_metrics(&self) -> String {
-        for u in self.0.gov.usage() {
-            let l = vec![("pool", u.name)];
-            self.set("takt_governor_pool_used", l.clone(), u.used.into());
-            self.set("takt_governor_pool_limit", l.clone(), u.limit.into());
-            for (cause, n) in ["capacity", "rate", "circuit"].into_iter().zip(u.waiting) {
-                self.set(
-                    "takt_governor_waiters",
-                    add(l.clone(), "cause", cause),
-                    n.into(),
-                );
-            }
-            for (state, v) in [
-                ("closed", CircuitState::Closed),
-                ("open", CircuitState::Open),
-                ("half_open", CircuitState::HalfOpen),
-            ] {
-                self.set(
-                    "takt_governor_circuit_state",
-                    add(l.clone(), "state", state),
-                    u64::from(u.state == v),
-                );
+        if !matches!(self.0.scope, Scope::Shard(_)) {
+            for u in self.0.gov.usage() {
+                let l = vec![("pool", u.name)];
+                self.set("takt_governor_pool_used", l.clone(), u.used.into());
+                self.set("takt_governor_pool_limit", l.clone(), u.limit.into());
+                for (cause, n) in ["capacity", "rate", "circuit"].into_iter().zip(u.waiting) {
+                    self.set(
+                        "takt_governor_waiters",
+                        add(l.clone(), "cause", cause),
+                        n.into(),
+                    );
+                }
+                for (state, v) in [
+                    ("closed", CircuitState::Closed),
+                    ("open", CircuitState::Open),
+                    ("half_open", CircuitState::HalfOpen),
+                ] {
+                    self.set(
+                        "takt_governor_circuit_state",
+                        add(l.clone(), "state", state),
+                        u64::from(u.state == v),
+                    );
+                }
             }
         }
         let mut out = String::new();
@@ -311,7 +342,7 @@ impl Probes {
                 format!("{:?}", e.map_or(tonic::Code::Ok, tonic::Status::code)),
             ),
         ];
-        if self.0.id != 1 {
+        if self.0.scope != Scope::Single {
             l.extend(self.labels());
         }
         self.0.rpc.get_or_create(&l).inc();
@@ -495,41 +526,66 @@ impl Probes {
 }
 
 impl Probes {
+    // Merge the encoded families off the scrape path. The node registry
+    // owns ingress and pools. Each shard owns only its replica samples.
+    fn merged(&self, groups: &[Probes]) -> String {
+        #[derive(Default)]
+        struct FamilyText {
+            help: String,
+            kind: String,
+            samples: String,
+        }
+        let mut families = std::collections::BTreeMap::<String, FamilyText>::new();
+        for source in std::iter::once(self.collect_metrics()).chain(groups.iter().map(Self::render))
+        {
+            let mut current = None;
+            for line in source.lines() {
+                if let Some(help) = line.strip_prefix("# HELP ") {
+                    current = help
+                        .split_whitespace()
+                        .next()
+                        .map(|name| families.entry(name.to_owned()).or_default());
+                }
+                let Some(family) = current.as_deref_mut() else {
+                    continue;
+                };
+                let target = if line.starts_with("# HELP ") {
+                    &mut family.help
+                } else if line.starts_with("# TYPE ") {
+                    &mut family.kind
+                } else if line == "# EOF" || line.is_empty() {
+                    continue;
+                } else {
+                    family.samples.push_str(line);
+                    family.samples.push('\n');
+                    continue;
+                };
+                if target.is_empty() {
+                    target.push_str(line);
+                    target.push('\n');
+                }
+            }
+        }
+        let mut text = String::new();
+        for family in families.into_values() {
+            text.push_str(&family.help);
+            text.push_str(&family.kind);
+            text.push_str(&family.samples);
+        }
+        text.push_str("# EOF\n");
+        text
+    }
     pub(crate) fn aggregate(
         eligible: impl Fn() -> bool + Send + 'static,
         gov: &Governor,
         groups: Vec<Probes>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Self {
-        let output = Self::new(gov, true);
+        let output = Self::registry(gov, true, Scope::Node);
         let p = output.clone();
         tokio::spawn(async move {
             loop {
-                let mut families = std::collections::BTreeMap::<String, String>::new();
-                for group in &groups {
-                    let mut family = String::new();
-                    for line in group.render().lines() {
-                        if line == "# EOF" {
-                            continue;
-                        }
-                        if let Some(help) = line.strip_prefix("# HELP ") {
-                            family = help
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or_default()
-                                .to_owned();
-                        }
-                        if group.0.id != 1 && (line.starts_with('#') || !line.contains("shard=\""))
-                        {
-                            continue;
-                        }
-                        let text = families.entry(family.clone()).or_default();
-                        text.push_str(line);
-                        text.push('\n');
-                    }
-                }
-                let mut text = families.into_values().collect::<String>();
-                text.push_str("# EOF\n");
+                let text = p.merged(&groups);
                 p.0.cache.store(Some(Arc::new(text)));
                 p.0.joined.store(
                     eligible() && groups.iter().all(|g| g.readiness().is_success()),

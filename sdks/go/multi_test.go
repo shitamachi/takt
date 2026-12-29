@@ -3,9 +3,12 @@ package takt
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -18,11 +21,12 @@ import (
 )
 
 type deployment struct {
-	t     *testing.T
-	bin   string
-	dirs  []string
-	procs []*exec.Cmd
-	cli   *Client
+	t      *testing.T
+	bin    string
+	dirs   []string
+	probes []string
+	procs  []*exec.Cmd
+	cli    *Client
 }
 
 func (d *deployment) boot(i int) {
@@ -66,7 +70,8 @@ func (d *deployment) close() {
 func deploy(t *testing.T, total int, policies string) *deployment {
 	d := &deployment{t: t, bin: daemon(t), procs: make([]*exec.Cmd, 3)}
 	t.Cleanup(d.close)
-	a := endpoints(t, 6)
+	a := endpoints(t, 9)
+	d.probes = a[6:]
 	tls := peerTLS(t)
 	members := ""
 	for i := range 3 {
@@ -76,7 +81,7 @@ func deploy(t *testing.T, total int, policies string) *deployment {
 		dir := t.TempDir()
 		d.dirs = append(d.dirs, dir)
 		cfg := fmt.Sprintf(`grpc_addr=%q
-http_addr="127.0.0.1:0"
+http_addr=%q
 data_dir="./replica"
 [cluster]
 total_shards=%d
@@ -88,7 +93,7 @@ forwarding=false
 members=[%s]
 %s
 %s
-`, a[i], total, i+1, a[3+i], members, tls, policies)
+`, a[i], a[6+i], total, i+1, a[3+i], members, tls, policies)
 		must(t, os.WriteFile(filepath.Join(dir, "node.toml"), []byte(cfg), 0600))
 		d.boot(i)
 	}
@@ -214,6 +219,18 @@ concurrency=2
 acquire_on_charge=true
 `
 
+func (d *deployment) metrics(i int) string {
+	d.t.Helper()
+	req, err := http.NewRequestWithContext(d.t.Context(), http.MethodGet, "http://"+d.probes[i]+"/metrics", nil)
+	must(d.t, err)
+	resp, err := http.DefaultClient.Do(req)
+	must(d.t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	must(d.t, err)
+	return string(raw)
+}
+
 func TestMultiOwner(t *testing.T) {
 	d := deploy(t, 16, compound)
 	top, err := v1.NewClusterServiceClient(d.cli.conn).GetTopology(t.Context(), &v1.Empty{})
@@ -282,6 +299,14 @@ func TestMultiOwner(t *testing.T) {
 	if peak.Load() != 2 || completed.Load() != 64 || bad.Load() != 0 {
 		t.Fatalf("peak=%d complete=%d bad=%d", peak.Load(), completed.Load(), bad.Load())
 	}
+	eventually(t, func() bool {
+		redirected := d.metrics(int(best % 3))
+		owner := d.metrics(int(best - 1))
+		return strings.Contains(redirected, `takt_rpc_requests_total{service="governor",method="acquire_batch",code="FailedPrecondition",shard="node"} 1`) &&
+			strings.Contains(owner, `takt_rpc_requests_total{service="governor",method="acquire_batch",code="InvalidArgument",shard="node"} 128`) &&
+			strings.Contains(owner, `takt_rpc_requests_total{service="worker",method="session",code="Ok",shard="node"}`) &&
+			strings.Contains(owner, `takt_governor_acquire_duration_seconds_count{pool="left",outcome="granted"} 64`)
+	})
 	t.Logf("owner=%d peak=%d completed=%d rejected=%d", best, peak.Load(), completed.Load(), 2*completed.Load()-bad.Load())
 	for _, cc := range d.cli.routes.seeds {
 		u, e := v1.NewGovernorServiceClient(cc).GetPoolUsage(t.Context(), &v1.Empty{})
@@ -426,4 +451,63 @@ func TestCrossShardEmit(t *testing.T) {
 			t.Fatalf("non-atomic batch %v", err)
 		}
 	}
+}
+
+func TestUnusedRemotePoolKeepsMonitorBatch(t *testing.T) {
+	d := deploy(t, 3, `
+[pools.idle]
+affinity_group="separate"
+concurrency=1
+acquire_on_charge=false
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	// All 64 monitors are due on one shard before a worker registers.
+	top, err := v1.NewClusterServiceClient(d.cli.conn).GetTopology(ctx, &v1.Empty{})
+	must(t, err)
+	var shard uint32
+	for _, s := range top.Shards {
+		if s.ShardId != 0 && s.LeaderNodeId != top.PoolOwners["idle"] {
+			shard = s.ShardId
+			break
+		}
+	}
+	if shard == 0 || top.PoolOwners["idle"] == 0 {
+		t.Fatal("missing remote owner")
+	}
+	key := "batch"
+	for n := 1; dataShard(3, key, "") != shard; n++ {
+		key = id(n)
+	}
+	for i := 1; i <= 64; i++ {
+		m := Monitor{&v1.MonitorSpec{
+			Id: id(i), ShardKey: key, Work: &v1.WorkPayload{Kind: "batch"}, Execution: execution(), Enabled: true,
+			CursorMode: v1.CursorUpdateMode_CURSOR_UPDATE_MODE_CONTINUE,
+			Cadence:    &v1.MonitorSpec_CompletionDriven{CompletionDriven: &v1.CompletionDrivenCadence{MinSpacingMs: 10}},
+		}}
+		r, err := d.cli.Upsert(ctx, m, 0, UpdateApplyWhenIdle)
+		must(t, err)
+		if r.Position.ShardId != shard {
+			t.Fatal("misrouted monitor")
+		}
+	}
+	stream, err := v1.NewWorkerServiceClient(d.cli.routes.connection(shard, "")).Session(ctx)
+	must(t, err)
+	must(t, stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: &v1.WorkerRegister{WorkerId: "batch", MaxCredits: 64, ShardId: shard, Kinds: []string{"batch"}}}}))
+	frame, err := stream.Recv()
+	must(t, err)
+	if frame.GetRegistered() == nil {
+		t.Fatal("missing registration")
+	}
+	var position uint64
+	for range 64 {
+		frame, err = stream.Recv()
+		must(t, err)
+		token := frame.GetDispatch().GetFencingToken()
+		if token.GetShardId() != shard || token.LogIndex == 0 || (position != 0 && position != token.LogIndex) {
+			t.Fatal("64 dispatches did not share a Raft entry")
+		}
+		position = token.LogIndex
+	}
+	t.Logf("64 monitors on shard %d dispatched at index %d", shard, position)
 }

@@ -122,6 +122,26 @@ impl RemoteClient {
     pub fn cluster(&self, shard: u32) -> ClusterServiceClient<Connection> {
         ClusterServiceClient::new(self.group(shard).current())
     }
+    /// Retry a cluster operation once, only on an explicit redirect for this
+    /// group to a configured endpoint. Transport failures remain ambiguous.
+    pub async fn cluster_command<T>(
+        &self,
+        shard: u32,
+        call: impl AsyncFn(
+            ClusterServiceClient<Connection>,
+        ) -> std::result::Result<tonic::Response<T>, Status>,
+    ) -> std::result::Result<tonic::Response<T>, Status> {
+        match call(self.cluster(shard)).await {
+            Err(e)
+                if let Some(h) = hint(&e)
+                    && h.shard_id == shard
+                    && self.accept(shard, h.topology_epoch, &h.leader_addr) =>
+            {
+                call(self.cluster(shard)).await
+            }
+            result => result,
+        }
+    }
     /// Raw channel for callers controlling retries themselves.
     pub fn control(&self) -> ControlServiceClient<Connection> {
         ControlServiceClient::new(self.current())
@@ -131,7 +151,10 @@ impl RemoteClient {
     pub fn routed(&self) -> RoutedControl {
         RoutedControl(self.clone())
     }
-    pub(crate) fn accept(&self, epoch: u64, addr: &str) -> bool {
+    pub(crate) fn accept(&self, shard_id: u32, epoch: u64, addr: &str) -> bool {
+        if shard_id > 128 {
+            return false;
+        }
         let Some(id) = self.0.seeds.iter().position(|(s, _)| s == addr) else {
             return false;
         };
@@ -139,7 +162,7 @@ impl RemoteClient {
         if epoch < table.epoch {
             return false;
         }
-        table.leaders.insert(self.1, id);
+        table.leaders.insert(shard_id, id);
         true
     }
     fn learn(&self, t: wire::ClusterTopology) -> bool {
@@ -255,7 +278,9 @@ impl RemoteClient {
     }
     fn redirect(&self, s: &Status) -> Option<bool> {
         let h = hint(s)?;
-        Some(self.accept(h.topology_epoch, &h.leader_addr))
+        // A guessed target may differ before discovery. Cache the hint for
+        // its actual group but require refresh before recomputing the key.
+        Some(self.accept(h.shard_id, h.topology_epoch, &h.leader_addr) && h.shard_id == self.1)
     }
 }
 async fn backoff(n: u32) {
@@ -321,4 +346,66 @@ unary! {
     get_admission_budgets,GetAdmissionBudgetsRequest,GetAdmissionBudgetsResponse,true;
     set_dispatch,SetDispatchRequest,SetDispatchResponse,false;
     trigger_snapshot,TriggerSnapshotRequest,TriggerSnapshotResponse,false;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    const SECOND: &str = "127.0.0.1:2";
+    async fn undiscovered() -> RemoteClient {
+        RemoteClient::connect_seeds(["http://127.0.0.1:1".into(), format!("http://{SECOND}")])
+            .await
+            .unwrap()
+    }
+    fn redirect(shard_id: u32) -> Status {
+        let h = wire::LeaderRedirect {
+            shard_id,
+            leader_addr: SECOND.into(),
+            leader_node_id: 2,
+            topology_epoch: 7,
+        };
+        let mut s = Status::failed_precondition("not leader");
+        s.metadata_mut().insert_bin(
+            "takt-redirect-bin",
+            tonic::metadata::MetadataValue::from_bytes(&h.encode_to_vec()),
+        );
+        s
+    }
+    #[tokio::test]
+    async fn guessed_shard_redirect_requires_refresh_without_overwriting_one() {
+        let c = undiscovered().await;
+        assert_eq!(c.table().total, 0);
+        assert!(c.accept(1, 0, "127.0.0.1:1"));
+        let s = redirect(13);
+        assert_eq!(c.redirect(&s), Some(false));
+        assert_eq!(c.group(13).selected(), 1);
+        assert_eq!(c.group(1).selected(), 0);
+        assert!(matches!(
+            Error::from(s),
+            Error::NotLeader {
+                shard_id: 13,
+                epoch: 7,
+                ..
+            }
+        ));
+        assert_eq!(c.group(13).redirect(&redirect(13)), Some(true));
+    }
+    #[tokio::test]
+    async fn administrative_redirect_is_bounded_and_group_specific() {
+        for (target, reported, calls) in [(0, 0, 2), (3, 3, 2), (0, 3, 1)] {
+            let c = undiscovered().await;
+            let attempts = Cell::new(0);
+            let r = c
+                .cluster_command::<()>(target, async |_| {
+                    attempts.set(attempts.get() + 1);
+                    Err(redirect(reported))
+                })
+                .await;
+            assert!(r.is_err());
+            assert_eq!(attempts.get(), calls);
+            assert_eq!(c.group(target).selected(), calls - 1);
+        }
+    }
 }

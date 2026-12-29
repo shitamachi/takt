@@ -2,7 +2,56 @@
 
 Review candidate for [RFC-0006 §3](rfc/0006-dst-verification-and-migration.md#phase-2b-multi-raft-horizontal-sharding--distributed-governor), based on the accepted Phase 2a revision `120de80`. Phase 3 awaits separate approval.
 
-## Throughput
+## Review fixes after `7602aa1`
+
+The original measurements follow this section for comparison. Use the [reproduction commands](#reproduction) below for the complete suite.
+
+| Finding | Change and verification |
+| --- | --- |
+| P0-1, OpenMetrics | [The exporter](../crates/takt-cluster/src/metrics.rs) stores HELP, TYPE and samples separately for each family. Only the node registry exports build and pool gauges. It also records Worker and Governor ingress and acquisition latency. In Multi-Raft, RPC counters and durations use numeric shard labels on Control, including shard 1, and `shard="node"` on node-wide ingress. The single-shard label set stays unchanged. The [HTTP regression](../crates/takt-cluster/src/metrics/tests.rs) checks order, unique headers, unique series, EOF, shard 0 and service samples. |
+| P0-2, redirects | The [Rust SDK](../crates/takt/src/routing.rs) records a redirect under the advertised shard ID. A guess of 1 followed by a hint for 13 preserves the original route for 1 and forces rediscovery before the next routed attempt. Worker streams only accept hints for their registration. Rust callers destructuring `Error::NotLeader` must include `shard_id` or use `..`. |
+| P0-2, affinity | [Placement and validation](../crates/takt-cluster/src/ha/pools.rs) share the effective HRW key. Different pools require one explicit nonempty affinity group and one owner. Tests cover two ungrouped pools on the same owner, a pool name equal to another pool's group, and valid shared affinity. |
+| P1-3, remote reservations | The [dispatch path](../crates/takt-cluster/src/hub.rs) freezes the delta before waiting. It pumps apply and snapshot events on the shard thread, then checks the base term and index, leadership and deadline. A delayed reply in the regression depends on completing a real state-machine apply and snapshot. Both finish, and the superseded plan is discarded. Only remote declared and acquire-on-charge owners receive Reserve. CloseLease uses the same peers. With an unused remote pool, 64 due Monitors on shard 1 shared Raft index 66 in the Go race run. |
+| P1-4, voter removal | [Membership preflight](../crates/takt-cluster/src/ha/directory.rs) requires a strict majority of healthy remaining voters in every group before issuing any edit. It repeats the check after probing peers. Missing descriptors and learners cannot contribute to quorum. In a separate three-process run, node 2 drained and node 3 went offline. Removing 2 was rejected, all four groups kept voters 1, 2 and 3, and strong inspection succeeded on all three data shards. The check cannot prevent subsequent failures. |
+| P2, counters and CLI | Owner validation runs inside the measured RPC. [TestMultiOwner](../sdks/go/multi_test.go) checks the actual scrapes for a redirect, 128 InvalidArgument responses, Worker registration and 64 successful observations for one pool. [CLI administration](../apps/takt-cli/src/main.rs) follows one matching, allow-listed redirect for transfer, join, drain or removal. SDK tests cover the one-hop limit on both metadata and data groups and reject mismatched hints. Ambiguous failures are returned to the caller. |
+
+A separate 16-shard CLI run exercised inspect, snapshot, transfer and a fourth node joining, draining and leaving. Prometheus v0.303.0's `model/textparse.NewOpenMetricsParser` consumed live scrapes from all three remaining replicas through EOF, with 1,063 / 1,089 / 1,089 series. The parser ran outside the repository and adds no product dependency.
+
+### Verification after fixes
+
+The two isolated release trials used the same three-process, 1,600-job [workload](#original-phase-2b-throughput) as the original submission. The 16 data leaders split 6 / 5 / 5 both times.
+
+| Trial | 1 shard, jobs/s | 16 shards, jobs/s | Speedup |
+| --- | ---: | ---: | ---: |
+| 1 | 96.88 | 410.84 | 4.241× |
+| 2 | 98.38 | 423.63 | 4.306× |
+
+- Formatting, strict Clippy, the locked release build and the embedded example passed. With `PROPTEST_CASES=1024`, 86 Rust tests passed, including the Rust rolling restart. The DST suite ran the packet trace, 1,000 single-node seeds and 2,000 joint-fault seeds in 132.74 s.
+- The only ignored Rust test passed separately. It replicated 333,673 Monitors in 42.381 s, observed InstallSnapshot through index 5,563 in 339.001 ms and verified the same SHA-256 on all replicas and after reopening the installed store. The digest was `e956bb865726d32717bb69cc29325a8978c0f190b6dea87a778691844e8fc410`.
+- Go vet and the full Go race suite passed. The live 16-shard roll completed 256 submissions and 256 strong reads with zero failures. All 16 Monitors survived, with 64 callbacks. All 64 compound jobs completed with peak occupancy 2 of 2, full final capacity and zero waiters. The single-shard SIGKILL test resumed dispatch in 899.265 ms.
+- Phase 1 had zero readiness predicate allocations. The loaded and empty route allocation counts were identical. Loopback HTTP p99 was 75.667 µs and maximum latency was 197.208 µs over 1,000 requests.
+
+The extra Phase 0 check failed the zero-stall gate on the first two runs and passed on the third. Each failure involved one turn over 1 ms at 2,000 QPS. All three recorded zero drops. The timing measures elapsed time for a snapshot start or pump and does not isolate the cause. All three runs used the same release binary, workspace volume and unchanged thresholds. This revision does not modify `takt-core`, `takt-storage` or the benchmark.
+
+| Phase 0 run | Live RSS, MiB | Logical GiB/day | Cold restart, s | Snapshot p99, ms at 2k / 5k | Longest turn, ms at 2k / 5k | Result |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| 1 | 102.31 | 1.1104 | 0.2102 | 7.811 / 3.720 | 1.563 / 0.129 | Failed |
+| 2 | 117.92 | 1.1104 | 0.2040 | 3.748 / 3.624 | 4.291 / 0.068 | Failed |
+| 3 | 94.20 | 1.1104 | 0.2080 | 2.938 / 3.565 | 0.130 / 0.092 | Passed |
+
+### Focused reproduction
+
+Use the release build and environment variables in [Reproduction](#reproduction).
+
+```sh
+cargo test --locked -p takt --lib routing::tests
+cargo test --locked -p takt-cluster --lib multi_scrape
+cargo test --locked -p takt-cluster --lib ha::pools::tests
+cargo test --locked -p takt-cluster --lib ha::directory::tests
+(cd sdks/go && go test -race -count=1 -v -run '^Test(MultiOwner|UnusedRemotePoolKeepsMonitorBatch)$')
+```
+
+## Original Phase 2b throughput
 
 The [release benchmark](../sdks/go/multi_test.go) starts three real `taktd` processes for each configuration. Every group has three voting replicas. The nodes use separate directories on the same physical workspace volume on an Apple M4 running macOS arm64, Rust 1.100.0 and Go 1.27.4. Peer traffic uses mTLS on loopback. Public traffic uses local plaintext. The measurements characterize this host, disk and workload. They do not predict scaling across physical hosts.
 
@@ -15,7 +64,7 @@ Each run uses the same seeded Go client, 16 concurrent submitters, 100 distinct 
 
 Early measurements of 1.43× and 1.34× missed the gate. Replacing and syncing each replica's metadata file on every commit serialized too much I/O on the shared device. Multi-Raft now batches commit-position syncs within each node. Two isolated development runs measured 101.31 → 413.19 and 100.11 → 408.59 jobs/s. The table uses the final binary and harness. A 4.84× run overlapped another test and was excluded.
 
-## Live verification
+## Original live verification
 
 - **Go, 16 data shards.** [TestMultiOwner](../sdks/go/multi_test.go) independently calculates seeded XXH3 scores and verifies both co-located pools resolve to node 1. An RPC to node 2 returns a binary redirect for shard 13. The 64 concurrent jobs release a declared resource on node 3, acquire both scoped pools on node 1 and report both tickets. Peak concurrent holders reached 2 against a limit of 2, all 64 jobs succeeded, and all replicas finished with full capacity and zero waiters. All 128 invalid batches were rejected, covering a different owner and a different explicit affinity on the same owner.
 - **Go rolling restart.** The same Client and Worker stayed active while each voter received SIGTERM, exited, reopened its relative data directory and caught up before the next restart. The race run completed 231 submissions and 231 strong reads with zero application failures. All submitted jobs reached success. The test observed 64 Monitor callbacks, checked all 16 Monitors locally on each restarted replica and read all 16 again through the routed Client. No Monitor was lost.
@@ -93,7 +142,7 @@ target/release/takt-cli node remove --node 4
 
 Omit `--voter` to add a learner. Repeat the join with `--voter` to promote it. Keep the original bootstrap configuration on founders. Use `join_only=true` for additional nodes so they never initialize independent groups. Keep stable node IDs and addresses. Update SDK seed lists before routing work to new members. Membership edits commit one group at a time with metadata last. Inspect the topology and retry the same operation after partial failure. Stop a removed node and retire its data directory. For normal rolling restarts, SIGTERM transfers leadership and drains streams. Preserve the node directory and wait for catch-up before advancing to the next voter.
 
-## Regression evidence
+## Original regression evidence
 
 - `make generate` reproduced both Go bindings byte for byte. Formatting, strict workspace Clippy, the locked release build, Go vet and the Go race suite passed. The locked all-feature run with `PROPTEST_CASES=1024` passed 79 Rust tests. The only ignored test passed separately at release scale. The embedded dispatch, Governor, exact cancellation, drain and restart example passed.
 - The seed suite passed 1,000 single-node seeds, 2,000 three-node joint-fault seeds and the packet trace in 132.74 s. These are the Phase 1 and Phase 2a simulations. The new multi-shard scenarios run in real processes.

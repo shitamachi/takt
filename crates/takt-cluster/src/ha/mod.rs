@@ -82,6 +82,7 @@ pub(crate) struct Cluster {
 pub struct RaftConsensus {
     pub(crate) shared: Arc<Cluster>,
     pub(crate) rx: mpsc::UnboundedReceiver<MachineEvent>,
+    reservations: std::collections::HashMap<takt_governor::LeaseKey, Vec<pools::Peer>>,
     handle: tokio::runtime::Handle,
 }
 fn closed<T>(_: T) -> Error {
@@ -386,7 +387,11 @@ impl Engine {
                 ))
             }
             .map_err(invalid)?;
-            let probes = Probes::group(&governor, true, shard);
+            let probes = if total == 1 {
+                Probes::new(&governor, true)
+            } else {
+                Probes::group(&governor, shard)
+            };
             let observer = probes.wal_observer();
             let (log, sm, mut state) = tokio::task::spawn_blocking(move || {
                 let log = TaktLogStore::open_shard(
@@ -465,6 +470,7 @@ impl Engine {
                 cancel: CancellationToken::new(),
             });
             let consensus = RaftConsensus {
+                reservations: Default::default(),
                 shared: cluster.clone(),
                 rx,
                 handle: tokio::runtime::Handle::current(),

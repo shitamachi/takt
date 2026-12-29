@@ -26,7 +26,11 @@ pub enum Error {
     #[error("invalid configuration")]
     Invalid,
     #[error("not leader")]
-    NotLeader { epoch: u64, addr: String },
+    NotLeader {
+        shard_id: u32,
+        epoch: u64,
+        addr: String,
+    },
     #[error("RPC failed ({0:?})")]
     Rpc(tonic::Code),
     #[error("admission refused ({0:?})")]
@@ -43,6 +47,7 @@ impl From<Status> for Error {
         use prost::Message;
         if let Some(h) = routing::hint(&s) {
             return Self::NotLeader {
+                shard_id: h.shard_id,
                 epoch: h.topology_epoch,
                 addr: h.leader_addr,
             };

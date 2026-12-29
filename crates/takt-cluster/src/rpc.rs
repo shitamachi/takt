@@ -80,15 +80,16 @@ impl governor_service_server::GovernorService for Engine {
     async fn acquire_batch(&self, r: Request<AcquireBatchRequest>) -> Rpc<AcquireBatchResponse> {
         let start = std::time::Instant::now();
         let r = r.into_inner();
-        if let Some(c) = &self.cluster {
-            c.owner(
-                r.fencing_token.as_ref().map_or(1, |t| t.shard_id),
-                r.demands.iter().map(|d| d.pool.as_str()),
-            )?;
-        }
         let mode = r.wait_mode();
         let ds = decode::demands(r.demands);
         let grants = async {
+            if let Some(c) = &self.cluster {
+                c.owner(
+                    r.fencing_token.as_ref().map_or(1, |t| t.shard_id),
+                    ds.iter().map(|d| d.pool.as_str()),
+                )?;
+            }
+
             let wait = match mode {
                 AcquireWaitMode::Wait => true,
                 AcquireWaitMode::NonBlocking => false,

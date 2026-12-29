@@ -73,3 +73,118 @@ fn ha_actor_is_not_ready_before_first_membership_observation() {
         );
     }
 }
+
+#[tokio::test]
+async fn multi_scrape_has_ordered_unique_headers_and_node_ingress() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let gov = Governor::new(
+        [(
+            "slots".to_owned(),
+            takt_governor::ResourcePoolPolicy {
+                concurrency: 3,
+                ..Default::default()
+            },
+        )]
+        .into(),
+    )
+    .unwrap();
+    let groups = (0..=2)
+        .map(|id| {
+            let p = Probes::group(&gov, id);
+            if id > 0 {
+                p.rpc("control", "get_job", Instant::now(), None)
+            }
+            p.publish();
+            p
+        })
+        .collect();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let p = Probes::aggregate(|| true, &gov, groups, stop.clone());
+    p.rpc("worker", "session", Instant::now(), None);
+    p.rpc(
+        "governor",
+        "acquire_batch",
+        Instant::now(),
+        Some(&tonic::Status::invalid_argument("denied")),
+    );
+    p.acquire("slots", Duration::from_millis(3), false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while p
+            .0
+            .cache
+            .load()
+            .as_ref()
+            .is_none_or(|s| !s.contains("service=\"worker\""))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await
+        }
+    })
+    .await
+    .unwrap();
+    let response = p
+        .http()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mut help = HashSet::new();
+    let mut kinds = HashSet::new();
+    let mut current = "";
+    let mut series = HashSet::new();
+    assert!(text.ends_with("# EOF\n"));
+    assert_eq!(text.matches("# EOF").count(), 1);
+    for line in text.lines() {
+        if let Some(desc) = line.strip_prefix("# HELP ") {
+            current = desc.split_whitespace().next().unwrap();
+            assert!(help.insert(current));
+        } else if let Some(desc) = line.strip_prefix("# TYPE ") {
+            assert_eq!(desc.split_whitespace().next(), Some(current));
+            assert!(kinds.insert(current));
+        } else if line != "# EOF" {
+            let sample = line.split_whitespace().next().unwrap();
+            assert!(series.insert(sample), "{sample}");
+            assert!(kinds.contains(current));
+            let name = sample.split('{').next().unwrap();
+            assert!(
+                matches!(
+                    name.strip_prefix(current),
+                    Some("" | "_count" | "_sum" | "_bucket" | "_total")
+                ),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(help, kinds);
+    for id in 0..=2 {
+        assert!(text.contains(&format!("takt_shard_role{{shard=\"{id}\"")));
+    }
+    for (service, shard) in [
+        ("worker", "node"),
+        ("governor", "node"),
+        ("control", "1"),
+        ("control", "2"),
+    ] {
+        for metric in ["takt_rpc_requests_total", "takt_rpc_duration_seconds_count"] {
+            assert!(text.lines().any(|l| l.starts_with(metric)
+                && l.contains(&format!("service=\"{service}\""))
+                && l.contains(&format!("shard=\"{shard}\""))
+                && l.ends_with(" 1")));
+        }
+    }
+    assert!(text.contains(
+        "takt_governor_acquire_duration_seconds_count{pool=\"slots\",outcome=\"denied\"} 1"
+    ));
+    assert!(text.contains("takt_governor_pool_limit{pool=\"slots\"} 3"));
+}

@@ -31,6 +31,13 @@ pub struct ResourcePoolPolicy {
     pub circuit: Option<CircuitPolicy>,
 }
 impl ResourcePoolPolicy {
+    pub fn affinity_key<'a>(&'a self, name: &'a str) -> &'a str {
+        if self.affinity_group.is_empty() {
+            name
+        } else {
+            &self.affinity_group
+        }
+    }
     pub fn rate_limited(concurrency: u32, per_second: u32, burst: u32) -> Self {
         Self {
             concurrency,
@@ -635,11 +642,7 @@ pub fn owner(
     policy: &ResourcePoolPolicy,
     eligible: impl Iterator<Item = u64>,
 ) -> Option<u64> {
-    let group = if policy.affinity_group.is_empty() {
-        name
-    } else {
-        &policy.affinity_group
-    };
+    let group = policy.affinity_key(name);
     eligible.max_by_key(|id| {
         (
             xxhash_rust::xxh3::xxh3_64_with_seed(group.as_bytes(), *id),

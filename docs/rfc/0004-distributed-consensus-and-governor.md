@@ -200,3 +200,11 @@ privileged configuration access. Exclude unavailable and draining nodes.
 Explicitly different affinity groups cannot form one compound request.
 Reservations remain volatile. Private peer RPCs bind owner leases to
 the dispatch token and deadline. Closing or fencing a stream releases them.
+
+Distinct pools in a compound request require the same explicit nonempty
+affinity group. A placement collision cannot guarantee co-location after
+membership changes. Only declared resource owners and owners of pools
+that support acquisition on charge need a dispatch reservation. The shard
+owner processes ordered machine events while waiting and discards a plan
+if its base has advanced. Removal requires a healthy majority of each
+resulting voter set, including the metadata group.

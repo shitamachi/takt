@@ -91,36 +91,48 @@ async fn run() -> Result<(), &'static str> {
             show(t, shard);
         }
         "transfer-leadership" => {
+            let req = TransferLeadershipRequest {
+                shard_id: id,
+                target_node_id: node()?,
+            };
             remote
-                .cluster(id)
-                .transfer_leadership(TransferLeadershipRequest {
-                    shard_id: id,
-                    target_node_id: node()?,
-                })
+                .cluster_command(id, async |mut admin| admin.transfer_leadership(req).await)
                 .await
                 .map_err(|_| "transfer failed")?;
             println!("transferred shard={id}");
         }
         "node" => {
-            let mut admin = remote.cluster(0);
             let node_id = node()?;
             let t = match arg(1) {
                 Some("join") => {
-                    admin
-                        .add_node(AddNodeRequest {
-                            as_voter: args.iter().any(|v| v == "--voter"),
-                            node: Some(NodeInfo {
-                                node_id,
-                                client_addr: flag("--client")?.ok_or("missing --client")?.into(),
-                                raft_addr: flag("--raft")?.ok_or("missing --raft")?.into(),
-                                zone: flag("--zone")?.unwrap_or_default().into(),
-                                ..Default::default()
-                            }),
+                    let req = AddNodeRequest {
+                        as_voter: args.iter().any(|v| v == "--voter"),
+                        node: Some(NodeInfo {
+                            node_id,
+                            client_addr: flag("--client")?.ok_or("missing --client")?.into(),
+                            raft_addr: flag("--raft")?.ok_or("missing --raft")?.into(),
+                            zone: flag("--zone")?.unwrap_or_default().into(),
+                            ..Default::default()
+                        }),
+                    };
+                    remote
+                        .cluster_command(0, async |mut admin| admin.add_node(req.clone()).await)
+                        .await
+                }
+                Some("drain") => {
+                    remote
+                        .cluster_command(0, async |mut admin| {
+                            admin.drain_node(DrainNodeRequest { node_id }).await
                         })
                         .await
                 }
-                Some("drain") => admin.drain_node(DrainNodeRequest { node_id }).await,
-                Some("remove") => admin.remove_node(RemoveNodeRequest { node_id }).await,
+                Some("remove") => {
+                    remote
+                        .cluster_command(0, async |mut admin| {
+                            admin.remove_node(RemoveNodeRequest { node_id }).await
+                        })
+                        .await
+                }
                 _ => return Err("expected node join, drain or remove"),
             }
             .map_err(|_| "membership change failed")?

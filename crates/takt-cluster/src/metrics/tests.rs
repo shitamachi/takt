@@ -57,3 +57,19 @@ fn cached_ticks_do_not_allocate_and_still_publish_changes() {
     assert!(rendered.contains("takt_monitors_due{shard=\"1\",kind=\"<other>\"} 6"));
     assert!(!rendered.contains("kind69"));
 }
+
+#[test]
+fn ha_actor_is_not_ready_before_first_membership_observation() {
+    for ha in [false, true] {
+        let probes = Probes::new(&Governor::default(), ha);
+        probes.ready(true);
+        assert_eq!(
+            probes.readiness(),
+            if ha {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        );
+    }
+}

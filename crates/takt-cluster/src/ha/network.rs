@@ -13,7 +13,7 @@ use takt_proto::v1::{
     RaftEnvelope as Frame, raft_internal_service_client::RaftInternalServiceClient as Client,
     raft_internal_service_server::RaftInternalService,
 };
-use takt_storage::raft::{Checks, Id, Image, Meta, Vote};
+use takt_storage::raft::{Id, Image, ImageMeta, Meta, Vote};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Request, Response, Status, transport::Channel};
 
@@ -113,7 +113,7 @@ impl RaftNetworkV2<Types> for Peer {
         let mut client = self.client()?;
         let (tx, rx) = tokio::sync::mpsc::channel(3);
         let head =
-            encode(&self.cid, &(vote, s.meta, s.snapshot.checks)).map_err(|_| unreachable())?;
+            encode(&self.cid, &(vote, s.meta, s.snapshot.meta)).map_err(|_| unreachable())?;
         let cid = self.cid.clone();
         let mut file = tokio::fs::File::from_std(s.snapshot.file);
         tokio::spawn(async move {
@@ -158,6 +158,7 @@ impl RaftNetworkV2<Types> for Peer {
 }
 #[derive(Clone)]
 pub struct Internal {
+    pub root: PathBuf,
     pub raft: Raft,
     pub cid: String,
     pub installs: Arc<AtomicU64>,
@@ -204,16 +205,21 @@ impl RaftInternalService for Internal {
         let mut stream = r.into_inner();
         let invalid = || Status::invalid_argument("invalid snapshot stream");
         let first = stream.message().await?.ok_or_else(invalid)?;
-        let (vote, meta, checks): (Vote, Meta, Checks) = decode(&self.cid, &first)?;
+        let (vote, meta, image): (Vote, Meta, ImageMeta) = decode(&self.cid, &first)?;
+        let checks = image.checks;
         if !first.chunk.is_empty() || first.offset != 0 || checks.0 == 0 {
             return Err(invalid());
         }
-        let mut file = tokio::fs::File::from_std(
-            tokio::task::spawn_blocking(tempfile::tempfile)
-                .await
-                .map_err(failed)?
-                .map_err(failed)?,
-        );
+        let root = self.root.clone();
+        let (tmp, writer) = tokio::task::spawn_blocking(move || {
+            let tmp = Image::staging_file(&root)?;
+            let writer = tmp.reopen()?;
+            Ok::<_, std::io::Error>((tmp, writer))
+        })
+        .await
+        .map_err(failed)?
+        .map_err(failed)?;
+        let mut file = tokio::fs::File::from_std(writer);
         let mut at = 0u64;
         let mut hash = sha2::Sha256::new();
         while let Some(f) = stream.message().await? {
@@ -237,10 +243,8 @@ impl RaftInternalService for Internal {
             return Err(invalid());
         }
         file.flush().await.map_err(failed)?;
-        let snapshot = Image {
-            file: file.into_std().await,
-            checks,
-        };
+        drop(file);
+        let snapshot = Image::received(tmp, image);
         let resp = self
             .raft
             .install_full_snapshot(vote, openraft::Snapshot { meta, snapshot })

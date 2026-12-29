@@ -89,11 +89,16 @@ impl RemoteClient {
         *leader = (epoch, id);
         true
     }
-    fn learn(&self, t: wire::ClusterTopology) {
-        if let Some(s) = t.shards.iter().find(|s| s.shard_id == 1)
+    fn learn(&self, t: wire::ClusterTopology) -> bool {
+        if let Some(s) = t
+            .shards
+            .iter()
+            .find(|s| s.shard_id == 1 && s.leader_node_id != 0)
             && let Some(n) = t.nodes.iter().find(|n| n.node_id == s.leader_node_id)
         {
-            self.accept(t.epoch, &n.client_addr);
+            self.accept(t.epoch, &n.client_addr)
+        } else {
+            false
         }
     }
     async fn refresh(&self) {
@@ -114,31 +119,60 @@ impl RemoteClient {
             }
         }
     }
-    pub(crate) async fn watch(&self, conn: Connection) {
+    // A false result disables this select branch for the rest of the
+    // session. Only an accepted route to another endpoint returns true.
+    pub(crate) async fn watch(&self, conn: Connection) -> bool {
         let (_, index) = self.selected();
-        let Ok(response) = ClusterServiceClient::new(conn)
-            .watch_topology(wire::WatchTopologyRequest::default())
-            .await
-        else {
-            return;
-        };
-        let mut updates = response.into_inner();
-        while let Ok(Some(t)) = updates.message().await {
-            self.learn(t);
-            if self.selected().1 != index {
-                break;
+        let mut client = ClusterServiceClient::new(conn);
+        let mut attempt = 0u32;
+        loop {
+            let result = client
+                .watch_topology(wire::WatchTopologyRequest::default())
+                .await;
+            let error = match result {
+                Err(status) => Some(status),
+                Ok(response) => {
+                    let mut stream = response.into_inner();
+                    loop {
+                        match stream.message().await {
+                            Ok(Some(top)) => {
+                                attempt = 0;
+                                if self.learn(top) && self.selected().1 != index {
+                                    return true;
+                                }
+                            }
+                            Ok(None) => break None,
+                            Err(status) => break Some(status),
+                        }
+                    }
+                }
+            };
+            if error.is_some_and(|s| {
+                matches!(
+                    s.code(),
+                    tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::Unimplemented
+                )
+            }) {
+                return false;
             }
+            backoff(attempt).await;
+            attempt = attempt.saturating_add(1);
         }
     }
     pub(crate) async fn retry(&self, n: u32) {
-        let delay = 10_u64 << n.min(3);
-        tokio::time::sleep(Duration::from_millis(delay + rand::random_range(0..delay))).await;
+        backoff(n).await;
         self.refresh().await;
     }
     fn redirect(&self, s: &Status) -> Option<bool> {
         let h = hint(s)?;
         Some(self.accept(h.topology_epoch, &h.leader_addr))
     }
+}
+async fn backoff(n: u32) {
+    let delay = 10_u64 << n.min(3);
+    tokio::time::sleep(Duration::from_millis(delay + rand::random_range(0..delay))).await;
 }
 pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
     if s.code() != tonic::Code::FailedPrecondition {

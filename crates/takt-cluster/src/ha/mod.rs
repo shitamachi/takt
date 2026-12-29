@@ -47,7 +47,10 @@ pub struct ClusterConfig {
     pub tls_key: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
 }
+pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Cluster {
+    #[cfg(test)]
+    read_indexes: AtomicU64,
     id: u64,
     raft: Raft,
     routes: ArcSwap<ClusterTopology>,
@@ -79,6 +82,21 @@ fn endpoint(addr: &str, tls: Option<ClientTlsConfig>) -> crate::Result<Channel> 
         ep
     }
     .connect_lazy())
+}
+fn raft_endpoint(
+    listen: SocketAddr,
+    addr: &str,
+    tls: Option<ClientTlsConfig>,
+) -> crate::Result<Channel> {
+    if tls.is_none()
+        && (!listen.ip().is_loopback()
+            || !addr
+                .parse::<SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback()))
+    {
+        return Err(invalid(()));
+    }
+    endpoint(addr, tls)
 }
 impl ClusterConfig {
     fn tls(&self) -> crate::Result<Option<(ServerTlsConfig, ClientTlsConfig)>> {
@@ -255,20 +273,12 @@ impl Engine {
         let mut clients = BTreeMap::new();
         let mut nodes = vec![];
         for n in &ha.members {
-            if n.id == 0
-                || members.insert(n.id, BasicNode::new(&n.raft_addr)).is_some()
-                || tls.is_none()
-                    && (!listen.ip().is_loopback()
-                        || !n
-                            .raft_addr
-                            .parse::<SocketAddr>()
-                            .is_ok_and(|a| a.ip().is_loopback()))
-            {
+            if n.id == 0 || members.insert(n.id, BasicNode::new(&n.raft_addr)).is_some() {
                 return Err(invalid(()));
             }
             channels.insert(
                 n.id,
-                endpoint(&n.raft_addr, tls.as_ref().map(|(_, v)| v.clone()))?,
+                raft_endpoint(listen, &n.raft_addr, tls.as_ref().map(|(_, v)| v.clone()))?,
             );
             clients.insert(n.id, endpoint(&n.client_addr, public_tls.clone())?);
             nodes.push(NodeInfo {
@@ -294,6 +304,7 @@ impl Engine {
         }
         let (link, mut rx) = mpsc::unbounded_channel();
         let root = cfg.data_dir.clone();
+        let receive_root = root.clone();
         let storage = cfg.storage.clone();
         let identity = postcard::to_stdvec(&(
             &ha.cluster_id,
@@ -303,8 +314,17 @@ impl Engine {
             &storage.budget,
         ))
         .map_err(invalid)?;
+        let governor = takt_governor::Governor::new(cfg.pools.clone())?;
+        let probes = Probes::new(&governor, true);
+        let observer = probes.wal_observer();
         let (log, sm, mut state) = tokio::task::spawn_blocking(move || {
-            let log = TaktLogStore::open(LocalDisk, &root, &identity, storage.segment_bytes)?;
+            let log = TaktLogStore::open_with_observer(
+                LocalDisk,
+                &root,
+                &identity,
+                storage.segment_bytes,
+                Some(observer),
+            )?;
             let (sm, state) = TaktStateMachine::open(&root, storage.budget, link)?;
             Ok::<_, std::io::Error>((log, sm, state))
         })
@@ -354,6 +374,8 @@ impl Engine {
             }],
         };
         let cluster = Arc::new(Cluster {
+            #[cfg(test)]
+            read_indexes: AtomicU64::new(0),
             id,
             raft: raft.clone(),
             routes: ArcSwap::from_pointee(top),
@@ -368,10 +390,11 @@ impl Engine {
             rx,
             handle: tokio::runtime::Handle::current(),
         };
-        let engine = Self::start(cfg, Some((state, consensus))).await?;
+        let engine = Self::start(cfg, Some((state, consensus)), governor, probes).await?;
         let installs = Arc::new(AtomicU64::new(0));
         cluster.observe(engine.probes.clone(), installs.clone());
         let service = network::Internal {
+            root: receive_root,
             raft: raft.clone(),
             cid: ha.cluster_id,
             installs,

@@ -21,6 +21,7 @@ struct Fabric {
 }
 #[derive(Clone)]
 struct Transport {
+    root: std::path::PathBuf,
     src: u64,
     fabric: Arc<Mutex<Fabric>>,
 }
@@ -90,11 +91,26 @@ impl RaftNetworkV2<Types> for Peer {
         _: impl Future<Output = ReplicationClosed> + Send + 'static,
         _: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let r = self
-            .link(false)
-            .await?
-            .0
-            .install_full_snapshot(v, s)
+        let (peer, _) = self.link(false).await?;
+        let root = self.net.root.join(self.dst.to_string());
+        // Model delivery into a receiver-owned file, like the gRPC stream.
+        let incoming = tokio::task::spawn_blocking(move || {
+            let mut tmp = Image::staging_file(&root)?;
+            let mut src = s.snapshot.file;
+            std::io::copy(&mut src, tmp.as_file_mut())?;
+            Ok::<_, std::io::Error>(Image::received(tmp, s.snapshot.meta))
+        })
+        .await
+        .map_err(offline)?
+        .map_err(offline)?;
+        let r = peer
+            .install_full_snapshot(
+                v,
+                openraft::Snapshot {
+                    meta: s.meta,
+                    snapshot: incoming,
+                },
+            )
             .await
             .map_err(offline)?;
         self.net.fabric.lock().await.installed += 1;
@@ -168,6 +184,7 @@ impl Lab {
             id,
             Arc::new(config),
             Transport {
+                root: self.root.path().to_path_buf(),
                 src: id,
                 fabric: self.net.clone(),
             },

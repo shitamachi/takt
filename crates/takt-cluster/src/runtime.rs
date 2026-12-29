@@ -175,14 +175,16 @@ pub struct Engine {
 }
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Self> {
-        Self::start(cfg, None).await
+        let governor = Governor::new(cfg.pools.clone())?;
+        let probes = Probes::new(&governor, false);
+        Self::start(cfg, None, governor, probes).await
     }
     pub(crate) async fn start(
         cfg: Config,
         replica: Option<(ShardState, ha::RaftConsensus)>,
+        governor: Governor,
+        probes: Probes,
     ) -> Result<Self> {
-        let governor = Governor::new(cfg.pools.clone())?;
-        let probes = Probes::new(&governor, replica.is_some());
         let (tx, rx) = mpsc::channel(1024);
         let (start, ready) = oneshot::channel();
         let engine = Self {

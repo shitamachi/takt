@@ -17,6 +17,21 @@ impl Handler for Wait {
 }
 #[tokio::test]
 async fn remote_cancel_and_authenticated_drain() {
+    standalone(false).await;
+}
+#[tokio::test]
+async fn seeded_standalone_auth_completion_and_cancel() {
+    standalone(true).await;
+}
+
+struct Finish;
+impl Handler for Finish {
+    type Error = Error;
+    async fn execute(&self, _: ExecutionContext, _: Bytes) -> Result<Outcome> {
+        Ok(Outcome::completed())
+    }
+}
+async fn standalone(seeded: bool) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(EmbeddedConfig {
         data_dir: dir.path().into(),
@@ -37,8 +52,26 @@ async fn remote_cancel_and_authenticated_drain() {
     );
     let stop = CancellationToken::new();
     let (tx, mut rx) = mpsc::channel(1);
-    let worker = tokio::spawn(
+    // A second, unavailable seed ensures we take the HA routing path.
+    let seeds = [url.clone(), "http://127.0.0.1:0".to_owned()];
+    let builder = if seeded {
+        let denied = RemoteWorker::seeds(seeds.clone())
+            .bearer("wrong")
+            .handler("done", Finish);
+        let result = timeout(Duration::from_secs(2), denied.run(CancellationToken::new()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Rpc(tonic::Code::Unauthenticated))
+        ));
+        RemoteWorker::seeds(seeds)
+    } else {
         RemoteWorker::builder(url.clone())
+    };
+    let worker = tokio::spawn(
+        builder
+            .handler("done", Finish)
             .worker_id("remote")
             .bearer("worker-test")
             .handler("wait", Wait(tx))
@@ -56,31 +89,45 @@ async fn remote_cancel_and_authenticated_drain() {
     )
     .await
     .unwrap();
-    client
-        .submit_job(JobSpec {
-            id: id.into(),
-            namespace: "test".into(),
-            idempotency_key: "a".into(),
-            work: Some(v::WorkPayload {
-                kind: "wait".into(),
-                ..Default::default()
-            }),
-            execution: Some(ExecutionSpec {
-                timeout_ms: 5000,
-                max_failures: 1,
-                backoff: Some(v::execution_spec::Backoff::Fixed(v::FixedBackoff {})),
-                ..Default::default()
-            }),
-            retention_hold: v::RetentionHold::Reclaimable as i32,
+    let mut job = JobSpec {
+        id: id.into(),
+        namespace: "test".into(),
+        idempotency_key: "a".into(),
+        work: Some(v::WorkPayload {
+            kind: "wait".into(),
             ..Default::default()
-        })
-        .await
-        .unwrap();
+        }),
+        execution: Some(ExecutionSpec {
+            timeout_ms: 5000,
+            max_failures: 1,
+            backoff: Some(v::execution_spec::Backoff::Fixed(v::FixedBackoff {})),
+            ..Default::default()
+        }),
+        retention_hold: v::RetentionHold::Reclaimable as i32,
+        ..Default::default()
+    };
+    client.submit_job(job.clone()).await.unwrap();
     timeout(Duration::from_secs(3), rx.recv())
         .await
         .unwrap()
         .unwrap();
     client.cancel_job(id).await.unwrap();
+    if seeded {
+        job.id = "00000000-0000-4000-8000-000000000002".into();
+        job.idempotency_key = "b".into();
+        job.work.as_mut().unwrap().kind = "done".into();
+        let done = job.id.clone();
+        client.submit_job(job).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while client.job(&done).await.unwrap().summary.unwrap().phase()
+                != v::JobPhase::Succeeded
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     stop.cancel();
     timeout(Duration::from_secs(3), worker)
         .await

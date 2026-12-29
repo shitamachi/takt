@@ -3,16 +3,17 @@ package takt
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"math/rand/v2"
-	"strings"
-	"sync"
-	"time"
 )
 
 type leaderHint struct {
@@ -84,17 +85,17 @@ func (r *routes) accept(addr string, epoch uint64) bool {
 	}
 	return false
 }
-func (r *routes) learn(t *v1.ClusterTopology) bool {
+func (r *routes) learn(t *v1.ClusterTopology) string {
 	for _, s := range t.GetShards() {
-		if s.ShardId == 1 {
+		if s.ShardId == 1 && s.LeaderNodeId != 0 {
 			for _, n := range t.Nodes {
-				if n.NodeId == s.LeaderNodeId {
-					return r.accept(n.ClientAddr, t.Epoch)
+				if n.NodeId == s.LeaderNodeId && r.accept(n.ClientAddr, t.Epoch) {
+					return n.ClientAddr
 				}
 			}
 		}
 	}
-	return false
+	return ""
 }
 func (r *routes) refresh(ctx context.Context) {
 	query, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
@@ -116,17 +117,28 @@ func (r *routes) refresh(ctx context.Context) {
 	}
 }
 func (r *routes) watch(ctx context.Context, cc *grpc.ClientConn, cancel context.CancelFunc) {
-	defer cancel()
-	s, err := v1.NewClusterServiceClient(cc).WatchTopology(ctx, &v1.WatchTopologyRequest{})
-	if err != nil {
-		return
-	}
-	for {
-		top, err := s.Recv()
-		if err != nil {
+	client := v1.NewClusterServiceClient(cc)
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		s, err := client.WatchTopology(ctx, &v1.WatchTopologyRequest{})
+		if err == nil {
+			for {
+				var top *v1.ClusterTopology
+				top, err = s.Recv()
+				if err != nil {
+					break
+				}
+				attempt = 0
+				if leader := r.learn(top); leader != "" && leader != cc.Target() {
+					cancel()
+					return
+				}
+			}
+		}
+		switch status.Code(err) {
+		case codes.Unimplemented, codes.Unauthenticated, codes.PermissionDenied:
 			return
 		}
-		if r.learn(top) && r.current() != cc {
+		if !backoff(ctx, attempt) {
 			return
 		}
 	}

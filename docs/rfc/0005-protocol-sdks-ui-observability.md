@@ -247,3 +247,14 @@ Public topology and redirect messages carry advertised client addresses.
 Clients retry explicit pre-execution redirects. Ambiguous transport failures
 are retryable only for reads and idempotent submissions. Worker streams
 re-register directly with the elected leader. Resource tickets never migrate.
+
+### Phase 2a review clarifications
+
+WatchTopology is advisory. End a healthy Worker session only after a
+confirmed change to another leader. The Session RPC is authoritative for
+worker authentication. A transient watch failure retries independently.
+
+Committed writes already cross a quorum. ReadIndex protects strong reads
+and a duplicate submission that returns without writing. One-hop forwarding
+has a bounded request deadline, the same wire size limits as local requests
+and records the ingress RPC outcome including redirects.

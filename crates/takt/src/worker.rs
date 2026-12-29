@@ -264,16 +264,20 @@ impl RemoteWorker {
                     .await?
                     .await;
             }
-            let run = async {
-                self.worker
-                    .clone()
-                    .start(Transport::Remote(conn.clone()), stop.clone())
-                    .await?
-                    .await
-            };
-            let result = tokio::select! {
-                r=run=>r,
-                _=routes.watch(conn.clone())=>Err(Error::Interrupted),
+            let result = match self
+                .worker
+                .clone()
+                .start(Transport::Remote(conn.clone()), stop.clone())
+                .await
+            {
+                Err(err) => Err(err),
+                Ok(run) => {
+                    attempt = 0;
+                    tokio::select! {
+                        r=run=>r,
+                        true=routes.watch(conn)=>Err(Error::Interrupted),
+                    }
+                }
             };
             match result {
                 Ok(()) => return Ok(()),

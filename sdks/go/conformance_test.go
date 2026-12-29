@@ -55,10 +55,14 @@ func daemon(t *testing.T) string {
 }
 func launch(t *testing.T) (*Client, string, string) {
 	t.Helper()
+	return launchWith(t, "")
+}
+func launchWith(t *testing.T, settings string) (*Client, string, string) {
+	t.Helper()
 	binary := daemon(t)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.toml")
-	must(t, os.WriteFile(cfg, []byte(`grpc_addr="127.0.0.1:0"
+	must(t, os.WriteFile(cfg, []byte(settings+`grpc_addr="127.0.0.1:0"
 http_addr="127.0.0.1:0"
 [pools.a]
 concurrency=2

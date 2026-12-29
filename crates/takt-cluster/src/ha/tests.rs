@@ -85,9 +85,14 @@ async fn replicate(n: usize) {
         )
     };
     let a = boot(0).await.unwrap();
+    assert_eq!(
+        a.probes.readiness(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
     let b = boot(1).await.unwrap();
     let lead = a.cluster.as_ref().unwrap();
     wait(|| lead.serving()).await;
+    wait(|| a.probes.readiness().is_success()).await;
     let start_time = Instant::now();
     for start in (0..n).step_by(60) {
         a.call(move |a| {
@@ -150,6 +155,12 @@ async fn replicate(n: usize) {
             .is_some_and(|v| v.index >= target)
     })
     .await;
+    wait(|| {
+        a.probes
+            .render()
+            .contains(r#"takt_wal_bytes_used{shard="1"} 0"#)
+    })
+    .await;
     let now = Instant::now();
     let c = boot(2).await.unwrap();
     wait(|| {
@@ -210,6 +221,23 @@ async fn single_voter_restart_and_identity() {
         .await
         .unwrap();
     wait(|| e.cluster.as_ref().unwrap().serving()).await;
+    wait(|| {
+        let text = e.probes.render();
+        [
+            "takt_wal_bytes_used",
+            "takt_wal_written_bytes_total",
+            "takt_wal_fsync_duration_seconds_count",
+        ]
+        .iter()
+        .all(|name| {
+            let prefix = format!("{name}{{shard=\"1\"}} ");
+            text.lines().any(|l| {
+                l.strip_prefix(&prefix)
+                    .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0))
+            })
+        })
+    })
+    .await;
     let first = e.cluster.as_ref().unwrap().term().unwrap();
     e.call(|a| {
         a.port
@@ -247,4 +275,129 @@ async fn single_voter_restart_and_identity() {
     e.shutdown().await.unwrap();
     ha.cluster_id = "foreign".into();
     assert!(Engine::open_ha(cfg, ha, None).await.is_err());
+}
+
+#[tokio::test]
+async fn pod_dns_requires_tls_and_plaintext_requires_both_ends_local() {
+    use super::{ClientTlsConfig, raft_endpoint};
+    let local = "127.0.0.1:7420".parse().unwrap();
+    let public = "0.0.0.0:7420".parse().unwrap();
+    let dns = "takt-0.takt-headless:7420";
+    assert!(raft_endpoint(public, dns, Some(ClientTlsConfig::new())).is_ok());
+    assert!(raft_endpoint(local, dns, None).is_err());
+    assert!(raft_endpoint(public, "127.0.0.1:7420", None).is_err());
+    assert!(raft_endpoint(local, "127.0.0.1:7420", None).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn control_barriers_and_bounded_forwarding() {
+    use takt_proto::v1::{self as v, control_service_server::ControlService};
+    use tonic::{Code, Request};
+    let dir = tempfile::tempdir().unwrap();
+    let configs = configs();
+    // Complete the TCP handshake but never reply to HTTP/2.
+    let _blackhole = TcpListener::bind(&configs[0].members[0].client_addr).unwrap();
+    let boot = |i: usize| {
+        Engine::open_ha(
+            Config {
+                data_dir: dir.path().join(i.to_string()),
+                dispatch: false,
+                ..Default::default()
+            },
+            configs[i].clone(),
+            None,
+        )
+    };
+    let a = boot(0).await.unwrap();
+    let b = boot(1).await.unwrap();
+    let lead = a.cluster.as_ref().unwrap();
+    wait(|| lead.serving() && b.probes.readiness().is_success()).await;
+    let barriers = || lead.read_indexes.load(std::sync::atomic::Ordering::Relaxed);
+    let id = "00000000-0000-4000-8000-000000000001".to_string();
+    let job = v::SubmitJobRequest {
+        spec: Some(v::JobSpec {
+            id: id.clone(),
+            namespace: "test".into(),
+            idempotency_key: "a".into(),
+            work: Some(v::WorkPayload {
+                kind: "wait".into(),
+                ..Default::default()
+            }),
+            execution: Some(v::ExecutionSpec {
+                timeout_ms: 5000,
+                max_failures: 1,
+                backoff: Some(v::execution_spec::Backoff::Fixed(v::FixedBackoff {})),
+                ..Default::default()
+            }),
+            retention_hold: v::RetentionHold::Reclaimable as i32,
+            ..Default::default()
+        }),
+    };
+    assert!(
+        !a.submit_job(Request::new(job.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .duplicate
+    );
+    assert_eq!(barriers(), 0);
+    assert!(
+        a.submit_job(Request::new(job))
+            .await
+            .unwrap()
+            .into_inner()
+            .duplicate
+    );
+    assert_eq!(barriers(), 1);
+    for (consistency, expected) in [
+        (v::Consistency::Eventual, 1),
+        (v::Consistency::Linearizable, 2),
+    ] {
+        a.get_job(Request::new(v::GetJobRequest {
+            id: id.clone(),
+            consistency: consistency as i32,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(barriers(), expected);
+    }
+    a.cancel_job(Request::new(v::CancelJobRequest {
+        id,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    a.set_dispatch(Request::new(v::SetDispatchRequest::default()))
+        .await
+        .unwrap();
+    a.trigger_snapshot(Request::new(v::TriggerSnapshotRequest::default()))
+        .await
+        .unwrap();
+    assert_eq!(barriers(), 2);
+    let mut second_hop = Request::new(v::GetAdmissionBudgetsRequest::default());
+    second_hop
+        .metadata_mut()
+        .insert("x-takt-forward-hop", "1".parse().unwrap());
+    let redirect = b.get_admission_budgets(second_hop).await.unwrap_err();
+    assert_eq!(redirect.code(), Code::FailedPrecondition);
+    assert!(redirect.metadata().contains_key("takt-redirect-bin"));
+    let failure = tokio::time::timeout(
+        super::FORWARD_TIMEOUT + Duration::from_secs(1),
+        b.get_admission_budgets(Request::new(Default::default())),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(
+        failure.code(),
+        Code::DeadlineExceeded | Code::Cancelled
+    ));
+    wait(|| {
+        let text = b.probes.render();
+        [redirect.code(),failure.code()].iter().all(|code| text.contains(&format!(
+            r#"takt_rpc_requests_total{{service="control",method="get_admission_budgets",code="{code:?}"}} 1"#)))
+    }).await;
+    b.shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
 }

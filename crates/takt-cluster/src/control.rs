@@ -41,16 +41,34 @@ impl Engine {
 }
 // Explicit redirects occur before executing the request. Never retry an
 // ambiguous forwarded mutation, and never forward a worker session.
+// Replicated mutations already pass through client_write. Leader-local
+// dispatch and snapshot triggers also have no linearizable read to serve.
 macro_rules! route {
+    ($engine:ident,$request:ident,$method:ident,write) => {
+        route!(@leader,$engine,$request,$method,false);
+    };
     ($engine:ident,$request:ident,$method:ident,$eventual:expr) => {
-        if let Some(cluster) = &$engine.cluster
-            && !$eventual
-        {
+        if !$eventual {
+            route!(@leader,$engine,$request,$method,true);
+        }
+    };
+    (@leader,$engine:ident,$request:ident,$method:ident,$barrier:literal) => {
+        if let Some(cluster) = &$engine.cluster {
+            let start = std::time::Instant::now();
             if !cluster.serving() {
                 let mut request = $request;
-                return cluster.forward(&mut request)?.$method(request).await;
+                let result = async {
+                    let mut client = cluster.forward(&mut request)?;
+                    tokio::time::timeout(crate::ha::FORWARD_TIMEOUT, client.$method(request))
+                        .await.map_err(|_| Status::deadline_exceeded("forward timeout"))?
+                }.await;
+                $engine.probes.rpc("control", stringify!($method), start, result.as_ref().err());
+                return result;
             }
-            cluster.read_index().await?;
+            if $barrier && let Err(status) = cluster.read_index().await {
+                $engine.probes.rpc("control", stringify!($method), start, Some(&status));
+                return Err(status);
+            }
         }
     };
 }
@@ -60,7 +78,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<PutPolicyRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, put_policy, false);
+        route!(self, request, put_policy, write);
         let r = request.into_inner();
         self.control_rpc("put_policy", move |a| {
             selector(r.shard_id)?;
@@ -102,7 +120,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<UpsertMonitorRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, upsert_monitor, false);
+        route!(self, request, upsert_monitor, write);
         let r = request.into_inner();
         self.control_rpc("upsert_monitor", move |a| {
             let spec = r.spec.as_ref().ok_or(Invalid)?;
@@ -122,7 +140,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<DeleteMonitorRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, delete_monitor, false);
+        route!(self, request, delete_monitor, write);
         let r = request.into_inner();
         self.control_rpc("delete_monitor", move |a| {
             let id = monitor(&r.id)?;
@@ -227,23 +245,43 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<SubmitJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, submit_job, false);
+        route!(self, request, submit_job, write);
         let r = request.into_inner();
-        self.control_rpc("submit_job", move |a| {
-            let spec = r.spec.ok_or(Invalid)?;
-            a.validate(spec.execution.as_ref())?;
-            a.port.transact(|tx| {
-                let j = decode::job(tx, spec)?;
-                Ok(tx.stage(Command::SubmitJob(j))?)
-            })
-        })
-        .await
+        let start = std::time::Instant::now();
+        let result = async {
+            let term = self.cluster.as_ref().and_then(|c| c.term());
+            let receipt = self
+                .call(move |a| {
+                    let spec = r.spec.ok_or(Invalid)?;
+                    a.validate(spec.execution.as_ref())?;
+                    a.port.transact(|tx| {
+                        let j = decode::job(tx, spec)?;
+                        Ok(tx.stage(Command::SubmitJob(j))?)
+                    })
+                })
+                .await?;
+            // A duplicate bypassed client_write. Verify the same leadership
+            // covered both the lookup and the quorum confirmation.
+            if receipt.duplicate
+                && let Some(c) = &self.cluster
+            {
+                c.read_index().await?;
+                if term.is_none() || c.term() != term {
+                    return Err(c.redirect());
+                }
+            }
+            Ok(Response::new(receipt))
+        }
+        .await;
+        self.probes
+            .rpc("control", "submit_job", start, result.as_ref().err());
+        result
     }
     async fn cancel_job(
         &self,
         request: Request<CancelJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, cancel_job, false);
+        route!(self, request, cancel_job, write);
         let r = request.into_inner();
         self.control_rpc("cancel_job", move |a| {
             let id = job(&r.id)?;
@@ -257,7 +295,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<AcknowledgeJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, acknowledge_failure, false);
+        route!(self, request, acknowledge_failure, write);
         let r = request.into_inner();
         self.control_rpc("acknowledge_failure", move |a| {
             a.port.command(Command::AcknowledgeFailure(job(&r.id)?))
@@ -268,7 +306,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<AcknowledgeJobRequest>,
     ) -> std::result::Result<Response<MutationReceipt>, Status> {
-        route!(self, request, acknowledge_terminal, false);
+        route!(self, request, acknowledge_terminal, write);
         let r = request.into_inner();
         self.control_rpc("acknowledge_terminal", move |a| {
             a.port.command(Command::AcknowledgeTerminal(job(&r.id)?))
@@ -279,7 +317,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<ReclaimJobsRequest>,
     ) -> std::result::Result<Response<ReclaimJobsResponse>, Status> {
-        route!(self, request, reclaim_jobs, false);
+        route!(self, request, reclaim_jobs, write);
         let r = request.into_inner();
         self.control_rpc("reclaim_jobs", move |a| {
             selector(r.shard_id)?;
@@ -564,7 +602,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         request: Request<SetDispatchRequest>,
     ) -> std::result::Result<Response<SetDispatchResponse>, Status> {
-        route!(self, request, set_dispatch, false);
+        route!(self, request, set_dispatch, write);
         let r = request.into_inner();
         self.control_rpc("set_dispatch", move |a| {
             let s = &a.port.state;
@@ -581,7 +619,7 @@ impl control_service_server::ControlService for Engine {
         &self,
         r: Request<TriggerSnapshotRequest>,
     ) -> std::result::Result<Response<TriggerSnapshotResponse>, Status> {
-        route!(self, r, trigger_snapshot, false);
+        route!(self, r, trigger_snapshot, write);
         let start = std::time::Instant::now();
         let result = async {
             selector(r.into_inner().shard_id)?;

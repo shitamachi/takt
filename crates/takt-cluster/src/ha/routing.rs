@@ -42,6 +42,9 @@ impl Cluster {
         {
             return Err(self.redirect());
         }
+        if !request.metadata().contains_key("grpc-timeout") {
+            request.set_timeout(FORWARD_TIMEOUT);
+        }
         request.metadata_mut().insert(
             "x-takt-forward-hop",
             tonic::metadata::MetadataValue::from_static("1"),
@@ -49,10 +52,13 @@ impl Cluster {
         let channel = self.clients.get(&leader).ok_or_else(|| self.redirect())?;
         Ok(
             control_service_client::ControlServiceClient::new(channel.clone())
+                .max_encoding_message_size(takt_proto::INPUT)
                 .max_decoding_message_size(takt_proto::OUTPUT),
         )
     }
     pub(crate) async fn read_index(&self) -> Result<(), Status> {
+        #[cfg(test)]
+        self.read_indexes.fetch_add(1, Ordering::Relaxed);
         tokio::time::timeout(
             Duration::from_secs(1),
             self.raft

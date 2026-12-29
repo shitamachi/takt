@@ -14,6 +14,7 @@ use std::{
     ops::{Bound, RangeBounds},
     path::{Path, PathBuf},
     sync::mpsc,
+    time::{Duration, Instant},
 };
 use takt_core::ShardId;
 use tokio::sync::oneshot;
@@ -63,7 +64,14 @@ struct Slot {
     offset: u64,
     size: usize,
 }
+/// Called on the WAL owner thread. Byte counts exclude hard state.
+pub trait WalObserver: Send + Sync {
+    fn usage(&self, bytes: u64);
+    fn flushed(&self, frame_bytes: u64, elapsed: Duration);
+}
 struct Journal<D: WalIo> {
+    used: u64,
+    observer: Option<Arc<dyn WalObserver>>,
     disk: D,
     dir: PathBuf,
     _lock: D::File,
@@ -123,6 +131,8 @@ impl<D: WalIo> Journal<D> {
             return Err(bad());
         }
         let mut j = Self {
+            used: 0,
+            observer: None,
             disk: d,
             dir,
             _lock: lock,
@@ -133,6 +143,24 @@ impl<D: WalIo> Journal<D> {
         };
         j.recover()?;
         Ok(j)
+    }
+    fn resize(&mut self, first: u64, len: u64) {
+        let previous = self.segments.insert(first, len).unwrap_or_default();
+        self.used = self.used - previous + len;
+    }
+    fn report_usage(&self) {
+        if let Some(o) = &self.observer {
+            o.usage(self.used);
+        }
+    }
+    fn flush(&self, file: &mut D::File, written: u64) -> io::Result<()> {
+        let start = Instant::now();
+        file.sync_data()?;
+        if let Some(o) = &self.observer {
+            o.flushed(written, start.elapsed());
+            o.usage(self.used);
+        }
+        Ok(())
     }
     fn path(&self, first: u64) -> PathBuf {
         self.dir.join("wal").join(format!("{first:016}.seg"))
@@ -212,7 +240,7 @@ impl<D: WalIo> Journal<D> {
                 at += size;
                 index = index.checked_add(1).ok_or_else(bad)?;
             }
-            self.segments.insert(first, at as u64);
+            self.resize(first, at as u64);
         }
         if self.hard.committed.is_some_and(|id| {
             id.index >= self.next() || self.slots.get(&id.index).is_some_and(|s| s.id != id)
@@ -227,7 +255,8 @@ impl<D: WalIo> Journal<D> {
         Ok(())
     }
     fn append(&mut self, entries: Vec<Entry>) -> io::Result<()> {
-        let mut active: Option<(u64, D::File)> = None;
+        let mut active: Option<D::File> = None;
+        let mut written = 0;
         for e in entries {
             let id = e.log_id;
             if id.index != self.next() {
@@ -240,8 +269,9 @@ impl<D: WalIo> Journal<D> {
                     (first, len)
                 }
                 _ => {
-                    if let Some((_, mut f)) = active.take() {
-                        f.sync_data()?;
+                    if let Some(mut f) = active.take() {
+                        self.flush(&mut f, written)?;
+                        written = 0;
                     }
                     let path = self.path(id.index);
                     let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
@@ -256,11 +286,12 @@ impl<D: WalIo> Journal<D> {
                 }
             };
             if active.is_none() {
-                active = Some((first, self.disk.open(&self.path(first))?));
+                active = Some(self.disk.open(&self.path(first))?);
             }
-            let (_, f) = active.as_mut().ok_or_else(bad)?;
+            let f = active.as_mut().ok_or_else(bad)?;
             f.write_vectored_all(&[IoSlice::new(&b)])?;
-            self.segments.insert(first, offset + size as u64);
+            written += size as u64;
+            self.resize(first, offset + size as u64);
             self.slots.insert(
                 id.index,
                 Slot {
@@ -271,8 +302,8 @@ impl<D: WalIo> Journal<D> {
                 },
             );
         }
-        if let Some((_, mut f)) = active {
-            f.sync_data()?;
+        if let Some(mut f) = active {
+            self.flush(&mut f, written)?;
         }
         Ok(())
     }
@@ -293,7 +324,8 @@ impl<D: WalIo> Journal<D> {
     fn remove(&mut self, first: u64) -> io::Result<()> {
         self.disk.remove(&self.path(first))?;
         self.disk.sync_dir(&self.dir.join("wal"))?;
-        self.segments.remove(&first);
+        self.used -= self.segments.remove(&first).ok_or_else(bad)?;
+        self.report_usage();
         Ok(())
     }
     fn truncate(&mut self, keep: Option<Id>) -> io::Result<()> {
@@ -310,7 +342,8 @@ impl<D: WalIo> Journal<D> {
             let mut f = self.disk.open(&self.path(s.first))?;
             f.truncate(s.offset)?;
             f.sync_data()?;
-            self.segments.insert(s.first, s.offset);
+            self.resize(s.first, s.offset);
+            self.report_usage();
         }
         self.slots.split_off(&from);
         Ok(())
@@ -352,7 +385,18 @@ type Task<D> = Box<dyn FnOnce(&mut Journal<D>) -> bool + Send>;
 pub struct TaktLogStore<D: WalIo>(mpsc::Sender<Task<D>>);
 impl<D: WalIo> TaktLogStore<D> {
     pub fn open(d: D, root: &Path, identity: &[u8], segment_bytes: u64) -> io::Result<Self> {
+        Self::open_with_observer(d, root, identity, segment_bytes, None)
+    }
+    pub fn open_with_observer(
+        d: D,
+        root: &Path,
+        identity: &[u8],
+        segment_bytes: u64,
+        observer: Option<Arc<dyn WalObserver>>,
+    ) -> io::Result<Self> {
         let mut journal = Journal::open(d, root, identity, segment_bytes)?;
+        journal.observer = observer;
+        journal.report_usage();
         let (tx, rx) = mpsc::channel::<Task<D>>();
         std::thread::Builder::new()
             .name("takt-raft-wal".into())
@@ -474,14 +518,17 @@ mod tests {
         j.save().unwrap();
         j.append((0..60).map(|i| entry(i, 3)).collect()).unwrap();
         assert!(j.segments.len() > 1);
+        assert_eq!(j.used, j.segments.values().sum::<u64>());
         j.hard.committed = Some(entry(21, 3).log_id);
         j.save().unwrap();
         assert!(j.truncate(Some(entry(20, 3).log_id)).is_err());
         j.truncate(Some(entry(25, 3).log_id)).unwrap();
+        assert_eq!(j.used, j.segments.values().sum::<u64>());
         j.append(vec![entry(26, 4)]).unwrap();
         j.purge(entry(20, 3).log_id).unwrap();
         let mut j = open(d.durable_image()).unwrap();
         assert_eq!(j.slots.len(), 6);
+        assert_eq!(j.used, j.segments.values().sum::<u64>());
         assert_eq!(j.last(), Some(entry(26, 4).log_id));
         assert_eq!(j.hard.vote, Some(Vote::new(4, 1)));
         // A snapshot can skip the entire local log. Crash after the metadata
@@ -490,6 +537,7 @@ mod tests {
         j.save().unwrap();
         let mut j = open(j.disk.durable_image()).unwrap();
         assert!(j.segments.is_empty());
+        assert_eq!(j.used, 0);
         j.append(vec![entry(101, 4)]).unwrap();
         assert_eq!(
             open(j.disk.durable_image()).unwrap().last(),

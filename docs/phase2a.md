@@ -110,3 +110,43 @@ Start each process with `target/release/taktd --config node-N.toml`. On nodes 2 
 - `GetTopology` and `WatchTopology` expose the static map and term-based epoch. The public response header is `x-takt-topology-epoch`. Followers use `FAILED_PRECONDITION` and `takt-redirect-bin`. Control forwarding accepts one hop. Linearizable reads require ReadIndex. Eventual reads use the local applied state.
 - Each leader waits for its current-term blank to apply, then submits recovery commands in batches of up to 64 from the active index before serving. No resource ticket migrates. The sole owner keeps processing ordered apply and snapshot events during quorum waits. The WAL thread persists votes and purge markers atomically. Snapshot transport streams 256 KiB chunks and checks offsets, compressed bytes and decoded contents before publishing.
 - `/readyz` reads atomic state. In HA mode `/metrics` uses a pre-rendered local snapshot refreshed every 100 ms. Check `takt_shard_role`, `takt_raft_term`, `takt_raft_commit_index`, `takt_raft_applied_index`, `takt_raft_purged_index`, `takt_raft_snapshot_index` and `takt_raft_snapshot_installs`. Readiness and metrics make no consensus request.
+
+## Review follow-up to `cb21ae7`
+
+This revision covers the seven findings on the single-shard candidate. The earlier measurements above describe the original submission. Use the same reproduction commands for the current revision.
+
+### Changes and focused regressions
+
+- **P0-1** — The [snapshot builder tests](../crates/takt-storage/src/raft/machine/tests.rs) cover early drop, competing builders, file creation failure, a lost chunk and cancellation during blocking compression. Each cut has an owner generation. A late capture or abort cannot touch a newer generation. Rebuilding at the same log position produces distinct nonempty IDs. A legacy manifest also reopens under its original integrity binding.
+- **P0-2** — Both workers start watching after successful registration and reset their reconnect delay. The Session RPC reports invalid credentials. Watch errors leave a healthy session running. Temporary disconnects retry with jitter. Only an accepted route to a different leader initiates a switch. The [Rust tests](../crates/takt/tests/remote.rs) and [Go tests](../sdks/go/ha_test.go) exercise wrong tokens, completion and cancellation against standalone services with seeds. The [scripted Go stream](../sdks/go/routes_test.go) injects Unavailable, EOF, same-leader and stale updates, three terminal watch errors and a genuine change of leader.
+- **P1-3** — The [Control test](../crates/takt-cluster/src/ha/tests.rs) counts zero ReadIndex calls for fresh submission, cancellation, dispatch control, snapshot triggering and eventual reads. A strong read and a duplicate submission each use one. A duplicate also requires stable leadership across the lookup and confirmation. Forwarding enforces the public input and output limits, supplies a default gRPC timeout and bounds the local wait to five seconds. A listener that accepts no HTTP/2 traffic exercises this deadline. The test checks ingress RPC counters for both that timeout and a refused second hop.
+- **P1-4** — HA readiness starts closed even when the actor has started. Tests require 503 before election and 200 after joining. Standalone readiness retains the actor-only check.
+- **P1-5** — The follower streams into a named `.pending` file in its own shard snapshot directory, verifies it and publishes it by rename. A Unix regression compares the pending and published inode numbers.
+- **P2** — The WAL owner tracks segment sizes incrementally across recovery, rotation, conflicting suffix truncation and purge. HA publishes `takt_wal_bytes_used` including segment headers, `takt_wal_written_bytes_total` for synced frames and `takt_wal_fsync_duration_seconds` for append syncs. Tests check all three metrics and zero usage after a full purge. Endpoint tests allow Pod DNS with TLS configured and require both listener and peer to use loopback for plaintext. The process suite exercises real peer mTLS.
+
+### Snapshot compatibility
+
+OpenRaft 0.10.2 removed the public `SnapshotMeta.snapshot_id` field. Its reserved serde slot always encodes an empty string. [Takt ImageMeta](../crates/takt-storage/src/raft/machine.rs) owns the build ID, combining term, index and a random suffix. It participates in the integrity check, filename, durable manifest and private InstallSnapshot header. This build can recover the previous on-disk format. Use matching versions on the three voters for snapshot transfers because the private header changed. Public protobuf contracts are unchanged.
+
+### Focused reproduction
+
+The Go command uses the release binary built in the reproduction section above.
+
+```sh
+cargo test --locked -p takt-storage --lib raft::
+cargo test --locked -p takt-cluster --lib
+cargo test --locked -p takt --test remote
+(cd sdks/go && TAKTD_BIN="$PWD/../../target/release/taktd" go test -race -count=1 -v -run '^Test(SeededStandaloneSession|WatchRequiresNewLeader)$')
+```
+
+### Verification after fixes
+
+The full Go race suite observed 959.936 ms from SIGKILL to dispatch. In ten additional three-process mTLS runs, the first higher-term dispatch took 855.106–1,005.842 ms. Each run completed the twelve acknowledged jobs and the thirteenth submitted during failover. All 40 stale completions were fenced. The same seeded Go Client and Worker stayed running throughout each trial. The release simulator passed 2,000 consecutive joint-fault seeds from 0 through 1,999 in 60.54 s. The simulation and live tests overlapped with other verification processes on the host.
+
+The scale run replicated 333,673 monitors in 41.755 s. Voter 3 installed index 5,563 in 432.415 ms including startup and observation. All three canonical SHA-256 digests and the digest after reopening voter 3 matched `43eefe6a43118c151a3be4881615ba94e34785c4321ea24db316bb23e925df8b`. Leadership transfer also succeeded.
+
+Formatting, strict workspace Clippy, the locked release build, the embedded example, Go vet and the Go race suite passed. The locked all-feature workspace run passed 75 tests with `PROPTEST_CASES=1024`, including 1,000 single-node and 2,000 multi-node seeds. The one ignored Rust scale test passed separately as recorded above. Go runs the Worker subprocess helper through its conformance harness.
+
+The standalone benchmarks ran separately after the suites. Phase 0 measured 117.88 MiB live RSS after touching 333,673 monitors and 122.33 MiB at the highest load sample. The 120 QPS run used 115 logical WAL bytes per round or 1.1104 GiB/day. Cold recovery with 10,000 tail frames took 0.1951 s. The two stress runs achieved 2,006.96 and 5,010.65 QPS with concurrent snapshot commit p99 of 2.783 and 3.633 ms respectively. Neither dropped work or recorded a capture turn of 1 ms or longer.
+
+Phase 1 measured zero readiness predicate allocations and identical allocation counts for empty and loaded Axum routes. Under load the Axum maximum was 9.833 µs. Loopback HTTP p99 was 85.209 µs and the maximum was 141.542 µs over 1,000 samples.

@@ -10,17 +10,50 @@ use openraft::{
     storage::{EntryResponder, RaftStateMachine},
 };
 use sha2::Digest;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs::File,
     path::{Path, PathBuf},
 };
 use takt_core::{BudgetConfig, CutHeader, ShardId, ShardState};
+use tempfile::{NamedTempFile, TempPath};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub type Checks = (u64, [u8; 32], [u8; 32]);
+// OpenRaft 0.10 has no SnapshotMeta.snapshot_id. Carry our build
+// identity in SnapshotData, both on the wire and in the durable manifest.
+#[derive(Serialize, Deserialize)]
+pub struct ImageMeta {
+    pub checks: Checks,
+    pub snapshot_id: String,
+}
 pub struct Image {
     pub file: File,
-    pub checks: Checks,
+    pub meta: ImageMeta,
+    pending: Option<TempPath>,
+}
+impl Image {
+    pub fn staging_file(root: &Path) -> io::Result<NamedTempFile> {
+        pending(&snapshot_dir(root))
+    }
+    pub fn received(tmp: NamedTempFile, meta: ImageMeta) -> Self {
+        let (file, path) = tmp.into_parts();
+        Self {
+            file,
+            meta,
+            pending: Some(path),
+        }
+    }
+}
+fn snapshot_dir(root: &Path) -> PathBuf {
+    root.join("shards/shard-00000001/snapshots")
+}
+fn pending(dir: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(24)
+        .suffix(".pending")
+        .tempfile_in(dir)
 }
 type Snap = SnapshotOf<Types, Image>;
 type Link = mpsc::UnboundedSender<MachineEvent>;
@@ -63,12 +96,23 @@ struct Files {
     dir: PathBuf,
     publication: Arc<Mutex<()>>,
 }
-fn name(meta: &Meta) -> io::Result<String> {
+fn position(meta: &Meta) -> io::Result<String> {
     let id = meta.last_log_id.ok_or_else(bad)?;
-    Ok(format!(
-        "snap-{:016x}-{:016x}.zst",
-        id.leader_id.term, id.index
-    ))
+    Ok(format!("{:016x}-{:016x}", id.leader_id.term, id.index))
+}
+fn binding(meta: &Meta, id: &str) -> io::Result<Vec<u8>> {
+    let prefix = position(meta)?;
+    if id == prefix {
+        return pack(meta);
+    } // legacy manifest
+    let suffix = id
+        .strip_prefix(&prefix)
+        .and_then(|v| v.strip_prefix('-'))
+        .ok_or_else(bad)?;
+    if suffix.len() != 24 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(bad());
+    }
+    pack(&(meta, id))
 }
 fn verify(meta: &Meta, image: &Image) -> io::Result<ShardState> {
     let id = meta.last_log_id.ok_or_else(bad)?;
@@ -77,8 +121,8 @@ fn verify(meta: &Meta, image: &Image) -> io::Result<ShardState> {
         ShardId(1),
         id.leader_id.term,
         id.index,
-        image.checks,
-        &pack(meta)?,
+        image.meta.checks,
+        &binding(meta, &image.meta.snapshot_id)?,
     )
     .map_err(disk)
 }
@@ -89,34 +133,53 @@ impl Files {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let (meta, checks): (Meta, Checks) = checked(&read_file(&mf, 65536).map_err(disk)?)?;
-        let file = File::open(self.dir.join(name(&meta)?))?;
+        let manifest = read_file(&mf, 65536).map_err(disk)?;
+        let (meta, image) = match checked::<(Meta, ImageMeta)>(&manifest) {
+            Ok(v) => v,
+            Err(_) => {
+                let (meta, checks): (Meta, Checks) = checked(&manifest)?;
+                let snapshot_id = position(&meta)?;
+                (
+                    meta,
+                    ImageMeta {
+                        checks,
+                        snapshot_id,
+                    },
+                )
+            }
+        };
+        binding(&meta, &image.snapshot_id)?;
+        let file = File::open(self.dir.join(format!("snap-{}.zst", image.snapshot_id)))?;
         Ok(Some(Snap {
             meta,
-            snapshot: Image { file, checks },
+            snapshot: Image {
+                file,
+                meta: image,
+                pending: None,
+            },
         }))
     }
     fn publish(
         &self,
         mut tmp: tempfile::NamedTempFile,
         meta: Meta,
-        checks: Checks,
+        image: ImageMeta,
     ) -> io::Result<Snap> {
         let _guard = self.publication.blocking_lock();
         if let Some(current) = self.current()?
-            && current.meta.last_log_id >= meta.last_log_id
+            && current.meta.last_log_id > meta.last_log_id
         {
             return Ok(current);
         }
         WalFile::sync_data(tmp.as_file_mut())?;
-        let filename = name(&meta)?;
+        let filename = format!("snap-{}.zst", image.snapshot_id);
         tmp.persist(self.dir.join(&filename)).map_err(|e| e.error)?;
         LocalDisk.sync_dir(&self.dir)?;
         atomic(
             &LocalDisk,
             &self.dir,
             "manifest.bin",
-            &encode(&(&meta, checks))?,
+            &encode(&(&meta, image))?,
         )
         .map_err(disk)?;
         for n in LocalDisk.list_dir(&self.dir)? {
@@ -133,11 +196,13 @@ pub struct TaktStateMachine {
     link: Link,
     files: Files,
     applied: Meta,
+    active: Arc<AtomicU64>,
+    sequence: u64,
 }
 impl TaktStateMachine {
     pub fn open(root: &Path, budget: BudgetConfig, link: Link) -> io::Result<(Self, ShardState)> {
         let files = Files {
-            dir: root.join("shards/shard-00000001/snapshots"),
+            dir: std::path::absolute(snapshot_dir(root))?,
             publication: Default::default(),
         };
         if !files.dir.is_dir() {
@@ -167,41 +232,92 @@ impl TaktStateMachine {
                 link,
                 files,
                 applied,
+                active: Default::default(),
+                sequence: 0,
             },
             state,
         ))
     }
 }
-pub struct Builder {
+// Only the shard owner changes the active generation. Both cancellation
+// and late messages from spawn_blocking are ordered through the same link.
+#[derive(Clone)]
+struct CutGuard {
+    generation: u64,
+    active: Arc<AtomicU64>,
     link: Link,
+}
+impl Drop for CutGuard {
+    fn drop(&mut self) {
+        let active = self.active.clone();
+        let generation = self.generation;
+        let _ = send(&self.link, move |s| {
+            if active
+                .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                s.abort_cut();
+            }
+        });
+    }
+}
+impl CutGuard {
+    fn next(&self) -> crate::Result<Part> {
+        let generation = self.generation;
+        let active = self.active.clone();
+        send(&self.link, move |s| {
+            if active.load(Ordering::Acquire) != generation {
+                return Err(crate::StorageError::Interrupted);
+            }
+            if let Some(chunk) = s.capture(128) {
+                Ok(Part::Chunk(chunk))
+            } else {
+                active.store(0, Ordering::Release);
+                Ok(Part::End)
+            }
+        })
+        .and_then(|rx| rx.blocking_recv().map_err(|_| bad()))
+        .map_err(|_| crate::StorageError::Interrupted)?
+    }
+}
+struct Build {
+    guard: CutGuard,
+    start: oneshot::Receiver<io::Result<(CutHeader, Meta)>>,
+}
+pub struct Builder {
     files: Files,
-    start: Option<oneshot::Receiver<io::Result<(CutHeader, Meta)>>>,
+    build: Option<Build>,
 }
 impl RaftSnapshotBuilder<Types> for Builder {
     type SnapshotData = Image;
     async fn build_snapshot(&mut self) -> io::Result<Snap> {
-        let (h, meta) = self
-            .start
-            .take()
-            .ok_or_else(bad)?
-            .await
-            .map_err(|_| bad())??;
-        let link = self.link.clone();
+        let Build { guard, start } = self.build.take().ok_or_else(bad)?;
+        let (h, meta) = start.await.map_err(|_| bad())??;
         let files = self.files.clone();
+        // Keep a guard in the future even when the blocking job is already
+        // running. Dropping a JoinHandle alone does not cancel that job.
+        let producer = guard.clone();
         tokio::task::spawn_blocking(move || {
-            let tmp = tempfile::Builder::new()
-                .suffix(".pending")
-                .tempfile_in(&files.dir)?;
-            let membership = pack(&meta)?;
-            let next = || {
-                send(&link, |s| s.capture(128).map_or(Part::End, Part::Chunk))
-                    .and_then(|rx| rx.blocking_recv().map_err(|_| bad()))
-                    .map_err(|_| crate::StorageError::Interrupted)
-            };
+            let tmp = pending(&files.dir)?;
+            let suffix = tmp
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(bad)?;
+            let snapshot_id = format!("{}-{suffix}", position(&meta)?);
+            let membership = binding(&meta, &snapshot_id)?;
             let (sink, plain) =
-                snapshot::compress(tmp.reopen()?, &h, next, &membership).map_err(disk)?;
+                snapshot::compress(tmp.reopen()?, &h, || producer.next(), &membership)
+                    .map_err(disk)?;
             let checks = (sink.len, sink.hash.finalize().into(), plain);
-            files.publish(tmp, meta, checks)
+            files.publish(
+                tmp,
+                meta,
+                ImageMeta {
+                    checks,
+                    snapshot_id,
+                },
+            )
         })
         .await?
     }
@@ -242,19 +358,30 @@ impl RaftStateMachine<Types> for TaktStateMachine {
     }
     async fn get_snapshot_builder(&mut self) -> Builder {
         let meta = self.applied.clone();
+        let active = self.active.clone();
+        let generation = self.sequence.wrapping_add(1).max(1);
+        self.sequence = generation;
         let start = send(&self.link, move |s| {
-            let mut h = s.begin_cut().map_err(|_| bad())?;
-            h.now = s.committed_now();
-            if meta.last_log_id.map(|id| (id.index, id.leader_id.term)) != Some((h.index, h.term)) {
+            if meta.last_log_id.map(|id| (id.index, id.leader_id.term))
+                != Some((s.index(), s.term()))
+            {
                 return Err(bad());
             }
+            let mut h = s.begin_cut().map_err(|_| bad())?;
+            active.store(generation, Ordering::Release);
+            h.now = s.committed_now();
             Ok((h, meta))
-        })
-        .ok();
+        });
         Builder {
             files: self.files.clone(),
-            link: self.link.clone(),
-            start,
+            build: start.ok().map(|start| Build {
+                start,
+                guard: CutGuard {
+                    link: self.link.clone(),
+                    generation,
+                    active: self.active.clone(),
+                },
+            }),
         }
     }
     async fn install_snapshot(&mut self, meta: &Meta, snapshot: Image) -> io::Result<()> {
@@ -262,22 +389,24 @@ impl RaftStateMachine<Types> for TaktStateMachine {
         let incoming = meta.clone();
         let new = tokio::task::spawn_blocking(move || {
             let state = verify(&incoming, &snapshot)?;
-            let mut tmp = tempfile::Builder::new()
-                .suffix(".pending")
-                .tempfile_in(&files.dir)?;
-            io::copy(
-                &mut crate::wal::Reader(&snapshot.file, 0),
-                tmp.as_file_mut(),
-            )?;
-            if files.publish(tmp, incoming.clone(), snapshot.checks)?.meta != incoming {
+            let path = snapshot.pending.ok_or_else(bad)?;
+            if path.parent() != Some(files.dir.as_path()) {
+                return Err(bad());
+            }
+            let tmp = NamedTempFile::from_parts(snapshot.file, path);
+            if files.publish(tmp, incoming.clone(), snapshot.meta)?.meta != incoming {
                 return Err(bad());
             }
             Ok(state)
         })
         .await??;
-        let old = send(&self.link, move |s| std::mem::replace(s, new))?
-            .await
-            .map_err(|_| bad())?;
+        let active = self.active.clone();
+        let old = send(&self.link, move |s| {
+            active.store(0, Ordering::Release);
+            std::mem::replace(s, new)
+        })?
+        .await
+        .map_err(|_| bad())?;
         tokio::task::spawn_blocking(move || drop(old)).await?;
         self.applied = meta.clone();
         Ok(())
@@ -291,3 +420,6 @@ impl RaftStateMachine<Types> for TaktStateMachine {
         .await?
     }
 }
+
+#[cfg(test)]
+mod tests;

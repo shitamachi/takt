@@ -2,13 +2,13 @@ package takt
 
 import (
 	"context"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"io"
 	"time"
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type Worker struct {
@@ -35,7 +35,7 @@ func (w Worker) Run(ctx context.Context) error {
 		if r.ha {
 			r.refresh(ctx)
 		}
-		err := w.session(ctx, r.current())
+		err := w.session(ctx, r.current(), &attempt)
 		if !r.ha || err != ErrSession {
 			return err
 		}
@@ -44,15 +44,12 @@ func (w Worker) Run(ctx context.Context) error {
 		}
 	}
 }
-func (w Worker) session(ctx context.Context, conn *grpc.ClientConn) error {
+func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int) error {
 	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
 	defer closeStream()
-	if w.Client.routes.ha {
-		go w.Client.routes.watch(streamCtx, conn, closeStream)
-	}
 	stream, err := v1.NewWorkerServiceClient(conn).Session(streamCtx)
 	if err != nil {
-		return ErrSession
+		return sessionError(err)
 	}
 	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: 1}
 	for k, h := range w.Handlers {
@@ -61,8 +58,12 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn) error {
 		}
 		r.Kinds = append(r.Kinds, k)
 	}
-	if stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: r}}) != nil {
-		return ErrSession
+	if err := stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: r}}); err != nil {
+		// gRPC may return EOF here and deliver the actual status on Recv.
+		if err == io.EOF {
+			_, err = stream.Recv()
+		}
+		return sessionError(err)
 	}
 	events := make(chan event, 1)
 	go func() {
@@ -103,14 +104,10 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn) error {
 				if hint := redirect(stream.Trailer()); hint != nil {
 					w.Client.routes.accept(hint.addr, hint.epoch)
 				}
-				switch status.Code(e.err) {
-				case codes.Unauthenticated, codes.PermissionDenied, codes.InvalidArgument:
-					return ErrInvalid
-				}
 				if registered && e.err == io.EOF && drain == nil && len(active) == 0 {
 					return nil
 				}
-				return ErrSession
+				return sessionError(e.err)
 			}
 			if !validFrame(e.frame, registered) {
 				return ErrSession
@@ -118,6 +115,10 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn) error {
 			switch p := e.frame.Payload.(type) {
 			case *v1.EngineFrame_Registered:
 				registered = true
+				*attempt = 0
+				if w.Client.routes.ha {
+					go w.Client.routes.watch(streamCtx, conn, closeStream)
+				}
 				interval := time.Duration(p.Registered.HeartbeatIntervalMs) * time.Millisecond
 				if interval <= 0 {
 					return ErrSession
@@ -174,5 +175,14 @@ func validFrame(f *v1.EngineFrame, registered bool) bool {
 		return registered && p != nil && p.HeartbeatAck != nil
 	default:
 		return false
+	}
+}
+
+func sessionError(err error) error {
+	switch status.Code(err) {
+	case codes.Unauthenticated, codes.PermissionDenied, codes.InvalidArgument:
+		return ErrInvalid
+	default:
+		return ErrSession
 	}
 }

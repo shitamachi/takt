@@ -247,3 +247,18 @@ binds the OpenRaft snapshot metadata (including membership) to the state
 digest. Use the last replicated clock in the cut header because scheduler
 wakeups are local. A verified snapshot is published before notifying Raft
 that it may purge. Only the log store may truncate or purge replicated WAL.
+
+### Phase 2a snapshot lifecycle
+
+OpenRaft 0.10.2 removed the public snapshot ID from SnapshotMeta. Its serde
+compatibility slot always serializes an empty string. Takt therefore owns
+the nonempty build ID in ImageMeta alongside the checksums, persists it in
+the manifest and sends it in the private InstallSnapshot header. The ID
+includes the log position and a random build suffix. Legacy images retain
+their position-based filename and original metadata binding on recovery.
+
+An ordered cut belongs to exactly one builder. Dropping the builder or its
+build future queues generation-checked cleanup on the shard owner. Stale
+capture or abort events must never touch a later cut. A receiver stages
+chunks in a named pending file in the destination snapshot directory and
+publishes that file by rename after verification.

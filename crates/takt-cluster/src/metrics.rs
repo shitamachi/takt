@@ -63,7 +63,28 @@ fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
     labels.push((k, v.into()));
     labels
 }
+struct WalMetrics {
+    used: Gauge,
+    written: Counter,
+    fsync: Histogram,
+}
+impl takt_storage::raft::WalObserver for WalMetrics {
+    fn usage(&self, bytes: u64) {
+        self.used.set(bytes.min(i64::MAX as u64) as i64);
+    }
+    fn flushed(&self, frame_bytes: u64, elapsed: Duration) {
+        self.written.inc_by(frame_bytes);
+        self.fsync.observe(elapsed.as_secs_f64());
+    }
+}
 impl Probes {
+    pub(crate) fn wal_observer(&self) -> Arc<dyn takt_storage::raft::WalObserver> {
+        Arc::new(WalMetrics {
+            used: self.gauge("takt_wal_bytes_used", shard()),
+            written: self.0.written.clone(),
+            fsync: self.0.fsync.clone(),
+        })
+    }
     pub(crate) fn new(gov: &Governor, ha: bool) -> Self {
         let mut registry = Registry::default();
         let mut gauges = HashMap::new();
@@ -116,7 +137,7 @@ impl Probes {
         r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
         let probes = Self(Arc::new(Metrics {
             ready: AtomicBool::new(false),
-            joined: AtomicBool::new(true),
+            joined: AtomicBool::new(!ha),
             cache: Default::default(),
             registry,
             gauges,

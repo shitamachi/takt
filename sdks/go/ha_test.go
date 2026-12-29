@@ -7,11 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
-	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"math/big"
 	"net"
 	"os"
@@ -19,6 +14,12 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 func endpoints(t *testing.T, n int) []string {
@@ -206,4 +207,43 @@ members=[%s]
 	for i := 1; i <= 13; i++ {
 		waitJob(t, c, i, v1.JobPhase_JOB_PHASE_SUCCEEDED)
 	}
+}
+
+func TestSeededStandaloneSession(t *testing.T) {
+	_, addr, _ := launchWith(t, "worker_token=\"test-session\"\n")
+	connect := func(token string) *Client {
+		c, err := NewClient(Config{Seeds: []string{addr}, WorkerToken: token})
+		must(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	seen := make(chan struct{}, 2)
+	worker := Worker{Client: connect("invalid"), ID: "seeded", Credits: 1, Handlers: map[string]Handler{
+		"complete": func(context.Context, Invocation) (Outcome, error) { return Completed(), nil },
+		"wait": func(ctx context.Context, _ Invocation) (Outcome, error) {
+			seen <- struct{}{}
+			<-ctx.Done()
+			return Completed(), nil
+		},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := worker.Run(ctx); err != ErrInvalid || ctx.Err() != nil {
+		t.Fatal("worker authentication did not fail promptly", err)
+	}
+	c := connect("test-session")
+	worker.Client = c
+	start(t, worker)
+	_, err := c.Submit(t.Context(), job(30, "complete"))
+	must(t, err)
+	waitJob(t, c, 30, v1.JobPhase_JOB_PHASE_SUCCEEDED)
+	_, err = c.Submit(t.Context(), job(31, "wait"))
+	must(t, err)
+	select {
+	case <-seen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not receive the job")
+	}
+	must(t, c.Cancel(t.Context(), id(31)))
+	waitJob(t, c, 31, v1.JobPhase_JOB_PHASE_CANCELLED)
 }

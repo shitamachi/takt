@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 use serde::Deserialize;
+use std::time::Duration;
 use std::{collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf, process::ExitCode};
 use takt_cluster::{Auth, Config, Engine};
 use takt_governor::ResourcePoolPolicy;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::timeout};
 use tokio_stream::wrappers::TcpListenerStream;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Default, Deserialize)]
@@ -131,20 +133,52 @@ async fn run() -> Result<()> {
         http.local_addr().map_err(|_| "HTTP address")?
     );
     let routes = engine.routes(auth);
-    let result = tokio::select! {
-        _ = async {
-            signal().await;
-            engine.transfer_before_drain().await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), engine.drain()).await;
-        } => Ok(()),
-        _ = server.add_routes(routes).serve_with_incoming(TcpListenerStream::new(grpc))=>Err("gRPC stopped"),
-        _ = axum::serve(http,engine.probes.http())=>Err("HTTP stopped"),
-    };
+    let result = serve(server, routes, grpc, http, &engine, signal()).await;
     engine
         .shutdown()
         .await
         .map_err(|_| "engine shutdown failed")?;
     result
+}
+async fn serve(
+    mut server: Server,
+    routes: tonic::service::Routes,
+    grpc: TcpListener,
+    http: TcpListener,
+    engine: &Engine,
+    signal: impl Future<Output = ()>,
+) -> Result<()> {
+    let stop = CancellationToken::new();
+    let grpc = server
+        .add_routes(routes)
+        .serve_with_incoming_shutdown(TcpListenerStream::new(grpc), stop.clone().cancelled_owned());
+    let http = axum::serve(http, engine.probes.http())
+        .with_graceful_shutdown(stop.clone().cancelled_owned());
+    let serving = async {
+        tokio::try_join!(async { grpc.await.map_err(|_| "gRPC stopped") }, async {
+            http.await.map_err(|_| "HTTP stopped")
+        },)?;
+        Ok(())
+    };
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => return result,
+        _ = async {
+            signal.await;
+            engine.transfer_before_drain().await;
+            let _ = timeout(Duration::from_secs(15), engine.drain()).await;
+        } => {}
+    }
+    // Keep the engine alive while both listeners stop accepting connections
+    // and send GOAWAY. Idle topology watches can outlive the grace period.
+    stop.cancel();
+    match timeout(Duration::from_secs(2), serving).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("server drain deadline reached");
+            Ok(())
+        }
+    }
 }
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -154,5 +188,101 @@ async fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+    };
+    use takt_proto::v1::{
+        GetAdmissionBudgetsRequest, control_service_client::ControlServiceClient,
+    };
+
+    #[tokio::test]
+    async fn shutdown_stops_accepting_before_finishing_an_inflight_unary() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = grpc.local_addr().unwrap();
+        let probes = http.local_addr().unwrap();
+        let mut routes = engine.routes(Auth::default());
+        let entered = CancellationToken::new();
+        let release = CancellationToken::new();
+        let signal = CancellationToken::new();
+        let gate = middleware::from_fn({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |req: Request, next: Next| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    let response = next.run(req).await;
+                    entered.cancel();
+                    release.cancelled().await;
+                    response
+                }
+            }
+        });
+        *routes.axum_router_mut() = std::mem::take(routes.axum_router_mut()).layer(gate);
+        let running = tokio::spawn({
+            let engine = engine.clone();
+            let signal = signal.clone();
+            async move {
+                serve(
+                    Server::builder(),
+                    routes,
+                    grpc,
+                    http,
+                    &engine,
+                    signal.cancelled(),
+                )
+                .await
+            }
+        });
+        let request = tokio::spawn(async move {
+            ControlServiceClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap()
+                .get_admission_budgets(GetAdmissionBudgetsRequest { shard_id: 1 })
+                .await
+        });
+        timeout(Duration::from_secs(3), entered.cancelled())
+            .await
+            .unwrap();
+        signal.cancel();
+        timeout(Duration::from_secs(1), async {
+            for listener in [addr, probes] {
+                while tokio::net::TcpStream::connect(listener).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!running.is_finished());
+        release.cancel();
+        let reply = timeout(Duration::from_secs(1), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.into_inner().position.unwrap().shard_id, 1);
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        engine.shutdown().await.unwrap();
     }
 }

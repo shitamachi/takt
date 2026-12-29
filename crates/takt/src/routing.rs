@@ -295,33 +295,65 @@ pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
     let h = wire::LeaderRedirect::decode(b).ok()?;
     Some(h)
 }
-macro_rules! unary{
-    ($($method:ident,$input:ident,$output:ident,$safe:literal;)*)=>{impl RoutedControl{$(
-        pub async fn $method(&self,request:impl tonic::IntoRequest<wire::$input>)->std::result::Result<tonic::Response<wire::$output>,Status>{
-            let req=request.into_request();
-            if !self.0.ha(){return self.0.control().$method(req).await}
-            let mut attempt=0;
-            loop{
-                let mut copy=Request::new(req.get_ref().clone());
-                *copy.metadata_mut()=req.metadata().clone();
-                *copy.extensions_mut()=req.extensions().clone();
-                let target=self.0.group(req.get_ref().target(self.0.total()));
-                match target.control().$method(copy).await{
-                    Err(s) if attempt<32=>{
-                        match target.redirect(&s){
-                            Some(true) if attempt==0=>{},
-                            Some(_)=>self.0.retry(attempt).await,
-                            None if $safe && s.code()==tonic::Code::Unavailable=>self.0.retry(attempt).await,
-                            None if s.code()==tonic::Code::Unavailable=>{self.0.refresh().await;return Err(s)},
-                            _=>return Err(s)
-                        }
-                        attempt+=1;
-                    },
-                    r=>return r
-                }
-            }
+fn is_transport_error(s: &Status) -> bool {
+    s.code() == tonic::Code::Unavailable
+        || (s.code() == tonic::Code::Unknown && std::error::Error::source(s).is_some())
+}
+
+impl RoutedControl {
+    async fn invoke<I: Route + Clone, O>(
+        &self,
+        req: Request<I>,
+        safe: bool,
+        send: impl AsyncFn(
+            ControlServiceClient<Connection>,
+            Request<I>,
+        ) -> std::result::Result<tonic::Response<O>, Status>,
+    ) -> std::result::Result<tonic::Response<O>, Status> {
+        if !self.0.ha() {
+            return send(self.0.control(), req).await;
         }
-    )*}}
+        let mut attempt = 0;
+        loop {
+            let mut copy = Request::new(req.get_ref().clone());
+            *copy.metadata_mut() = req.metadata().clone();
+            *copy.extensions_mut() = req.extensions().clone();
+            let target = self.0.group(req.get_ref().target(self.0.total()));
+            let status = match send(target.control(), copy).await {
+                Err(s) if attempt < 32 => s,
+                result => return result,
+            };
+            match target.redirect(&status) {
+                Some(true) if attempt == 0 => {}
+                Some(_) => self.0.retry(attempt).await,
+                None if is_transport_error(&status) => {
+                    if !safe {
+                        // The peer may already have committed this mutation.
+                        self.0.refresh().await;
+                        return Err(status);
+                    }
+                    self.0.retry(attempt).await;
+                }
+                None => return Err(status),
+            }
+            attempt += 1;
+        }
+    }
+}
+
+macro_rules! unary {
+    ($($method:ident,$input:ident,$output:ident,$safe:literal;)*) => {
+        impl RoutedControl {
+            $(pub async fn $method(
+                &self,
+                request: impl tonic::IntoRequest<wire::$input>,
+            ) -> std::result::Result<tonic::Response<wire::$output>, Status> {
+                self.invoke(request.into_request(), $safe, async |mut client, req| {
+                    client.$method(req).await
+                }).await
+            })*
+        }
+    }
 }
 unary! {
     put_policy,PutPolicyRequest,MutationReceipt,false;
@@ -359,6 +391,95 @@ mod tests {
             .await
             .unwrap()
     }
+    fn interrupted() -> Status {
+        let status = Status::from_error(Box::new(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        )));
+        assert_eq!(status.code(), tonic::Code::Unknown);
+        assert!(is_transport_error(&status));
+        status
+    }
+
+    async fn check_attempts<I: Route + Clone>(
+        input: I,
+        safe: bool,
+        failure: Status,
+        attempts: usize,
+        refresh: bool,
+    ) {
+        // An unimplemented discovery RPC marks the seed as single-shard.
+        // Starting at zero lets us observe a real refresh independently of replay.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let client = RemoteClient::connect_seeds([addr.clone(), addr])
+            .await
+            .unwrap();
+        client.table().total = 0;
+        let calls = Cell::new(0);
+        let result = client
+            .routed()
+            .invoke(Request::new(input), safe, async |_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(failure.clone())
+                } else {
+                    Ok(tonic::Response::new(()))
+                }
+            })
+            .await;
+        server.abort();
+        assert_eq!(calls.get(), attempts);
+        assert_eq!(client.table().total, u32::from(refresh));
+        if attempts == 1 {
+            let returned = result.unwrap_err();
+            assert_eq!(returned.code(), failure.code());
+            assert_eq!(is_transport_error(&returned), is_transport_error(&failure));
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_unknown_retries_reads_and_idempotent_submissions_only() {
+        check_attempts(wire::GetJobRequest::default(), true, interrupted(), 2, true).await;
+        check_attempts(
+            wire::SubmitJobRequest::default(),
+            true,
+            interrupted(),
+            2,
+            true,
+        )
+        .await;
+        check_attempts(
+            wire::UpsertMonitorRequest::default(),
+            false,
+            interrupted(),
+            1,
+            true,
+        )
+        .await;
+        check_attempts(
+            wire::GetJobRequest::default(),
+            true,
+            Status::unavailable("offline"),
+            2,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explicit_unknown_is_returned_without_refresh_or_replay() {
+        let status = Status::unknown("application error");
+        assert!(!is_transport_error(&status));
+        check_attempts(wire::SubmitJobRequest::default(), true, status, 1, false).await;
+    }
+
     fn redirect(shard_id: u32) -> Status {
         let h = wire::LeaderRedirect {
             shard_id,

@@ -2,6 +2,52 @@
 
 Review candidate for [RFC-0006 §3](rfc/0006-dst-verification-and-migration.md#phase-2b-multi-raft-horizontal-sharding--distributed-governor), based on the accepted Phase 2a revision `120de80`. Phase 3 awaits separate approval.
 
+## Rolling restart fix after `16ac2c6`
+
+An independent review saw `Rpc(Unknown)` during an in-flight Rust `SubmitJob` when a voter stopped. The [routed unary path](../crates/takt/src/routing.rs) now treats `Unavailable` and `Unknown` with an underlying error source as transport failures. Reads and idempotent submissions use the existing jittered backoff, rediscover topology and recompute the shard before replay. The 32-retry limit is unchanged. Other writes refresh the route and return the original failure for reconciliation. A server-supplied `Unknown` without a source returns immediately. Explicit pre-execution redirects retain their previous behavior.
+
+[The daemon](../apps/taktd/src/main.rs) keeps both public servers running during leadership transfer and the existing 15-second engine drain. SIGTERM and SIGINT share this path. A cancellation token then starts graceful shutdown on Tonic and Axum. Both servers have a shared two-second window to complete outstanding responses before the engine closes. A long-lived stream can reach that deadline. A real-socket check against the release daemon observed HTTP/2 GOAWAY with error code 0 on the gRPC port for each signal.
+
+The SDK tests inject a Tonic status backed by `BrokenPipe` into the retry loop and use a loopback discovery service to distinguish refresh from replay. The read and submit cases each make two attempts. An ambiguous upsert refreshes topology and returns after one attempt. A plain `Status::unknown` results in one attempt and no refresh. The daemon regression holds a unary response until the gRPC and HTTP listeners have both stopped accepting connections, then releases it and verifies delivery before shutdown completes.
+
+### Results for this revision
+
+The unchanged [Rust process test](../apps/taktd/tests/multi.rs) passed **10 consecutive runs** across 30 individual voter restarts with 546 successful submit/read pairs and no failed requests. Each run also required a completed compound job after the last restart. Counts below exclude the additional run in the workspace suite.
+
+| Runs | Temporary storage | Successful submit/read pairs per run | Failures |
+| --- | --- | --- | ---: |
+| 1–5 | Workspace target directory | 59, 58, 53, 55, 59 | 0 |
+| 6–10 | Host default | 51, 53, 55, 52, 51 | 0 |
+
+- Formatting, strict workspace Clippy and the locked release build passed. The locked all-feature workspace run passed 89 tests with `PROPTEST_CASES=1024`. The packet trace, 1,000 single-node seeds and 2,000 multi-node joint-fault seeds passed in 124.80 s.
+- The separately selected three-store snapshot test replicated 333,673 Monitors in 42.144 s. InstallSnapshot reached index 5,563 in 328.905 ms. All replicas and the reopened store matched SHA-256 `a2aeced434d057e2270206f0ef09582730a156b65046c0d2bb0a52bd4c9aec4d`.
+- Go vet and the full Go race suite passed. The 16-shard roll completed 284 submissions and 284 strong reads with zero failures and retained all 16 Monitors. The single-shard SIGKILL test observed dispatch in 845.726 ms. The Governor test completed all 64 jobs with peak concurrency 2 and rejected 128 invalid combinations.
+- The separately enabled Go race scaling test ran against three release daemons on the same host. Leader counts were 6 / 5 / 5. Single-shard throughput was 99.51 jobs/s and 16-shard throughput was 419.51 jobs/s, a 4.216× increase.
+
+### Rolling restart reproduction
+
+Run from the repository root. The first loop overrides the temporary directory for each invocation. The second inherits the normal environment.
+
+```sh
+set -e
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --locked -p takt --lib routing::tests
+cargo test --locked -p taktd --bin taktd shutdown_stops_accepting
+for i in 1 2 3 4 5; do
+  TMPDIR="$PWD/target" cargo test --locked -p taktd --test multi -- --nocapture
+done
+for i in 6 7 8 9 10; do
+  cargo test --locked -p taktd --test multi -- --nocapture
+done
+cargo build --workspace --release --all-features --locked
+export TMPDIR="$PWD/target" TAKTD_BIN="$PWD/target/release/taktd"
+PROPTEST_CASES=1024 cargo test --workspace --all-features --locked
+cargo test --release --locked -p takt-cluster --lib phase2a_snapshot -- --ignored --nocapture
+(cd sdks/go && go vet ./... && go test -race -count=1 -v ./...)
+(cd sdks/go && TAKT_SCALE=1 go test -race -count=1 -run '^TestShardScaling$' -v)
+```
+
 ## Review fixes after `7602aa1`
 
 The original measurements follow this section for comparison. Use the [reproduction commands](#reproduction) below for the complete suite.

@@ -6,6 +6,7 @@ use wire::{
     engine_frame::Payload as E, governor_service_client::GovernorServiceClient, outcome::Kind as K,
     worker_frame::Payload as W,
 };
+
 // Only an explicit pre-execution redirect permits replay of these calls.
 macro_rules! owner_call {
     ($routes:expr,$pool:expr,$method:ident,$request:expr) => {{
@@ -23,6 +24,42 @@ macro_rules! owner_call {
             result => result,
         }
     }};
+}
+
+/// Boxed inbound stream of `EngineFrame`s used by both local and remote sessions.
+#[doc(hidden)]
+pub type Frames =
+    Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;
+
+/// Boxed outbound worker frame stream used by the local backend bridge.
+#[doc(hidden)]
+pub type WorkerInput =
+    Pin<Box<dyn Stream<Item = std::result::Result<wire::WorkerFrame, Status>> + Send>>;
+
+/// Internal transport trait implemented by `takt` for `EmbeddedEngine`.
+#[doc(hidden)]
+pub trait LocalBackend: Send + Sync + 'static {
+    fn open_session(
+        &self,
+        input: WorkerInput,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Frames, Status>> + Send + '_>>;
+
+    fn acquire_batch<'a>(
+        &'a self,
+        key: takt_governor::LeaseKey,
+        demands: &'a [ResourceCallDemand],
+        wait: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Grant>>> + Send + 'a>>;
+
+    fn report(
+        &self,
+        key: takt_governor::LeaseKey,
+        pool: &str,
+        ticket: u64,
+        outcome: CallOutcome,
+    ) -> Result<()>;
+
+    fn release(&self, key: takt_governor::LeaseKey, pool: &str) -> Result<()>;
 }
 
 /// A completion sent to the engine for one fenced attempt.
@@ -78,9 +115,10 @@ pub trait Handler: Send + Sync + 'static {
 
 type JobFuture = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 type Handlers = HashMap<String, Arc<dyn Fn(ExecutionContext, Bytes) -> JobFuture + Send + Sync>>;
+
 #[derive(Clone)]
 enum Transport {
-    Local(Engine),
+    Local(Arc<dyn LocalBackend>),
     Remote(RpcChannel, RemoteClient),
 }
 
@@ -113,13 +151,27 @@ pub struct GovernorClient {
     key: takt_governor::LeaseKey,
 }
 
+/// Construct a lease-scoped local governor client (used by `takt` tests).
+#[doc(hidden)]
+pub fn local_governor(
+    backend: Arc<dyn LocalBackend>,
+    key: takt_governor::LeaseKey,
+    cancel: CancellationToken,
+) -> GovernorClient {
+    GovernorClient {
+        cancel,
+        transport: Transport::Local(backend),
+        key,
+    }
+}
+
 impl GovernorClient {
     /// Wait for all demands to be granted atomically or for cancellation.
     pub async fn acquire_batch(&self, ds: &[ResourceCallDemand]) -> Result<Vec<Grant>> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(Error::Interrupted),
-            result = self.acquire(ds,true) => result,
+            result = self.acquire(ds, true) => result,
         }
     }
 
@@ -133,11 +185,7 @@ impl GovernorClient {
 
     async fn acquire(&self, ds: &[ResourceCallDemand], wait: bool) -> Result<Vec<Grant>> {
         match &self.transport {
-            Transport::Local(e) => e
-                .governor
-                .acquire_batch(self.key, ds, wait)
-                .await
-                .map_err(|e| Error::from(Status::from(takt_cluster::Error::from(e)))),
+            Transport::Local(backend) => backend.acquire_batch(self.key, ds, wait).await,
             Transport::Remote(_, routes) => {
                 let demands = ds
                     .iter()
@@ -186,10 +234,7 @@ impl GovernorClient {
 
     async fn report(&self, g: &Grant, outcome: CallOutcome) -> Result<()> {
         match &self.transport {
-            Transport::Local(e) => e
-                .governor
-                .report(self.key, &g.pool, g.ticket, outcome)
-                .map_err(takt_cluster::Error::from)?,
+            Transport::Local(backend) => backend.report(self.key, &g.pool, g.ticket, outcome)?,
             Transport::Remote(_, routes) => {
                 let o = match outcome {
                     CallOutcome::Healthy => wire::CallOutcome::Healthy,
@@ -216,10 +261,7 @@ impl GovernorClient {
     /// Release an eligible declared resource before completion.
     pub async fn release(&self, pool: &str) -> Result<()> {
         match &self.transport {
-            Transport::Local(e) => e
-                .governor
-                .release(self.key, pool)
-                .map_err(takt_cluster::Error::from)?,
+            Transport::Local(backend) => backend.release(self.key, pool)?,
             Transport::Remote(_, routes) => {
                 owner_call!(
                     routes,
@@ -237,14 +279,22 @@ impl GovernorClient {
     }
 }
 
+/// Shared worker registration state bridged to `takt::Builder`.
+#[doc(hidden)]
 #[derive(Clone)]
-struct Worker {
+pub struct LocalWorker {
     handlers: Handlers,
     id: String,
     credits: u32,
 }
 
-impl Default for Worker {
+impl std::fmt::Debug for LocalWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalWorker").finish_non_exhaustive()
+    }
+}
+
+impl Default for LocalWorker {
     fn default() -> Self {
         Self {
             handlers: HashMap::new(),
@@ -254,62 +304,73 @@ impl Default for Worker {
     }
 }
 
-/// Configuration for an embedded engine and optional worker.
-#[derive(Default)]
-#[must_use = "call build to start the engine"]
-#[non_exhaustive]
-pub struct Builder {
-    config: EmbeddedConfig,
-    worker: Worker,
+impl LocalWorker {
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+
+    pub fn set_worker_id(&mut self, id: impl Into<String>) {
+        self.id = id.into();
+    }
+
+    pub fn set_credits(&mut self, n: u32) {
+        self.credits = n;
+    }
+
+    pub fn insert_handler<H: Handler>(&mut self, kind: impl Into<String>, handler: H) {
+        let h = Arc::new(handler);
+        self.handlers.insert(
+            kind.into(),
+            Arc::new(move |ctx, payload| {
+                let h = h.clone();
+                Box::pin(async move {
+                    match h.execute(ctx, payload).await {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            // Display and Debug are application-controlled and may
+                            // contain payloads, credentials or checkpoint values.
+                            tracing::warn!(
+                                handler = std::any::type_name::<H>(),
+                                error_type = std::any::type_name::<H::Error>(),
+                                variant = ?std::mem::discriminant(&error),
+                                "handler failed, requesting retry"
+                            );
+                            Outcome::retryable()
+                        }
+                    }
+                })
+            }),
+        );
+    }
+
+    pub async fn drive_local(
+        self,
+        backend: Arc<dyn LocalBackend>,
+        stop: CancellationToken,
+        tx: mpsc::Sender<wire::WorkerFrame>,
+        frames: Frames,
+        heartbeat_ms: u64,
+    ) -> Result<()> {
+        self.drive(Transport::Local(backend), stop, tx, frames, heartbeat_ms)
+            .await
+    }
 }
 
-impl Builder {
-    /// Replace the embedded engine configuration.
-    pub fn config(mut self, c: EmbeddedConfig) -> Self {
-        self.config = c;
-        self
-    }
-
-    /// Choose a private directory for durable state.
-    pub fn data_dir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.config.data_dir = path.into();
-        self
-    }
-
-    /// Set a WAL ceiling and adjust segment and snapshot thresholds.
-    pub fn wal_max_bytes(mut self, n: u64) -> Self {
-        self.config.storage.set_wal_max_bytes(n);
-        self
-    }
-
-    /// Define or replace a named resource policy.
-    pub fn resource_pool(mut self, name: impl Into<String>, p: ResourcePoolPolicy) -> Self {
-        self.config.pools.insert(name.into(), p);
-        self
-    }
-
-    /// Recover local storage and start any configured handlers.
-    pub async fn build(self) -> Result<EmbeddedEngine> {
-        let local = Engine::open(self.config).await?;
-        let stop = CancellationToken::new();
-        let task = if self.worker.handlers.is_empty() {
-            None
-        } else {
-            let run = self
-                .worker
-                .start(Transport::Local(local.clone()), stop.clone())
-                .await?;
-            Some(tokio::spawn(run))
-        };
-        Ok(EmbeddedEngine { local, task, stop })
-    }
+/// Start an in-process worker loop against a `LocalBackend`.
+#[doc(hidden)]
+pub async fn start_local(
+    worker: LocalWorker,
+    backend: Arc<dyn LocalBackend>,
+    stop: CancellationToken,
+) -> Result<impl Future<Output = Result<()>> + Send> {
+    worker.start(Transport::Local(backend), stop).await
 }
 
 /// A remote worker with a shared session pool and registered handlers.
 #[must_use = "call run to start the worker"]
 #[non_exhaustive]
 pub struct RemoteWorker {
-    worker: Worker,
+    worker: LocalWorker,
     endpoint: Result<Vec<Endpoint>>,
     token: Option<String>,
 }
@@ -318,7 +379,7 @@ impl RemoteWorker {
     /// Start configuring a worker against a single endpoint URI.
     pub fn builder(addr: impl Into<String>) -> Self {
         Self {
-            worker: Worker::default(),
+            worker: LocalWorker::default(),
             endpoint: endpoint(addr).map(|ep| vec![ep]),
             token: None,
         }
@@ -327,7 +388,7 @@ impl RemoteWorker {
     /// Use one preconfigured endpoint, including its TLS settings.
     pub fn with_endpoint(ep: Endpoint) -> Self {
         Self {
-            worker: Worker::default(),
+            worker: LocalWorker::default(),
             endpoint: Ok(vec![ep]),
             token: None,
         }
@@ -336,7 +397,7 @@ impl RemoteWorker {
     /// Use a set of preconfigured endpoints for leader discovery.
     pub fn with_endpoints(endpoints: Vec<Endpoint>) -> Self {
         Self {
-            worker: Worker::default(),
+            worker: LocalWorker::default(),
             endpoint: Ok(endpoints),
             token: None,
         }
@@ -345,7 +406,7 @@ impl RemoteWorker {
     /// Use endpoint URIs as the redirect allowlist.
     pub fn seeds(seeds: impl IntoIterator<Item = String>) -> Self {
         Self {
-            worker: Worker::default(),
+            worker: LocalWorker::default(),
             endpoint: seeds.into_iter().map(endpoint).collect(),
             token: None,
         }
@@ -354,6 +415,24 @@ impl RemoteWorker {
     /// Set the worker credential for all session and resource RPCs.
     pub fn bearer(mut self, t: impl Into<String>) -> Self {
         self.token = Some(t.into());
+        self
+    }
+
+    /// Set the worker identity presented during registration.
+    pub fn worker_id(mut self, id: impl Into<String>) -> Self {
+        self.worker.set_worker_id(id);
+        self
+    }
+
+    /// Set maximum concurrent attempts per session, from 1 to 4096.
+    pub fn credits(mut self, n: u32) -> Self {
+        self.worker.set_credits(n);
+        self
+    }
+
+    /// Register or replace the handler for this work kind.
+    pub fn handler<H: Handler>(mut self, kind: impl Into<String>, handler: H) -> Self {
+        self.worker.insert_handler(kind, handler);
         self
     }
 
@@ -397,7 +476,11 @@ impl RemoteWorker {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn session(worker: Worker, routes: RemoteClient, stop: CancellationToken) -> Result<()> {
+    async fn session(
+        worker: LocalWorker,
+        routes: RemoteClient,
+        stop: CancellationToken,
+    ) -> Result<()> {
         let mut attempt = 0;
         loop {
             let (connection, moved) = routes.session_target();
@@ -456,53 +539,6 @@ impl RemoteWorker {
     }
 }
 
-macro_rules! registration {
-    ($t:ty) => {
-        impl $t {
-            /// Set the worker identity presented during registration.
-            pub fn worker_id(mut self, id: impl Into<String>) -> Self {
-                self.worker.id = id.into();
-                self
-            }
-            /// Set maximum concurrent attempts per session, from 1 to 4096.
-            pub fn credits(mut self, n: u32) -> Self {
-                self.worker.credits = n;
-                self
-            }
-            /// Register or replace the handler for this work kind.
-            pub fn handler<H: Handler>(mut self, kind: impl Into<String>, handler: H) -> Self {
-                let h = Arc::new(handler);
-                self.worker.handlers.insert(
-                    kind.into(),
-                    Arc::new(move |ctx, payload| {
-                        let h = h.clone();
-                        Box::pin(async move {
-                            match h.execute(ctx, payload).await {
-                                Ok(outcome) => outcome,
-                                Err(error) => {
-                                    // Display and Debug are application-controlled and may
-                                    // contain payloads, credentials or checkpoint values.
-                                    tracing::warn!(
-                                        handler = std::any::type_name::<H>(),
-                                        error_type = std::any::type_name::<H::Error>(),
-                                        variant = ?std::mem::discriminant(&error),
-                                        "handler failed, requesting retry"
-                                    );
-                                    Outcome::retryable()
-                                }
-                            }
-                        })
-                    }),
-                );
-                self
-            }
-        }
-    };
-}
-
-registration!(Builder);
-registration!(RemoteWorker);
-
 #[derive(PartialEq, Eq)]
 enum Drain {
     Running,
@@ -510,8 +546,7 @@ enum Drain {
     Sent,
 }
 
-type Frames = Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;
-impl Worker {
+impl LocalWorker {
     async fn start(
         mut self,
         t: Transport,
@@ -538,7 +573,7 @@ impl Worker {
         .map_err(|_| Error::Interrupted)?;
         let rx = ReceiverStream::new(rx);
         let mut frames: Frames = match &t {
-            Transport::Local(e) => Box::pin(e.session_stream(rx.map(Ok)).await?),
+            Transport::Local(backend) => backend.open_session(Box::pin(rx.map(Ok))).await?,
             Transport::Remote(c, _) => Box::pin(
                 wire::worker_service_client::WorkerServiceClient::new(c.clone())
                     .max_decoding_message_size(takt_proto::INPUT)
@@ -576,9 +611,6 @@ impl Worker {
         let mut pending = None;
         let mut drain = Drain::Running;
         let silence = heartbeat.saturating_mul(3);
-        // Track each direction independently. A healthy handler can take
-        // longer than three heartbeats, but a stalled peer cannot hold up
-        // shutdown by only reading or only writing.
         let read_timeout = tokio::time::sleep(silence);
         let write_timeout = tokio::time::sleep(silence);
         tokio::pin!(read_timeout, write_timeout);
@@ -670,4 +702,23 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests;
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_during_initial_discovery_does_not_wait_for_the_rpc_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seed = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let worker = RemoteWorker::seeds([seed.clone(), seed]);
+        let task = tokio::spawn(worker.run(stop.clone()));
+        let _connection = listener.accept().await.unwrap();
+        stop.cancel();
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}

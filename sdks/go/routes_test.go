@@ -70,3 +70,102 @@ func TestWatchRequiresNewLeader(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedDiscoveryCannotUndoNewerRedirect(t *testing.T) {
+	client, err := NewClient(Config{Seeds: []string{"127.0.0.1:19001", "127.0.0.1:19002"}})
+	must(t, err)
+	defer client.Close()
+
+	// Learn initial topology at epoch 10 with 4 shards.
+	client.routes.learn(&v1.ClusterTopology{
+		Epoch:       10,
+		TotalShards: 4,
+		Nodes: []*v1.NodeInfo{
+			{NodeId: 1, ClientAddr: "127.0.0.1:19001"},
+			{NodeId: 2, ClientAddr: "127.0.0.1:19002"},
+		},
+		Shards: []*v1.ShardRoute{
+			{ShardId: 1, LeaderNodeId: 1},
+			{ShardId: 2, LeaderNodeId: 1},
+		},
+		PoolOwners: map[string]uint64{"shared": 1},
+	}, 0)
+
+	// Receive newer redirects at epoch 15 for shard 2 and pool "shared".
+	if !client.routes.accept(&leaderHint{shard: 2, addr: "127.0.0.1:19002", epoch: 15}, "") {
+		t.Fatal("expected shard redirect to be accepted")
+	}
+	if !client.routes.accept(&leaderHint{shard: 2, addr: "127.0.0.1:19002", epoch: 15}, "shared") {
+		t.Fatal("expected pool redirect to be accepted")
+	}
+
+	// A delayed topology snapshot at epoch 12 must NOT overwrite shard 2 or pool "shared",
+	// while still updating shard 1.
+	client.routes.learn(&v1.ClusterTopology{
+		Epoch:       12,
+		TotalShards: 4,
+		Nodes: []*v1.NodeInfo{
+			{NodeId: 1, ClientAddr: "127.0.0.1:19001"},
+			{NodeId: 2, ClientAddr: "127.0.0.1:19002"},
+		},
+		Shards: []*v1.ShardRoute{
+			{ShardId: 1, LeaderNodeId: 2},
+			{ShardId: 2, LeaderNodeId: 1},
+		},
+		PoolOwners: map[string]uint64{"shared": 1},
+	}, 0)
+
+	if got := client.routes.connection(1, "").Target(); got != "127.0.0.1:19002" {
+		t.Fatalf("shard 1 should advance to node 2, got %s", got)
+	}
+	if got := client.routes.connection(2, "").Target(); got != "127.0.0.1:19002" {
+		t.Fatalf("shard 2 redirect at epoch 15 must not roll back, got %s", got)
+	}
+	if got := client.routes.connection(2, "shared").Target(); got != "127.0.0.1:19002" {
+		t.Fatalf("pool redirect at epoch 15 must not roll back, got %s", got)
+	}
+
+	// Single-shard shortcuts must return ErrRoutingRequired on multi-shard topology.
+	ctx := t.Context()
+	if _, err := client.Put(ctx, Policy{&v1.SchedulePolicy{Name: "p"}}); err != ErrRoutingRequired {
+		t.Fatalf("Put got %v, want ErrRoutingRequired", err)
+	}
+	if _, err := client.Job(ctx, id(1)); err != ErrRoutingRequired {
+		t.Fatalf("Job got %v, want ErrRoutingRequired", err)
+	}
+	if err := client.Cancel(ctx, id(1)); err != ErrRoutingRequired {
+		t.Fatalf("Cancel got %v, want ErrRoutingRequired", err)
+	}
+	if _, err := client.Monitor(ctx, id(1)); err != ErrRoutingRequired {
+		t.Fatalf("Monitor got %v, want ErrRoutingRequired", err)
+	}
+}
+
+type mockGovClient struct {
+	v1.GovernorServiceClient
+	reported atomic.Int32
+}
+
+func (m *mockGovClient) ReportCall(_ context.Context, req *v1.ReportCallRequest, _ ...grpc.CallOption) (*v1.Empty, error) {
+	if req.Pool == "bad" {
+		return nil, ErrInvalid
+	}
+	m.reported.Add(1)
+	return &v1.Empty{}, nil
+}
+
+func TestReportAllDoesNotStrandRemainingGrants(t *testing.T) {
+	mock := &mockGovClient{}
+	gov := &GovernorClient{rpc: mock, id: 1}
+	err := gov.ReportAll(t.Context(), []Grant{
+		{Pool: "bad", ticket: 1},
+		{Pool: "good-1", ticket: 2},
+		{Pool: "good-2", ticket: 3},
+	}, CallHealthy)
+	if err != ErrInvalid {
+		t.Fatalf("got %v, want ErrInvalid", err)
+	}
+	if mock.reported.Load() != 2 {
+		t.Fatalf("reported %d remaining grants, want 2", mock.reported.Load())
+	}
+}

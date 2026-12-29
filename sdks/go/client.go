@@ -13,12 +13,24 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
+// Config configures a standalone or topology-aware Takt gRPC client.
 type Config struct {
-	Seeds                              []string
-	Address, ControlToken, WorkerToken string
-	TLS                                *tls.Config
-	AllowInsecure                      bool
+	// Seeds lists all advertised client endpoints for HA or Multi-Raft clusters.
+	// Seeds also defines the credential and redirect allow-list.
+	Seeds []string
+	// Address is used for single-node standalone deployments when Seeds is empty.
+	Address string
+	// ControlToken is attached as a Bearer credential on ControlService and ClusterService RPCs.
+	ControlToken string
+	// WorkerToken is attached as a Bearer credential on WorkerService and GovernorService RPCs.
+	WorkerToken string
+	// TLS enables mTLS/TLS transport; required outside loopback unless AllowInsecure is true.
+	TLS *tls.Config
+	// AllowInsecure permits plaintext gRPC to non-loopback hosts.
+	AllowInsecure bool
 }
+
+// Client is a safe-for-concurrent-use Takt control, cluster, and governor RPC client.
 type Client struct {
 	v1.ControlServiceClient
 	conn   *grpc.ClientConn
@@ -43,33 +55,132 @@ func dial(c Config) (*grpc.ClientConn, error) {
 		}
 		return invoke(authorize(ctx, token), m, req, resp, cc, o...)
 	}), grpc.WithStreamInterceptor(func(ctx context.Context, d *grpc.StreamDesc, cc *grpc.ClientConn, m string, f grpc.Streamer, o ...grpc.CallOption) (grpc.ClientStream, error) {
-		return f(authorize(ctx, c.WorkerToken), d, cc, m, append(o, grpc.MaxCallRecvMsgSize(512<<10))...)
+		token := c.WorkerToken
+		if strings.HasPrefix(m, "/takt.v1.ClusterService/") && c.ControlToken != "" {
+			token = c.ControlToken
+		}
+		return f(authorize(ctx, token), d, cc, m, append(o, grpc.MaxCallRecvMsgSize(512<<10))...)
 	}))
 	if err != nil {
 		return nil, ErrInvalid
 	}
 	return conn, nil
 }
+
 func authorize(ctx context.Context, t string) context.Context {
 	if t == "" {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+t)
 }
+
+// Close closes all underlying seed gRPC connections.
 func (c *Client) Close() error { return c.routes.close() }
+
+// Pools returns a routed GovernorServiceClient for inspecting pool policies and usage.
 func (c *Client) Pools() v1.GovernorServiceClient {
 	return v1.NewGovernorServiceClient(c.routes)
 }
+
+// Cluster returns a ClusterServiceClient aimed at the current known leader for shard.
+func (c *Client) Cluster(shard uint32) v1.ClusterServiceClient {
+	return v1.NewClusterServiceClient(c.routes.connection(shard, ""))
+}
+
+// Topology queries the cluster topology from a known seed and updates the local routing cache.
+func (c *Client) Topology(ctx context.Context) (*v1.ClusterTopology, error) {
+	top, err := c.Cluster(0).GetTopology(ctx, &v1.Empty{})
+	if err != nil {
+		return nil, err
+	}
+	c.routes.learn(top, 0)
+	return top, nil
+}
+
+// Submit submits an idempotent job specification using its embedded shard key.
 func (c *Client) Submit(ctx context.Context, j Job) (*v1.MutationReceipt, error) {
 	return c.SubmitJob(ctx, &v1.SubmitJobRequest{Spec: j.JobSpec})
 }
+
+// Upsert creates or updates a monitor definition with compare-and-set revision checks.
 func (c *Client) Upsert(ctx context.Context, m Monitor, revision uint64, mode v1.UpdateMode) (*v1.MutationReceipt, error) {
 	return c.UpsertMonitor(ctx, &v1.UpsertMonitorRequest{Spec: m.MonitorSpec, ExpectedRevision: revision, UpdateMode: mode})
 }
+
+// Put installs a schedule policy in a single-shard deployment.
+// Returns ErrRoutingRequired on a multi-shard cluster; use PutOn instead.
 func (c *Client) Put(ctx context.Context, p Policy) (*v1.MutationReceipt, error) {
-	return c.PutPolicy(ctx, &v1.PutPolicyRequest{Policy: p.SchedulePolicy})
+	if err := c.routes.requireSingle(ctx); err != nil {
+		return nil, err
+	}
+	return c.PutOn(ctx, 1, p)
 }
+
+// PutOn installs a schedule policy on a specific data shard (1..N).
+func (c *Client) PutOn(ctx context.Context, shardID uint32, p Policy) (*v1.MutationReceipt, error) {
+	if shardID == 0 {
+		return nil, ErrInvalid
+	}
+	return c.PutPolicy(ctx, &v1.PutPolicyRequest{ShardId: shardID, Policy: p.SchedulePolicy})
+}
+
+// Job fetches a linearizable job view in a single-shard deployment.
+// Returns ErrRoutingRequired on a multi-shard cluster; use JobWithKey instead.
+func (c *Client) Job(ctx context.Context, id string) (*v1.JobView, error) {
+	if err := c.routes.requireSingle(ctx); err != nil {
+		return nil, err
+	}
+	return c.JobWithKey(ctx, id, "")
+}
+
+// JobWithKey fetches a linearizable job view using the original submission shard key.
+func (c *Client) JobWithKey(ctx context.Context, id, shardKey string) (*v1.JobView, error) {
+	return c.GetJob(ctx, &v1.GetJobRequest{
+		Id:          id,
+		ShardKey:    shardKey,
+		Consistency: v1.Consistency_CONSISTENCY_LINEARIZABLE,
+	})
+}
+
+// Cancel requests cancellation of a job in a single-shard deployment.
+// Returns ErrRoutingRequired on a multi-shard cluster; use CancelWithKey instead.
 func (c *Client) Cancel(ctx context.Context, id string) error {
-	_, err := c.CancelJob(ctx, &v1.CancelJobRequest{Id: id})
+	if err := c.routes.requireSingle(ctx); err != nil {
+		return err
+	}
+	return c.CancelWithKey(ctx, id, "")
+}
+
+// CancelWithKey requests cancellation of a job using its original submission shard key.
+func (c *Client) CancelWithKey(ctx context.Context, id, shardKey string) error {
+	_, err := c.CancelJob(ctx, &v1.CancelJobRequest{Id: id, ShardKey: shardKey})
 	return err
+}
+
+// Monitor fetches a linearizable monitor detail in a single-shard deployment.
+// Returns ErrRoutingRequired on a multi-shard cluster; use MonitorWithKey instead.
+func (c *Client) Monitor(ctx context.Context, id string) (*v1.MonitorDetail, error) {
+	if err := c.routes.requireSingle(ctx); err != nil {
+		return nil, err
+	}
+	return c.MonitorWithKey(ctx, id, "")
+}
+
+// MonitorWithKey fetches a linearizable monitor detail using its original shard key.
+func (c *Client) MonitorWithKey(ctx context.Context, id, shardKey string) (*v1.MonitorDetail, error) {
+	return c.GetMonitor(ctx, &v1.GetMonitorRequest{
+		Id:          id,
+		ShardKey:    shardKey,
+		Consistency: v1.Consistency_CONSISTENCY_LINEARIZABLE,
+	})
+}
+
+// AckFailure acknowledges a held failed job so it can be reclaimed.
+func (c *Client) AckFailure(ctx context.Context, id, shardKey string) (*v1.MutationReceipt, error) {
+	return c.AcknowledgeFailure(ctx, &v1.AcknowledgeJobRequest{Id: id, ShardKey: shardKey})
+}
+
+// AckTerminal acknowledges a held terminal job so it can be reclaimed.
+func (c *Client) AckTerminal(ctx context.Context, id, shardKey string) (*v1.MutationReceipt, error) {
+	return c.AcknowledgeTerminal(ctx, &v1.AcknowledgeJobRequest{Id: id, ShardKey: shardKey})
 }

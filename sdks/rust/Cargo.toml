@@ -1,0 +1,32 @@
+[package]
+name = "takt-sdk"
+description = "Lightweight remote Rust client and worker SDK for Takt"
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-sdk"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+prost.workspace = true
+rand.workspace = true
+takt-core.workspace = true
+takt-governor.workspace = true
+takt-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio-stream = { workspace = true, features = ["net"] }

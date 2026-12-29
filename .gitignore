@@ -11,3 +11,8 @@ __pycache__/
 ui/node_modules/
 ui/dist/
 sdks/go/bin/
+sdks/python/.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/

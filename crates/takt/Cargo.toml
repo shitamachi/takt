@@ -15,19 +15,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-tracing.workspace = true
-rand.workspace = true
-futures-util.workspace = true
-prost.workspace = true
 takt-cluster.workspace = true
 takt-governor.workspace = true
 takt-proto.workspace = true
-takt-core.workspace = true
+takt-sdk.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tonic.workspace = true
-tokio-util.workspace = true
-thiserror.workspace = true
+
 [dev-dependencies]
+futures-util.workspace = true
 tempfile.workspace = true
-tokio-stream = { workspace = true, features=["net"] }
+tokio-stream = { workspace = true, features = ["net"] }

@@ -14,22 +14,35 @@ import (
 )
 
 var (
-	ErrConflict        = errors.New("conflicting identity or revision")
-	ErrQuotaExhausted  = errors.New("quota exhausted")
+	// ErrConflict indicates a duplicate identity, idempotency conflict, or CAS revision mismatch.
+	ErrConflict = errors.New("conflicting identity or revision")
+	// ErrQuotaExhausted indicates a windowed quota pool rejected the submission.
+	ErrQuotaExhausted = errors.New("quota exhausted")
+	// ErrStoragePressure indicates the shard WAL exceeded its admission reserve.
 	ErrStoragePressure = errors.New("storage admission pressure")
-	ErrCapacity        = errors.New("capacity exhausted")
-	ErrOccupied        = errors.New("exclusive key occupied")
-	ErrFenced          = errors.New("stale execution")
-	ErrSession         = errors.New("worker session closed")
-	ErrInvalid         = errors.New("invalid configuration or input")
+	// ErrCapacity indicates the shard job capacity or admission budget is full.
+	ErrCapacity = errors.New("capacity exhausted")
+	// ErrOccupied indicates an active or held job already owns the exclusive key.
+	ErrOccupied = errors.New("exclusive key occupied")
+	// ErrFenced indicates a stale fencing token, expired lease, or lost leadership.
+	ErrFenced = errors.New("stale execution")
+	// ErrSession indicates the worker bidirectional stream closed before completion.
+	ErrSession = errors.New("worker session closed")
+	// ErrInvalid indicates invalid client configuration, arguments, or wire frames.
+	ErrInvalid = errors.New("invalid configuration or input")
+	// ErrRoutingRequired indicates a single-shard helper was called on a multi-shard cluster.
+	ErrRoutingRequired = errors.New("explicit shard or routing key required")
 )
 
+// DeferredError is returned by non-blocking resource acquisition when a pool cannot immediately grant units.
 type DeferredError struct {
 	Cause        v1.ResourceWaitCause
 	RetryAfterMS uint64
 }
 
+// Error implements error without exposing caller payload data.
 func (e *DeferredError) Error() string { return "resource deferred" }
+
 func intercept(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	var trailer metadata.MD
 	err := invoke(ctx, method, req, reply, cc, append(opts, grpc.Trailer(&trailer))...)

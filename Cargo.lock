@@ -1938,19 +1938,14 @@ name = "takt"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "prost",
- "rand 0.9.5",
  "takt-cluster",
- "takt-core",
  "takt-governor",
  "takt-proto",
+ "takt-sdk",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-stream",
- "tokio-util",
  "tonic",
- "tracing",
 ]
 
 [[package]]
@@ -1958,8 +1953,8 @@ name = "takt-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "takt",
  "takt-proto",
+ "takt-sdk",
  "tokio",
  "tonic",
 ]
@@ -2033,6 +2028,24 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "xxhash-rust",
+]
+
+[[package]]
+name = "takt-sdk"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "prost",
+ "rand 0.9.5",
+ "takt-core",
+ "takt-governor",
+ "takt-proto",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]

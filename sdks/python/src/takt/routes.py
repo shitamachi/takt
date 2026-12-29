@@ -1,0 +1,419 @@
+"""Async topology cache, seed allow-list, and routed unary RPC retry engine."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import random
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import TypeVar
+
+import grpc
+
+from takt.errors import (
+    ConnectionError,
+    InvalidConfigError,
+    LeaderRedirect,
+    NotLeaderError,
+    RoutingRequiredError,
+    map_rpc_error,
+)
+from takt.sharding import pool_name, target_shard
+from takt.v1 import takt_pb2 as v1
+from takt.v1 import takt_pb2_grpc as rpc
+
+T = TypeVar("T")
+
+MAX_SEND_BYTES = 512 * 1024
+MAX_RECV_BYTES = 8 * 1024 * 1024
+MAX_WORKER_FRAME_BYTES = 512 * 1024
+
+
+@dataclass(frozen=True)
+class TlsConfig:
+    """TLS / mTLS PEM credentials for connecting to remote Takt nodes."""
+
+    ca_pem: bytes
+    cert_pem: bytes | None = None
+    key_pem: bytes | None = None
+
+    def __repr__(self) -> str:
+        return "takt.TlsConfig([redacted])"
+
+    __str__ = __repr__
+
+
+def _normalize_target(addr: str) -> str:
+    target = addr.strip()
+    if target.startswith("http://"):
+        target = target[len("http://") :]
+    elif target.startswith("https://"):
+        target = target[len("https://") :]
+    return target.rstrip("/")
+
+
+def _is_loopback_host(target: str) -> bool:
+    if target.startswith("["):
+        end = target.find("]")
+        if end < 0:
+            return False
+        host = target[1:end]
+    else:
+        host, sep, _ = target.rpartition(":")
+        if not sep:
+            return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _make_channel(target: str, tls: TlsConfig | None, allow_insecure: bool) -> grpc.aio.Channel:
+    options = [
+        ("grpc.max_receive_message_length", MAX_RECV_BYTES),
+        ("grpc.max_send_message_length", MAX_SEND_BYTES),
+    ]
+    if tls is not None:
+        creds = grpc.ssl_channel_credentials(
+            root_certificates=tls.ca_pem,
+            private_key=tls.key_pem,
+            certificate_chain=tls.cert_pem,
+        )
+        return grpc.aio.secure_channel(target, creds, options=options)
+    if not allow_insecure and not _is_loopback_host(target):
+        raise InvalidConfigError("plaintext gRPC outside loopback requires allow_insecure=True")
+    return grpc.aio.insecure_channel(target, options=options)
+
+
+@dataclass(frozen=True)
+class _Destination:
+    seed_index: int
+    epoch: int
+
+
+class Routes:
+    """Shared topology table and seed allow-list for a Takt Client and its Workers."""
+
+    def __init__(
+        self,
+        *,
+        seeds: Sequence[str],
+        control_token: str | None,
+        worker_token: str | None,
+        tls: TlsConfig | None,
+        allow_insecure: bool,
+        ha: bool,
+    ) -> None:
+        if not seeds:
+            raise InvalidConfigError("at least one endpoint address is required")
+        self.ha = ha
+        self._control_token = control_token
+        self._worker_token = worker_token
+        self._tls = tls
+        self._allow_insecure = allow_insecure
+        self._targets: list[str] = []
+        for raw in seeds:
+            target = _normalize_target(raw)
+            if not target:
+                raise InvalidConfigError("empty endpoint address")
+            if tls is None and not allow_insecure and not _is_loopback_host(target):
+                raise InvalidConfigError(
+                    "plaintext gRPC outside loopback requires allow_insecure=True"
+                )
+            self._targets.append(target)
+        self._channels: list[grpc.aio.Channel | None] = [None] * len(self._targets)
+
+        self._epoch: int = 0
+        self._total: int = 0 if ha else 1
+        self._shards: dict[int, _Destination] = {}
+        self._pools: dict[str, _Destination] = {}
+        self._changed: asyncio.Event | None = None
+
+    def _channel_at(self, idx: int) -> grpc.aio.Channel:
+        ch = self._channels[idx]
+        if ch is None:
+            ch = _make_channel(self._targets[idx], self._tls, self._allow_insecure)
+            self._channels[idx] = ch
+        return ch
+
+    async def close(self) -> None:
+        """Close all underlying gRPC channels."""
+        open_channels = [ch for ch in self._channels if ch is not None]
+        self._channels = [None] * len(self._targets)
+        if open_channels:
+            await asyncio.gather(*(ch.close() for ch in open_channels), return_exceptions=True)
+
+    def control_metadata(self) -> tuple[tuple[str, str], ...]:
+        if self._control_token:
+            return (("authorization", f"Bearer {self._control_token}"),)
+        return ()
+
+    def worker_metadata(self) -> tuple[tuple[str, str], ...]:
+        if self._worker_token:
+            return (("authorization", f"Bearer {self._worker_token}"),)
+        return ()
+
+    def cluster_metadata(self) -> tuple[tuple[str, str], ...]:
+        token = self._control_token or self._worker_token
+        if token:
+            return (("authorization", f"Bearer {token}"),)
+        return ()
+
+    @property
+    def total(self) -> int:
+        return max(1, self._total)
+
+    @property
+    def discovered(self) -> bool:
+        return self._total > 0
+
+    def _notify(self) -> None:
+        if self._changed is not None:
+            self._changed.set()
+            self._changed = asyncio.Event()
+
+    def change_event(self) -> asyncio.Event:
+        if self._changed is None:
+            self._changed = asyncio.Event()
+        return self._changed
+
+    def _find_seed(self, addr: str) -> int | None:
+        normalized = _normalize_target(addr)
+        for idx, target in enumerate(self._targets):
+            if target == normalized:
+                return idx
+        return None
+
+    def selected_index(self, shard: int, pool: str = "") -> int:
+        if pool:
+            dest = self._pools.get(pool)
+            if dest is not None:
+                return dest.seed_index
+        dest = self._shards.get(shard)
+        if dest is not None:
+            return dest.seed_index
+        return 0
+
+    def channel_for(self, shard: int, pool: str = "") -> grpc.aio.Channel:
+        return self._channel_at(self.selected_index(shard, pool))
+
+    def target_for(self, shard: int, pool: str = "") -> str:
+        return self._targets[self.selected_index(shard, pool)]
+
+    def accept_redirect(self, hint: LeaderRedirect, pool: str = "") -> bool:
+        """Apply a pre-execution redirect if its address is in the seed allow-list and fresh."""
+        if hint.shard_id > 128:
+            return False
+        idx = self._find_seed(hint.leader_addr)
+        if idx is None:
+            return False
+        if hint.topology_epoch < self._epoch:
+            return False
+        if pool:
+            cur = self._pools.get(pool)
+            if cur is not None and hint.topology_epoch < cur.epoch:
+                return False
+            self._pools[pool] = _Destination(seed_index=idx, epoch=hint.topology_epoch)
+            return True
+        cur = self._shards.get(hint.shard_id)
+        if cur is not None and hint.topology_epoch < cur.epoch:
+            return False
+        prev = cur.seed_index if cur is not None else None
+        self._shards[hint.shard_id] = _Destination(seed_index=idx, epoch=hint.topology_epoch)
+        if prev != idx:
+            self._notify()
+        return True
+
+    def learn(self, topology: v1.ClusterTopology) -> bool:
+        """Merge a ClusterTopology response without rolling back newer per-shard/pool redirects."""
+        epoch = topology.epoch
+        if epoch < self._epoch:
+            return False
+        nodes: dict[int, _Destination] = {}
+        for node in topology.nodes:
+            if node.node_id == 0:
+                continue
+            idx = self._find_seed(node.client_addr)
+            if idx is not None:
+                nodes[node.node_id] = _Destination(seed_index=idx, epoch=epoch)
+
+        self._epoch = epoch
+        self._total = min(128, max(1, topology.total_shards))
+        moved = False
+        for route in topology.shards:
+            dest = nodes.get(route.leader_node_id)
+            if dest is None:
+                continue
+            cur = self._shards.get(route.shard_id)
+            if cur is not None and cur.epoch > epoch:
+                continue
+            if cur is None or cur.seed_index != dest.seed_index:
+                moved = True
+            self._shards[route.shard_id] = dest
+
+        for pool_key in list(self._pools):
+            if pool_key not in topology.pool_owners and self._pools[pool_key].epoch <= epoch:
+                del self._pools[pool_key]
+        for pool_key, owner_id in topology.pool_owners.items():
+            dest = nodes.get(owner_id)
+            if dest is None:
+                continue
+            cur = self._pools.get(pool_key)
+            if cur is not None and cur.epoch > epoch:
+                continue
+            self._pools[pool_key] = dest
+
+        if moved:
+            self._notify()
+        return moved
+
+    async def refresh(self) -> None:
+        """Query GetTopology across all configured seeds concurrently."""
+
+        async def _query(ch: grpc.aio.Channel) -> None:
+            stub = rpc.ClusterServiceStub(ch)  # type: ignore[no-untyped-call]
+            try:
+                top = await stub.GetTopology(
+                    v1.Empty(),
+                    timeout=0.3,
+                    metadata=self.cluster_metadata(),
+                )
+                self.learn(top)
+            except grpc.aio.AioRpcError as err:
+                if err.code() in (
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    grpc.StatusCode.UNAUTHENTICATED,
+                ):
+                    self._total = max(1, self._total)
+            except Exception:
+                pass
+
+        await asyncio.gather(*(_query(self._channel_at(i)) for i in range(len(self._targets))))
+
+    async def discover(self, stop: asyncio.Event) -> None:
+        """Wait until HA topology shard count is discovered or stop is signalled."""
+        attempt = 0
+        while self.ha and not self.discovered and not stop.is_set():
+            await self.refresh()
+            if self.discovered or stop.is_set():
+                return
+            await self.backoff(attempt, stop)
+            attempt += 1
+
+    async def require_single(self) -> None:
+        """Ensure the deployment is single-shard before running an unkeyed shortcut."""
+        if self._total == 0 and self.ha:
+            await self.refresh()
+        if self._total == 0:
+            raise ConnectionError("cluster topology unavailable")
+        if self._total > 1:
+            raise RoutingRequiredError("explicit shard or routing key required")
+
+    async def backoff(self, attempt: int, stop: asyncio.Event | None = None) -> bool:
+        """Jittered exponential backoff matching Rust and Go SDKs. Returns False if stopped."""
+        base_ms = 10 << min(attempt, 3)
+        delay = (base_ms + random.uniform(0.0, float(base_ms))) / 1000.0
+        if stop is None:
+            await asyncio.sleep(delay)
+            return True
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+            return False
+        except asyncio.TimeoutError:
+            return True
+
+    async def watch_shared(self, stop: asyncio.Event) -> None:
+        """Maintain a single WatchTopology stream across all worker shard sessions."""
+        if not self.ha or not self._channels:
+            return
+        seed_idx = 0
+        attempt = 0
+        while not stop.is_set():
+            ch = self._channel_at(seed_idx % len(self._targets))
+            stub = rpc.ClusterServiceStub(ch)  # type: ignore[no-untyped-call]
+            stream = stub.WatchTopology(
+                v1.WatchTopologyRequest(),
+                metadata=self.cluster_metadata(),
+            )
+            cancel_watcher = asyncio.create_task(stop.wait())
+            try:
+                while not stop.is_set():
+                    read_task = asyncio.create_task(stream.read())
+                    done, _ = await asyncio.wait(
+                        {read_task, cancel_watcher},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_watcher in done:
+                        stream.cancel()
+                        read_task.cancel()
+                        return
+                    top = read_task.result()
+                    if top is grpc.aio.EOF:
+                        break
+                    attempt = 0
+                    self.learn(top)
+            except grpc.aio.AioRpcError as err:
+                if err.code() in (
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    grpc.StatusCode.UNAUTHENTICATED,
+                    grpc.StatusCode.PERMISSION_DENIED,
+                ):
+                    return
+            except asyncio.CancelledError:
+                stream.cancel()
+                raise
+            finally:
+                cancel_watcher.cancel()
+            seed_idx += 1
+            if not await self.backoff(attempt, stop):
+                return
+            attempt += 1
+
+    async def invoke_unary(
+        self,
+        request: object,
+        call: Callable[[grpc.aio.Channel, tuple[tuple[str, str], ...]], Awaitable[T]],
+        *,
+        safe: bool,
+        is_submit: bool = False,
+        metadata_kind: str = "control",
+    ) -> T:
+        """Route a unary RPC to its shard/pool owner with redirect and safe retry handling."""
+        pool = pool_name(request)
+        if metadata_kind == "worker":
+            md = self.worker_metadata()
+        elif metadata_kind == "cluster":
+            md = self.cluster_metadata()
+        else:
+            md = self.control_metadata()
+
+        for attempt in range(33):
+            shard = target_shard(self.total, request)
+            ch = self.channel_for(shard, pool)
+            try:
+                return await call(ch, md)
+            except grpc.aio.AioRpcError as raw_err:
+                mapped = map_rpc_error(raw_err, is_submit=is_submit)
+                if not self.ha or attempt >= 32:
+                    raise mapped from None
+                if isinstance(mapped, NotLeaderError):
+                    if self.accept_redirect(mapped.redirect, pool) and (
+                        pool != "" or mapped.shard_id == shard
+                    ) and attempt == 0:
+                        continue
+                    await self.backoff(attempt)
+                    await self.refresh()
+                    continue
+                if raw_err.code() == grpc.StatusCode.UNAVAILABLE:
+                    if not safe:
+                        await self.refresh()
+                        raise mapped from None
+                    await self.backoff(attempt)
+                    await self.refresh()
+                    continue
+                raise mapped from None
+        raise ConnectionError("retry limit exceeded")

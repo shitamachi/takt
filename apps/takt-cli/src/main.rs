@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 use clap::{Parser, Subcommand};
 use std::{env, num::NonZeroU64, process::ExitCode};
-use takt::RemoteClient;
 use takt_proto::v1::{
     AddNodeRequest, ClusterTopology, DrainNodeRequest, Empty, GetAdmissionBudgetsRequest, NodeInfo,
     RemoveNodeRequest, TransferLeadershipRequest, TriggerSnapshotRequest,
 };
+use takt_sdk::RemoteClient;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 async fn endpoint(addr: &str) -> Result<Endpoint, &'static str> {

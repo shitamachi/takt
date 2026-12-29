@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "takt-sdk"
+version = "0.1.0"
+description = "Official async Python client and worker SDK for Takt"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.10"
+keywords = ["takt", "scheduling", "jobs", "raft", "distributed", "workers", "grpc"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "grpcio>=1.68.0",
+    "protobuf>=5.28.0",
+    "xxhash>=3.5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/shitamachi/takt"
+Repository = "https://github.com/shitamachi/takt"
+Documentation = "https://github.com/shitamachi/takt/tree/main/sdks/python"
+
+[dependency-groups]
+dev = [
+    "grpcio-tools>=1.68.0",
+    "mypy>=1.13.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/takt"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["src/takt/v1"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+exclude = ["src/takt/v1"]
+
+[[tool.mypy.overrides]]
+module = ["grpc", "grpc.*", "takt.v1.takt_pb2_grpc"]
+ignore_missing_imports = true
+disallow_untyped_calls = false

@@ -23,6 +23,7 @@ type leaderHint struct {
 }
 
 func (*leaderHint) Error() string { return "not leader" }
+
 func redirect(md metadata.MD) *leaderHint {
 	for _, raw := range md.Get("takt-redirect-bin") {
 		var h v1.LeaderRedirect
@@ -33,6 +34,11 @@ func redirect(md metadata.MD) *leaderHint {
 	return nil
 }
 
+type routeTarget struct {
+	conn  *grpc.ClientConn
+	epoch uint64
+}
+
 // The configured seeds are also the allow-list for sending credentials.
 type routes struct {
 	ha      bool
@@ -40,13 +46,21 @@ type routes struct {
 	mu      sync.RWMutex
 	epoch   uint64
 	leader  *grpc.ClientConn
-	byShard map[uint32]*grpc.ClientConn
-	byPool  map[string]*grpc.ClientConn
+	byShard map[uint32]routeTarget
+	byPool  map[string]routeTarget
 	total   uint32
+	changed chan struct{}
 }
 
+// NewClient dials a standalone address or a set of HA/Multi-Raft seed endpoints.
+// In HA mode, Seeds acts as the credential and redirect allow-list.
 func NewClient(c Config) (*Client, error) {
-	r := &routes{byShard: make(map[uint32]*grpc.ClientConn), byPool: make(map[string]*grpc.ClientConn), ha: len(c.Seeds) > 0}
+	r := &routes{
+		byShard: make(map[uint32]routeTarget),
+		byPool:  make(map[string]routeTarget),
+		ha:      len(c.Seeds) > 0,
+		changed: make(chan struct{}),
+	}
 	seeds := c.Seeds
 	if !r.ha {
 		seeds = []string{c.Address}
@@ -63,9 +77,12 @@ func NewClient(c Config) (*Client, error) {
 	r.leader = r.seeds[0]
 	if r.ha {
 		r.refresh(context.Background())
+	} else {
+		r.total = 1
 	}
 	return &Client{v1.NewControlServiceClient(r), r.current(), r}, nil
 }
+
 func (r *routes) close() error {
 	var err error
 	for _, cc := range r.seeds {
@@ -73,43 +90,120 @@ func (r *routes) close() error {
 	}
 	return err
 }
-func (r *routes) current() *grpc.ClientConn { r.mu.RLock(); defer r.mu.RUnlock(); return r.leader }
-func (r *routes) count() uint32             { r.mu.RLock(); defer r.mu.RUnlock(); return max(1, r.total) }
+
+func (r *routes) notifyLocked() {
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+func (r *routes) waitChange() <-chan struct{} {
+	r.mu.RLock()
+	ch := r.changed
+	r.mu.RUnlock()
+	return ch
+}
+
+func (r *routes) current() *grpc.ClientConn {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.leader
+}
+
+func (r *routes) count() uint32 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return max(1, r.total)
+}
+
+func (r *routes) requireSingle(ctx context.Context) error {
+	r.mu.RLock()
+	total := r.total
+	r.mu.RUnlock()
+	if total == 0 && r.ha {
+		r.refresh(ctx)
+		r.mu.RLock()
+		total = r.total
+		r.mu.RUnlock()
+	}
+	switch total {
+	case 0:
+		return status.Error(codes.Unavailable, "cluster topology unavailable")
+	case 1:
+		return nil
+	default:
+		return ErrRoutingRequired
+	}
+}
+
 func (r *routes) connection(shard uint32, pool string) *grpc.ClientConn {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if c := r.byPool[pool]; c != nil {
-		return c
+	if pool != "" {
+		if t, ok := r.byPool[pool]; ok && t.conn != nil {
+			return t.conn
+		}
 	}
-	if c := r.byShard[shard]; c != nil {
-		return c
+	if t, ok := r.byShard[shard]; ok && t.conn != nil {
+		return t.conn
 	}
 	return r.leader
 }
+
+func (r *routes) findSeed(addr string) *grpc.ClientConn {
+	for _, cc := range r.seeds {
+		if cc.Target() == addr {
+			return cc
+		}
+	}
+	return nil
+}
+
 func (r *routes) accept(h *leaderHint, pool string) bool {
+	if h == nil || h.shard > 128 {
+		return false
+	}
+	cc := r.findSeed(h.addr)
+	if cc == nil {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if h.epoch < r.epoch {
 		return false
 	}
-	for _, cc := range r.seeds {
-		if cc.Target() == h.addr {
-			if pool != "" {
-				r.byPool[pool] = cc
-				return true
-			}
-			r.byShard[h.shard] = cc
-			if h.shard == 1 {
-				r.leader = cc
-			}
-			return true
+	if pool != "" {
+		if cur, ok := r.byPool[pool]; ok && h.epoch < cur.epoch {
+			return false
 		}
+		r.byPool[pool] = routeTarget{conn: cc, epoch: h.epoch}
+		return true
 	}
-	return false
+	if cur, ok := r.byShard[h.shard]; ok && h.epoch < cur.epoch {
+		return false
+	}
+	prev := r.byShard[h.shard].conn
+	r.byShard[h.shard] = routeTarget{conn: cc, epoch: h.epoch}
+	if h.shard == 1 {
+		r.leader = cc
+	}
+	if prev != cc {
+		r.notifyLocked()
+	}
+	return true
 }
+
 func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
 	if t == nil {
 		return ""
+	}
+	known := make(map[uint64]*grpc.ClientConn, len(t.Nodes))
+	for _, n := range t.Nodes {
+		if n.NodeId == 0 {
+			continue
+		}
+		if cc := r.findSeed(n.ClientAddr); cc != nil {
+			known[n.NodeId] = cc
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -118,32 +212,51 @@ func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
 	}
 	r.epoch = t.Epoch
 	r.total = min(128, max(1, t.TotalShards))
-	known := make(map[uint64]*grpc.ClientConn)
-	for _, n := range t.Nodes {
-		for _, cc := range r.seeds {
-			if n.NodeId != 0 && cc.Target() == n.ClientAddr {
-				known[n.NodeId] = cc
-			}
-		}
-	}
+	moved := false
 	var selected string
 	for _, s := range t.Shards {
-		if c := known[s.LeaderNodeId]; c != nil {
-			r.byShard[s.ShardId] = c
-			if s.ShardId == 1 {
-				r.leader = c
+		c := known[s.LeaderNodeId]
+		if c == nil {
+			continue
+		}
+		if cur, ok := r.byShard[s.ShardId]; ok && cur.epoch > t.Epoch {
+			if s.ShardId == shard && cur.conn != nil {
+				selected = cur.conn.Target()
 			}
-			if s.ShardId == shard {
-				selected = c.Target()
-			}
+			continue
+		}
+		if r.byShard[s.ShardId].conn != c {
+			moved = true
+		}
+		r.byShard[s.ShardId] = routeTarget{conn: c, epoch: t.Epoch}
+		if s.ShardId == 1 {
+			r.leader = c
+		}
+		if s.ShardId == shard {
+			selected = c.Target()
 		}
 	}
-	r.byPool = make(map[string]*grpc.ClientConn, len(t.PoolOwners))
+	for pool, cur := range r.byPool {
+		if _, exists := t.PoolOwners[pool]; !exists && cur.epoch <= t.Epoch {
+			delete(r.byPool, pool)
+		}
+	}
 	for pool, id := range t.PoolOwners {
-		r.byPool[pool] = known[id]
+		c := known[id]
+		if c == nil {
+			continue
+		}
+		if cur, ok := r.byPool[pool]; ok && cur.epoch > t.Epoch {
+			continue
+		}
+		r.byPool[pool] = routeTarget{conn: c, epoch: t.Epoch}
+	}
+	if moved {
+		r.notifyLocked()
 	}
 	return selected
 }
+
 func (r *routes) refresh(ctx context.Context) {
 	query, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
@@ -169,6 +282,7 @@ func (r *routes) refresh(ctx context.Context) {
 		}
 	}
 }
+
 func (r *routes) watch(ctx context.Context, cc *grpc.ClientConn, cancel context.CancelFunc, shard uint32) {
 	client := v1.NewClusterServiceClient(cc)
 	for attempt := 0; ctx.Err() == nil; attempt++ {
@@ -196,6 +310,38 @@ func (r *routes) watch(ctx context.Context, cc *grpc.ClientConn, cancel context.
 		}
 	}
 }
+
+// watchShared maintains a single topology watch stream for all shard sessions of a Worker.
+func (r *routes) watchShared(ctx context.Context) {
+	if !r.ha || len(r.seeds) == 0 {
+		return
+	}
+	seedIdx := 0
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		cc := r.seeds[seedIdx%len(r.seeds)]
+		s, err := v1.NewClusterServiceClient(cc).WatchTopology(ctx, &v1.WatchTopologyRequest{})
+		if err == nil {
+			for {
+				var top *v1.ClusterTopology
+				top, err = s.Recv()
+				if err != nil {
+					break
+				}
+				attempt = 0
+				r.learn(top, 0)
+			}
+		}
+		switch status.Code(err) {
+		case codes.Unimplemented, codes.Unauthenticated, codes.PermissionDenied:
+			return
+		}
+		seedIdx++
+		if !backoff(ctx, attempt) {
+			return
+		}
+	}
+}
+
 func backoff(ctx context.Context, n int) bool {
 	d := 10 * time.Millisecond << min(n, 3)
 	select {
@@ -205,9 +351,11 @@ func backoff(ctx context.Context, n int) bool {
 		return true
 	}
 }
+
 func (r *routes) NewStream(ctx context.Context, d *grpc.StreamDesc, m string, o ...grpc.CallOption) (grpc.ClientStream, error) {
 	return r.current().NewStream(ctx, d, m, o...)
 }
+
 func (r *routes) Invoke(ctx context.Context, m string, req, reply any, o ...grpc.CallOption) error {
 	safe := strings.Contains(m, "/Get") || strings.Contains(m, "/List") || m == v1.ControlService_SubmitJob_FullMethodName
 	pool := poolName(req)
@@ -218,7 +366,7 @@ func (r *routes) Invoke(ctx context.Context, m string, req, reply any, o ...grpc
 			return err
 		}
 		if h, ok := err.(*leaderHint); ok {
-			if r.accept(h, pool) && n == 0 {
+			if r.accept(h, pool) && h.shard == shard && n == 0 {
 				continue
 			}
 		} else if status.Code(err) != codes.Unavailable {

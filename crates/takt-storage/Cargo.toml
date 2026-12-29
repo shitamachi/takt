@@ -1,5 +1,11 @@
 [package]
 name = "takt-storage"
+description = "Segmented write-ahead logs and streaming snapshots for Takt"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-storage"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -12,9 +18,10 @@ workspace = true
 proptest.workspace = true
 
 [dependencies]
+tracing.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-takt-core = { path = "../takt-core" }
+takt-core.workspace = true
 crc32c = "0.6"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 sha2 = "0.10"

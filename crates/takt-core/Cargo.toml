@@ -1,5 +1,11 @@
 [package]
 name = "takt-core"
+description = "Deterministic scheduling state machine and admission control for Takt"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-core"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

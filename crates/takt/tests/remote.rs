@@ -33,18 +33,13 @@ impl Handler for Finish {
 }
 async fn standalone(seeded: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(EmbeddedConfig {
-        data_dir: dir.path().into(),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let engine = Engine::open(EmbeddedConfig::new(dir.path())).await.unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", tcp.local_addr().unwrap());
-    let routes = engine.routes(takt_cluster::Auth {
-        control: Some("control-test".into()),
-        worker: Some("worker-test".into()),
-    });
+    let routes = engine.routes(takt_cluster::Auth::new(
+        Some("control-test".into()),
+        Some("worker-test".into()),
+    ));
     let server = tokio::spawn(
         tonic::transport::Server::builder()
             .add_routes(routes)
@@ -152,12 +147,11 @@ async fn seeded_worker_rebinds_on_transfer() {
     for id in 1..=3 {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raft = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        members.push(Member {
-            zone: String::new(),
+        members.push(Member::new(
             id,
-            client_addr: tcp.local_addr().unwrap().to_string(),
-            raft_addr: raft.local_addr().unwrap().to_string(),
-        });
+            tcp.local_addr().unwrap().to_string(),
+            raft.local_addr().unwrap().to_string(),
+        ));
         listeners.push((tcp, raft));
     }
     let mut nodes = vec![];
@@ -165,23 +159,12 @@ async fn seeded_worker_rebinds_on_transfer() {
         let listen = raft.local_addr().unwrap();
         drop(raft);
         let engine = Engine::open_ha(
-            EmbeddedConfig {
-                data_dir: root.path().join(node.id.to_string()),
-                ..Default::default()
-            },
-            ClusterConfig {
-                total_shards: None,
-                join_only: false,
-                node_id: node.id,
-                listen: Some(listen),
-                cluster_id: "test".into(),
-                bootstrap_node: 1,
-                members: members.clone(),
-                forwarding: Some(false),
-                snapshot_logs: None,
-                tls_ca: None,
-                tls_cert: None,
-                tls_key: None,
+            EmbeddedConfig::new(root.path().join(node.id.to_string())),
+            {
+                let mut config = ClusterConfig::new("test", node.id, 1, members.clone());
+                config.listen = Some(listen);
+                config.forwarding = Some(false);
+                config
             },
             None,
         )

@@ -25,10 +25,7 @@ async fn fill(a: &mut Actor) {
 #[tokio::test]
 async fn full_wal_defers_dispatch_and_disconnect_until_snapshot_publication() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config {
-        data_dir: dir.path().into(),
-        ..Default::default()
-    };
+    let mut cfg = Config::new(dir.path());
     cfg.storage.set_wal_max_bytes(4096);
     let e = Engine::open(cfg.clone()).await.unwrap();
     let (send, mut out) = mpsc::channel(8);

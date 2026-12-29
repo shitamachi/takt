@@ -18,7 +18,8 @@ impl Scope {
     pub fn supervise(&self, worker: takt_storage::raft::IoThread) {
         let scope = self.clone();
         self.tasks.spawn(async move {
-            if worker.join().await.is_err() {
+            if let Err(error) = worker.join().await {
+                tracing::error!(kind = ?error.kind(), "storage writer stopped");
                 scope.fail();
             }
         });

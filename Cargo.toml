@@ -6,6 +6,10 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/shitamachi/takt"
+readme = "README.md"
+keywords = ["scheduling", "jobs", "raft", "distributed", "workers"]
+categories = ["asynchronous", "concurrency"]
 version = "0.1.0"
 
 [workspace.lints.rust]
@@ -22,6 +26,7 @@ indexing_slicing = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
+tracing = "0.1"
 serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
 proptest = "1"
@@ -38,12 +43,12 @@ subtle = "2"
 sha2 = "0.10"
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"
-takt-governor = { path = "crates/takt-governor" }
-takt-proto = { path = "crates/takt-proto" }
-takt-cluster = { path = "crates/takt-cluster" }
-takt = { path = "crates/takt" }
-takt-core = {path="crates/takt-core"}
-takt-storage = {path="crates/takt-storage"}
+takt-governor = { version = "0.1.0", path = "crates/takt-governor" }
+takt-proto = { version = "0.1.0", path = "crates/takt-proto" }
+takt-cluster = { version = "0.1.0", path = "crates/takt-cluster" }
+takt = { version = "0.1.0", path = "crates/takt" }
+takt-core = { version = "0.1.0", path = "crates/takt-core" }
+takt-storage = { version = "0.1.0", path = "crates/takt-storage" }
 openraft = { version = "=0.10.2", default-features=false, features=["serde","tokio-rt","type-alias"] }
 futures-util = "0.3"
 arc-swap = "1"

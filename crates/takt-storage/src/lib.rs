@@ -18,6 +18,7 @@ pub use wal::{Ack, WalWriter};
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum StorageError {
     #[error("data directory in use")]
     Locked,
@@ -53,7 +54,10 @@ impl StorageError {
         matches!(self, Self::Fenced | Self::Corrupted | Self::Io(_))
     }
 }
-#[derive(Clone)]
+/// Storage geometry and capacity. Start with the default limits and adjust
+/// the WAL ceiling with [Config::set_wal_max_bytes] to retain compaction room.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Config {
     pub segment_bytes: u64,
     pub max_wal_bytes: u64,
@@ -62,6 +66,13 @@ pub struct Config {
     pub queue_depth: usize,
 }
 impl Config {
+    /// Override the segment rotation threshold in bytes.
+    #[must_use]
+    pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
+        self.segment_bytes = bytes;
+        self
+    }
+
     /// Keep multiple sealed segments reclaimable before admission closes at 75%.
     pub fn set_wal_max_bytes(&mut self, n: u64) {
         self.max_wal_bytes = n;
@@ -231,3 +242,13 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 pub mod raft;
+
+fn observe_sync(elapsed: std::time::Duration, entries: usize) {
+    if elapsed >= std::time::Duration::from_millis(50) {
+        tracing::warn!(
+            entries,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "slow WAL sync"
+        );
+    }
+}

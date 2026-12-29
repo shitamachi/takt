@@ -14,19 +14,24 @@ use tonic::{Request, Response, Status};
 fn check(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Invalid.into())
 }
+
 fn limit(n: u32, max: u32) -> Result<usize> {
     check((1..=max).contains(&n))?;
     Ok(n as usize)
 }
+
 fn job(id: &str) -> Result<JobId> {
     Ok(JobId(uuid(id)?))
 }
+
 fn monitor(id: &str) -> Result<MonitorId> {
     Ok(MonitorId(uuid(id)?))
 }
+
 fn consistency(n: i32) -> Result<()> {
     check(Consistency::try_from(n).is_ok())
 }
+
 impl Engine {
     async fn control_rpc<T: Send + 'static>(
         &self,
@@ -39,6 +44,7 @@ impl Engine {
             .rpc("control", method, start, result.as_ref().err());
         result
     }
+
     async fn mutation_rpc<T: Send + 'static>(
         &self,
         method: &'static str,
@@ -57,6 +63,7 @@ impl Engine {
         result
     }
 }
+
 // Explicit redirects occur before executing the request. Never retry an
 // ambiguous forwarded mutation, and never forward a worker session.
 // Replicated mutations already pass through client_write. Leader-local
@@ -95,6 +102,7 @@ macro_rules! route {
         }
     };
 }
+
 #[tonic::async_trait]
 impl control_service_server::ControlService for Engine {
     async fn put_policy(
@@ -115,6 +123,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn list_policies(
         &self,
         request: Request<ListPoliciesRequest>,
@@ -142,6 +151,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn upsert_monitor(
         &self,
         request: Request<UpsertMonitorRequest>,
@@ -164,6 +174,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn delete_monitor(
         &self,
         request: Request<DeleteMonitorRequest>,
@@ -186,6 +197,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_monitor(
         &self,
         request: Request<GetMonitorRequest>,
@@ -204,6 +216,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_monitors(
         &self,
         request: Request<GetMonitorsRequest>,
@@ -231,6 +244,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn list_monitors(
         &self,
         request: Request<ListMonitorsRequest>,
@@ -274,6 +288,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn submit_job(
         &self,
         request: Request<SubmitJobRequest>,
@@ -314,6 +329,7 @@ impl control_service_server::ControlService for Engine {
             .rpc("control", "submit_job", start, result.as_ref().err());
         result
     }
+
     async fn cancel_job(
         &self,
         request: Request<CancelJobRequest>,
@@ -330,6 +346,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn acknowledge_failure(
         &self,
         request: Request<AcknowledgeJobRequest>,
@@ -345,6 +362,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn acknowledge_terminal(
         &self,
         request: Request<AcknowledgeJobRequest>,
@@ -360,6 +378,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn reclaim_jobs(
         &self,
         request: Request<ReclaimJobsRequest>,
@@ -388,6 +407,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_job(
         &self,
         request: Request<GetJobRequest>,
@@ -410,6 +430,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_job_input(
         &self,
         request: Request<GetJobRequest>,
@@ -428,6 +449,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_failed_exclusive(
         &self,
         request: Request<GetFailedExclusiveRequest>,
@@ -452,6 +474,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn list_jobs(
         &self,
         request: Request<ListJobsRequest>,
@@ -496,6 +519,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_request(
         &self,
         request: Request<GetRequestInput>,
@@ -519,6 +543,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn list_requests(
         &self,
         request: Request<ListRequestsInput>,
@@ -563,6 +588,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_quota_usage(
         &self,
         request: Request<GetQuotaUsageRequest>,
@@ -601,6 +627,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn get_admission_budgets(
         &self,
         request: Request<GetAdmissionBudgetsRequest>,
@@ -648,6 +675,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn set_dispatch(
         &self,
         request: Request<SetDispatchRequest>,
@@ -665,6 +693,7 @@ impl control_service_server::ControlService for Engine {
         })
         .await
     }
+
     async fn trigger_snapshot(
         &self,
         r: Request<TriggerSnapshotRequest>,

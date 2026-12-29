@@ -441,6 +441,7 @@ pub enum StageResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum CoreError {
     #[error("invalid or oversized input")]
     Invalid,

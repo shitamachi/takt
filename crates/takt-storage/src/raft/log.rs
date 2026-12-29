@@ -26,12 +26,14 @@ struct HardState {
     committed: Option<Id>,
     purged: Option<Id>,
 }
+
 #[derive(Serialize, Deserialize)]
 enum Payload {
     Normal(Proposal),
     Membership(Vec<u8>),
     Blank,
 }
+
 fn frame(e: Entry) -> io::Result<Vec<u8>> {
     let p = match e.payload {
         EntryPayload::Normal(v) => Payload::Normal(v),
@@ -43,6 +45,7 @@ fn frame(e: Entry) -> io::Result<Vec<u8>> {
     wal::finalize(&mut bytes, 0, e.log_id.index).map_err(disk)?;
     Ok(bytes)
 }
+
 fn parse(index: u64, b: &[u8]) -> io::Result<Entry> {
     let (term, p): (u64, Payload) = crate::decode(b).map_err(disk)?;
     let payload = match p {
@@ -58,18 +61,21 @@ fn parse(index: u64, b: &[u8]) -> io::Result<Entry> {
         payload,
     })
 }
+
 struct Slot {
     id: Id,
     first: u64,
     offset: u64,
     size: usize,
 }
+
 /// Called on the WAL owner thread. Byte counts exclude hard state.
 pub trait WalObserver: Send + Sync {
     fn usage(&self, bytes: u64);
     fn batch_size(&self, _entries: usize) {}
     fn flushed(&self, frame_bytes: u64, elapsed: Duration);
 }
+
 struct Journal<D: WalIo> {
     shard: ShardId,
     commits: Option<CommitLog>,
@@ -84,6 +90,7 @@ struct Journal<D: WalIo> {
     segments: BTreeMap<u64, u64>,
     active: Option<D::File>,
 }
+
 impl<D: WalIo> Journal<D> {
     fn open(
         d: D,
@@ -166,18 +173,22 @@ impl<D: WalIo> Journal<D> {
         j.recover()?;
         Ok(j)
     }
+
     fn resize(&mut self, first: u64, len: u64) {
         let previous = self.segments.insert(first, len).unwrap_or_default();
         self.used = self.used - previous + len;
     }
+
     fn report_usage(&self) {
         if let Some(o) = &self.observer {
             o.usage(self.used);
         }
     }
+
     fn flush(&self, file: &mut D::File, written: u64, entries: usize) -> io::Result<()> {
         let start = Instant::now();
         file.sync_data()?;
+        crate::observe_sync(start.elapsed(), entries);
         if let Some(o) = &self.observer {
             o.flushed(written, start.elapsed());
             o.batch_size(entries);
@@ -185,21 +196,26 @@ impl<D: WalIo> Journal<D> {
         }
         Ok(())
     }
+
     fn path(&self, first: u64) -> PathBuf {
         self.dir.join("wal").join(format!("{first:016}.seg"))
     }
+
     fn save(&self) -> io::Result<()> {
         atomic(&self.disk, &self.dir, "shard.meta", &encode(&self.hard)?).map_err(disk)
     }
+
     fn last(&self) -> Option<Id> {
         self.slots
             .last_key_value()
             .map(|(_, v)| v.id)
             .or(self.hard.purged)
     }
+
     fn next(&self) -> u64 {
         self.last().map_or(0, |v| v.index.saturating_add(1))
     }
+
     fn recover(&mut self) -> io::Result<()> {
         let dir = self.dir.join("wal");
         let mut files = vec![];
@@ -277,6 +293,7 @@ impl<D: WalIo> Journal<D> {
         }
         Ok(())
     }
+
     fn append(&mut self, entries: Vec<Entry>) -> io::Result<()> {
         let mut active = self.active.take();
         let mut written = 0;
@@ -338,6 +355,7 @@ impl<D: WalIo> Journal<D> {
         }
         Ok(())
     }
+
     fn read(&self, s: &Slot) -> io::Result<Entry> {
         let f = self.disk.open(&self.path(s.first))?;
         let mut b = vec![0; s.size];
@@ -352,6 +370,7 @@ impl<D: WalIo> Journal<D> {
         }
         Ok(e)
     }
+
     fn remove(&mut self, first: u64) -> io::Result<()> {
         if self
             .segments
@@ -366,6 +385,7 @@ impl<D: WalIo> Journal<D> {
         self.report_usage();
         Ok(())
     }
+
     fn truncate(&mut self, keep: Option<Id>) -> io::Result<()> {
         self.active = None;
         let from = keep.map_or(0, |l| l.index.saturating_add(1));
@@ -387,6 +407,7 @@ impl<D: WalIo> Journal<D> {
         self.slots.split_off(&from);
         Ok(())
     }
+
     fn purge(&mut self, id: Id) -> io::Result<()> {
         if self.hard.purged.is_some_and(|v| v.index >= id.index) {
             return Ok(());
@@ -396,6 +417,7 @@ impl<D: WalIo> Journal<D> {
         self.slots = self.slots.split_off(&id.index.saturating_add(1));
         self.cleanup(id)
     }
+
     fn cleanup(&mut self, id: Id) -> io::Result<()> {
         let keep = self.slots.first_key_value().map(|(_, s)| s.first);
         while let Some((&f, _)) = self
@@ -408,6 +430,7 @@ impl<D: WalIo> Journal<D> {
         Ok(())
     }
 }
+
 fn valid(b: &[u8]) -> Option<(usize, &[u8])> {
     if !wal::valid_header(b) {
         return None;
@@ -497,6 +520,7 @@ impl<D: WalIo> TaktLogStore<D> {
     pub fn open(d: D, root: &Path, identity: &[u8], segment_bytes: u64) -> io::Result<Self> {
         Self::open_with_observer(d, root, identity, segment_bytes, None)
     }
+
     pub fn open_with_observer(
         d: D,
         root: &Path,
@@ -506,6 +530,7 @@ impl<D: WalIo> TaktLogStore<D> {
     ) -> io::Result<Self> {
         Self::open_shard(d, root, identity, segment_bytes, observer, ShardId(1), None)
     }
+
     pub fn open_shard(
         d: D,
         root: &Path,
@@ -550,10 +575,12 @@ impl<D: WalIo> TaktLogStore<D> {
         rx.await.map_err(|_| bad())?
     }
 }
+
 impl<D: WalIo> RaftLogReader<Types> for TaktLogStore<D> {
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
         self.call(|j| Ok(j.hard.vote)).await
     }
+
     async fn try_get_log_entries<R: RangeBounds<u64> + Clone + fmt::Debug + Send>(
         &mut self,
         range: R,
@@ -564,11 +591,13 @@ impl<D: WalIo> RaftLogReader<Types> for TaktLogStore<D> {
             .await
     }
 }
+
 impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
     type LogReader = Self;
     async fn get_log_reader(&mut self) -> Self {
         self.clone()
     }
+
     async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
         self.call(|j| {
             Ok(LogState {
@@ -578,6 +607,7 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
         })
         .await
     }
+
     async fn save_vote(&mut self, v: &Vote) -> io::Result<()> {
         let vote = *v;
         self.call(move |j| {
@@ -586,6 +616,7 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
         })
         .await
     }
+
     async fn save_committed(&mut self, c: Option<Id>) -> io::Result<()> {
         self.call(move |j| {
             if j.hard.committed == c {
@@ -600,9 +631,11 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
         })
         .await
     }
+
     async fn read_committed(&mut self) -> io::Result<Option<Id>> {
         self.call(|j| Ok(j.hard.committed)).await
     }
+
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
     where
         I: IntoIterator<Item = Entry> + Send,
@@ -613,9 +646,11 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
             .send(Request::Append(entries, PendingFlush(Some(callback))))
             .map_err(|_| bad())
     }
+
     async fn truncate_after(&mut self, last: Option<Id>) -> io::Result<()> {
         self.call(move |j| j.truncate(last)).await
     }
+
     async fn purge(&mut self, id: Id) -> io::Result<()> {
         self.call(move |j| j.purge(id)).await
     }
@@ -636,6 +671,7 @@ mod tests {
             payload: EntryPayload::Blank,
         }
     }
+
     fn open(d: SimDisk) -> io::Result<Journal<SimDisk>> {
         Journal::open(d, Path::new("replica"), b"test", 512, ShardId(1), None)
     }

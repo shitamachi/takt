@@ -356,18 +356,7 @@ async fn scenario(seed: u64) {
     for r in [&a, &b, &c] {
         lab.audit(r, 3).await;
     }
-    let gov = Governor::new(
-        [(
-            "p".into(),
-            ResourcePoolPolicy {
-                concurrency: 1,
-                acquire_on_charge: true,
-                ..Default::default()
-            },
-        )]
-        .into(),
-    )
-    .unwrap();
+    let gov = Governor::new([("p".into(), ResourcePoolPolicy::scoped(1))].into()).unwrap();
     let key = LeaseKey {
         id: seed,
         token: old[0],

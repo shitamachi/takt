@@ -1,5 +1,11 @@
 [package]
 name = "takt-sim"
+description = "Deterministic fault injection and replication tests for Takt"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-sim"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -9,7 +15,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-rand.workspace=true
+rand.workspace = true
 takt-core.workspace = true
 takt-storage.workspace = true
 

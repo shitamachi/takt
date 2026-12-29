@@ -415,6 +415,7 @@ impl<D: WalIo> Worker<D> {
             .write_vectored_all(&[IoSlice::new(self.buffer.get(..end).ok_or(Invalid)?)])?;
         let start = std::time::Instant::now();
         self.file.sync_data()?;
+        crate::observe_sync(start.elapsed(), replies.len());
         self.s
             .sync_ns
             .store(start.elapsed().as_nanos() as u64, Ordering::Release);

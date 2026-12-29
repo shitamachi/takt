@@ -18,6 +18,7 @@ pub(super) struct Directory {
     pub public_tls: Option<ClientTlsConfig>,
     serial: tokio::sync::Mutex<()>,
 }
+
 // Validate every resulting membership before issuing the first edit.
 // Count missing descriptors as unavailable and never count learners.
 fn check_removal(t: &ClusterTopology, id: u64) -> Result<(), Status> {
@@ -41,17 +42,21 @@ fn check_removal(t: &ClusterTopology, id: u64) -> Result<(), Status> {
     }
     Ok(())
 }
+
 fn unavailable<T>(_: T) -> Status {
     Status::unavailable("metadata unavailable")
 }
+
 fn bad() -> Status {
     Status::invalid_argument("invalid membership change")
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Edit {
     Join(u64, String, bool),
     Remove(u64),
 }
+
 pub(super) async fn edit(raft: &Raft, edit: Edit) -> Result<(), Status> {
     use openraft::ChangeMembers;
     // Discovery can see a new leader before it has committed its blank.
@@ -111,11 +116,13 @@ pub(super) async fn edit(raft: &Raft, edit: Edit) -> Result<(), Status> {
     }
     Ok(())
 }
+
 pub(super) enum Admin {
     Add(AddNodeRequest),
     Remove(u64),
     Drain(u64),
 }
+
 impl Directory {
     pub fn new(
         ha: &ClusterConfig,
@@ -158,6 +165,7 @@ impl Directory {
             serial: Default::default(),
         }
     }
+
     pub fn peer(&self, node: &NodeInfo) -> Result<Peer<Channel>, Status> {
         let channel = if let Some(c) = self.channels.get(&node.node_id) {
             c.clone()
@@ -166,6 +174,7 @@ impl Directory {
         };
         Ok(Peer::new(channel))
     }
+
     fn publish(&self, top: ClusterTopology) {
         let epoch = top.epoch;
         if epoch > self.top.load().epoch {
@@ -173,6 +182,7 @@ impl Directory {
             self.changes.send_replace(epoch);
         }
     }
+
     async fn applied(&self, meta: &Engine) -> Result<(), Status> {
         if let Some(bytes) = meta.call(|a| Ok(a.port.state.topology().cloned())).await?
             && let Ok(t) = ClusterTopology::decode(bytes)
@@ -181,6 +191,7 @@ impl Directory {
         }
         Ok(())
     }
+
     async fn store(
         &self,
         meta: &Engine,
@@ -210,6 +221,7 @@ impl Directory {
         self.publish(t.clone());
         Ok(t)
     }
+
     async fn probe(&self, t: &mut ClusterTopology) {
         let cid = &t.cluster_id;
         futures_util::future::join_all(t.nodes.iter_mut().map(|n| async move {
@@ -224,6 +236,7 @@ impl Directory {
         }))
         .await;
     }
+
     fn place(&self, t: &mut ClusterTopology) {
         t.pool_owners = self
             .policies
@@ -238,6 +251,7 @@ impl Directory {
             })
             .collect();
     }
+
     // The metadata leader publishes a single authoritative placement. Local
     // failure detectors never independently redirect outstanding permits.
     async fn tick(&self, groups: &Fleet, probe: bool) -> Result<(), Status> {
@@ -300,6 +314,7 @@ impl Directory {
         }
         Ok(())
     }
+
     pub fn start(self: &Arc<Self>, groups: Arc<Fleet>, scope: &Scope) {
         let this = self.clone();
         scope.background(async move {
@@ -311,6 +326,7 @@ impl Directory {
             }
         });
     }
+
     pub async fn change(&self, groups: &Fleet, op: Admin) -> Result<ClusterTopology, Status> {
         let _serial = self.serial.lock().await;
         let meta = groups.get(&0).ok_or_else(bad)?;

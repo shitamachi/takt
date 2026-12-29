@@ -176,6 +176,28 @@ acquire_on_charge=true
     })
     .await
     .unwrap();
+    // Pick a key whose target differs from the ID hash to detect a lost selector.
+    let mut keyed = job(40, "queue");
+    let id = keyed.id.clone();
+    let default_shard = takt_proto::route::shard("", &id, 3);
+    let key = (0..100)
+        .map(|i| format!("key-{i}"))
+        .find(|key| takt_proto::route::shard(key, &id, 3) != default_shard)
+        .unwrap();
+    keyed.shard_key = key.clone();
+    let receipt = client.submit_job(keyed).await.unwrap();
+    assert_ne!(receipt.position.unwrap().shard_id, default_shard);
+    assert!(matches!(client.job(&id).await, Err(Error::RoutingRequired)));
+    assert!(matches!(
+        client.cancel_job(&id).await,
+        Err(Error::RoutingRequired)
+    ));
+    assert!(matches!(
+        client.put_policy(Default::default()).await,
+        Err(Error::RoutingRequired)
+    ));
+    client.job_with_key(&id, &key).await.unwrap();
+    client.cancel_job_with_key(&id, &key).await.unwrap();
     let stop = CancellationToken::new();
     let worker = tokio::spawn(
         RemoteWorker::seeds(seeds.clone())
@@ -195,7 +217,14 @@ acquire_on_charge=true
         timeout(Duration::from_secs(20), async {
             loop {
                 let id = job(i, "compound").id;
-                if client.job(&id).await.unwrap().summary.unwrap().phase() == v::JobPhase::Succeeded
+                if client
+                    .job_with_key(&id, "")
+                    .await
+                    .unwrap()
+                    .summary
+                    .unwrap()
+                    .phase()
+                    == v::JobPhase::Succeeded
                 {
                     break;
                 }
@@ -214,7 +243,7 @@ acquire_on_charge=true
             let spec = job(i, "queue");
             let id = spec.id.clone();
             live.submit_job(spec).await.unwrap();
-            live.job(id).await.unwrap();
+            live.job_with_key(id, "").await.unwrap();
             i += 1;
             sleep(Duration::from_millis(50)).await;
         }
@@ -254,7 +283,7 @@ acquire_on_charge=true
     timeout(Duration::from_secs(20), async {
         loop {
             if client
-                .job(job(99, "compound").id)
+                .job_with_key(job(99, "compound").id, "")
                 .await
                 .unwrap()
                 .summary

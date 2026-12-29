@@ -1,46 +1,50 @@
-use crate::scope::Scope;
-use openraft::Instant as _;
+//! Node startup, leadership observation and the Raft commit boundary.
 mod directory;
 mod network;
 mod pools;
+mod routing;
+
+use crate::{Config, Engine, Error, Probes, scope::Scope};
+use arc_swap::ArcSwap;
 use directory::Directory;
-pub(crate) type Fleet = BTreeMap<u32, Engine>;
-impl Engine {
-    pub(crate) fn shard(&self) -> u32 {
-        self.cluster.as_ref().map_or(1, |c| c.shard)
-    }
-    pub(crate) fn total(&self) -> u32 {
-        self.cluster.as_ref().map_or(1, |c| c.dir.total)
-    }
-}
+use openraft::{BasicNode, Instant as _, async_runtime::watch::WatchReceiver};
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
-use takt_storage::raft::{TaktStateMachine, Types};
-type Raft = openraft::Raft<Types, TaktStateMachine>;
-mod routing;
-use crate::{Config, Engine, Error, Probes};
-use arc_swap::ArcSwap;
-use openraft::{BasicNode, async_runtime::watch::WatchReceiver};
-use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use takt_core::{CommittedDelta, ShardState};
 use takt_proto::v1::*;
 use takt_storage::{
     LocalDisk,
-    raft::{MachineEvent, Proposal, TaktLogStore},
+    raft::{MachineEvent, Proposal, TaktLogStore, TaktStateMachine, Types},
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Server, ServerTlsConfig};
 
+type Raft = openraft::Raft<Types, TaktStateMachine>;
+pub(crate) type Fleet = BTreeMap<u32, Engine>;
+impl Engine {
+    pub(crate) fn shard(&self) -> u32 {
+        self.cluster.as_ref().map_or(1, |c| c.shard)
+    }
+
+    pub(crate) fn total(&self) -> u32 {
+        self.cluster.as_ref().map_or(1, |c| c.dir.total)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Member {
     #[serde(default)]
     pub zone: String,
@@ -48,8 +52,10 @@ pub struct Member {
     pub client_addr: String,
     pub raft_addr: String,
 }
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ClusterConfig {
     pub total_shards: Option<u32>,
     #[serde(default)]
@@ -65,6 +71,7 @@ pub struct ClusterConfig {
     pub tls_key: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
 }
+
 pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Cluster {
     shard: u32,
@@ -81,17 +88,21 @@ pub(crate) struct Cluster {
     scope: Scope,
     releases: Arc<tokio::sync::Semaphore>,
 }
+
 pub struct RaftConsensus {
     pub(crate) shared: Arc<Cluster>,
     pub(crate) rx: mpsc::UnboundedReceiver<MachineEvent>,
     reservations: std::collections::HashMap<takt_governor::LeaseKey, Vec<pools::Peer>>,
 }
+
 fn closed<T>(_: T) -> Error {
     Error::Closed
 }
+
 fn invalid<T>(_: T) -> Error {
     takt_core::CoreError::Invalid.into()
 }
+
 fn endpoint(addr: &str, tls: Option<ClientTlsConfig>) -> crate::Result<Channel> {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let ep = Endpoint::from_shared(format!("{scheme}://{addr}"))
@@ -104,6 +115,7 @@ fn endpoint(addr: &str, tls: Option<ClientTlsConfig>) -> crate::Result<Channel> 
     }
     .connect_lazy())
 }
+
 fn raft_endpoint(
     listen: SocketAddr,
     addr: &str,
@@ -119,7 +131,62 @@ fn raft_endpoint(
     }
     endpoint(addr, tls)
 }
+
+impl Member {
+    /// Declare the public and internal endpoints for one voter.
+    pub fn new(id: u64, client_addr: impl Into<String>, raft_addr: impl Into<String>) -> Self {
+        Self {
+            id,
+            client_addr: client_addr.into(),
+            raft_addr: raft_addr.into(),
+            zone: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Member")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterConfig")
+            .field("node_id", &self.node_id)
+            .field("members", &self.members)
+            .field("total_shards", &self.total_shards)
+            .field("join_only", &self.join_only)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ClusterConfig {
+    /// Start with one data shard. Configure listen and TLS before opening the node.
+    pub fn new(
+        cluster_id: impl Into<String>,
+        node_id: u64,
+        bootstrap_node: u64,
+        members: Vec<Member>,
+    ) -> Self {
+        Self {
+            node_id,
+            cluster_id: cluster_id.into(),
+            members,
+            bootstrap_node,
+            total_shards: None,
+            join_only: false,
+            listen: None,
+            forwarding: None,
+            snapshot_logs: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+        }
+    }
+
     async fn tls(&self) -> crate::Result<Option<(ServerTlsConfig, ClientTlsConfig)>> {
         use tonic::transport::{Certificate, Identity};
         match (&self.tls_cert, &self.tls_key, &self.tls_ca) {
@@ -141,6 +208,7 @@ impl ClusterConfig {
         }
     }
 }
+
 impl Cluster {
     pub(crate) fn metrics(
         &self,
@@ -173,24 +241,30 @@ impl Cluster {
             && m.running_state.is_ok())
         .then_some(m.current_term)
     }
+
     pub(crate) fn caught_up(&self, index: u64) -> bool {
         let rx = self.raft.metrics();
         let m = rx.borrow_watched();
         m.last_log_index == Some(index) && m.last_applied.is_some_and(|id| id.index == index)
     }
+
     pub(crate) fn serving(&self) -> bool {
         self.term()
             .is_some_and(|t| self.serving.load(Ordering::Acquire) == t)
     }
+
     pub(crate) fn served(&self, t: u64) {
         self.serving.store(t, Ordering::Release);
     }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.routes.load().epoch
     }
+
     pub(crate) async fn shutdown(&self) -> crate::Result<()> {
         self.raft.shutdown().await.map_err(closed)
     }
+
     pub(crate) async fn snapshot(&self) -> crate::Result<LogPosition> {
         let mut rx = self.raft.metrics();
         let target = rx.borrow_watched().last_applied.ok_or(Error::Closed)?.index;
@@ -210,6 +284,7 @@ impl Cluster {
         .await
         .map_err(closed)?
     }
+
     fn observe(self: &Arc<Self>, p: Probes, installs: Arc<AtomicU64>) {
         let cluster = self.clone();
         self.scope.background(async move {
@@ -244,6 +319,13 @@ impl Cluster {
                                 s.term = m.current_term;
                                 s.leader_node_id = leader;
                             }
+                            tracing::info!(
+                                node = cluster.id,
+                                shard = cluster.shard,
+                                term = m.current_term,
+                                leader,
+                                "Raft leader changed"
+                            );
                             cluster.routes.store(route);
                             cluster.changes.send_replace(epoch);
                         }
@@ -257,6 +339,7 @@ impl Cluster {
         });
     }
 }
+
 impl RaftConsensus {
     /// While awaiting quorum the same owner must process the apply that
     /// resolves client_write. No other mailbox command can interleave.
@@ -361,7 +444,8 @@ impl Engine {
             server = server.tls_config(tls).map_err(invalid)?;
         }
         let root_dir = cfg.data_dir.clone();
-        let governor = takt_governor::Governor::new(cfg.pools.clone())?;
+        let (governor, expiry) = takt_governor::Governor::supervised(cfg.pools.clone())?;
+        scope.background(expiry);
         let first = u32::from(total == 1);
         let dir = Arc::new(Directory::new(
             &ha,
@@ -456,6 +540,7 @@ impl Engine {
                 if let Some((duration, ok)) = result {
                     metrics.snapshot("total", duration);
                     if !ok {
+                        tracing::error!(shard, "Raft snapshot failed");
                         metrics.snapshot_error();
                     }
                 }
@@ -490,8 +575,8 @@ impl Engine {
             tokio::pin!(create);
             let raft = loop {
                 tokio::select! {
-                    r=&mut create=>break r.map_err(closed)?,
-                    msg=rx.recv()=>msg.ok_or(Error::Closed)?.apply(&mut state),
+                    result = &mut create => break result.map_err(closed)?,
+                    event = rx.recv() => event.ok_or(Error::Closed)?.apply(&mut state),
                 }
             };
             let top = ClusterTopology {

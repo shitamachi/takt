@@ -58,14 +58,14 @@ pub type QuotaLedger = Map<String, QuotaWindow>;
 pub type ExclusiveGuard = Map<String, JobId>;
 pub type PolicyTable = Map<PolicyId, std::sync::Arc<SchedulePolicy>>;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdmissionGroup {
     pub kinds: Vec<KindId>,
     pub classes: Option<Vec<ClassId>>,
     pub max_unfinished: usize,
     pub reserved_slots: usize,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetConfig {
     pub capacity: usize,
     pub groups: Vec<AdmissionGroup>,

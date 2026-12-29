@@ -24,6 +24,7 @@ pub const MAX: usize = 36 << 20;
 fn unreachable() -> Unreachable<Types> {
     Unreachable::from_string("peer unavailable")
 }
+
 pub(super) fn encode<T: Serialize>(cid: &str, shard: u32, v: &T) -> Result<Frame, Status> {
     Ok(Frame {
         cluster_id: cid.into(),
@@ -32,6 +33,7 @@ pub(super) fn encode<T: Serialize>(cid: &str, shard: u32, v: &T) -> Result<Frame
         ..Default::default()
     })
 }
+
 fn decode<T: DeserializeOwned>(cid: &str, shard: u32, f: &Frame) -> Result<T, Status> {
     if f.shard_id != shard || f.cluster_id != cid {
         return Err(Status::permission_denied("wrong group"));
@@ -51,11 +53,13 @@ pub struct Network {
     pub channels: BTreeMap<u64, Channel>,
     pub cid: String,
 }
+
 pub struct Peer {
     shard: u32,
     channel: Option<Channel>,
     cid: String,
 }
+
 impl RaftNetworkFactory<Types> for Network {
     type Network = Peer;
     async fn new_client(&mut self, target: u64, node: &BasicNode) -> Peer {
@@ -70,6 +74,7 @@ impl RaftNetworkFactory<Types> for Network {
         }
     }
 }
+
 impl Peer {
     fn client(&self) -> Result<Client<Channel>, Unreachable<Types>> {
         Ok(Client::new(self.channel.clone().ok_or_else(unreachable)?)
@@ -77,6 +82,7 @@ impl Peer {
             .max_decoding_message_size(MAX))
     }
 }
+
 macro_rules! send {
     ($peer:ident,$method:ident,$msg:ident,$opt:ident) => {{
         let mut req =
@@ -90,6 +96,7 @@ macro_rules! send {
         decode(&$peer.cid, $peer.shard, &f).map_err(|_| unreachable())?
     }};
 }
+
 impl RaftNetworkV2<Types> for Peer {
     type SnapshotData = Image;
     async fn append_entries(
@@ -100,12 +107,15 @@ impl RaftNetworkV2<Types> for Peer {
         let wire: WireResult = send!(self, append_entries, r, o);
         Ok(wire.map_err(Into::into))
     }
+
     async fn vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Rpc<VoteResponse<Types>> {
         Ok(send!(self, vote, r, o))
     }
+
     async fn pre_vote(&mut self, r: VoteRequest<Types>, o: RPCOption) -> Rpc<VoteResponse<Types>> {
         Ok(send!(self, pre_vote, r, o))
     }
+
     async fn transfer_leader(
         &mut self,
         r: TransferLeaderRequest<Types>,
@@ -113,6 +123,7 @@ impl RaftNetworkV2<Types> for Peer {
     ) -> Rpc<TransferLeaderResponse<Types>> {
         Ok(send!(self, transfer_leader, r, o))
     }
+
     async fn full_snapshot(
         &mut self,
         vote: Vote,
@@ -146,14 +157,15 @@ impl RaftNetworkV2<Types> for Peer {
         });
         let stream = stream::iter([head]).chain(chunks);
         tokio::select! {
-            e=cancel=>Err(e.into()),
-            r=tokio::time::timeout(option.hard_ttl(),client.install_snapshot(stream))=>{
-                let frame=r.map_err(|_|unreachable())?.map_err(|_|unreachable())?.into_inner();
-                Ok(decode(&self.cid,shard,&frame).map_err(|_|unreachable())?)
+            error = cancel => Err(error.into()),
+            result = tokio::time::timeout(option.hard_ttl(), client.install_snapshot(stream)) => {
+                let frame = result.map_err(|_| unreachable())?.map_err(|_| unreachable())?.into_inner();
+                Ok(decode(&self.cid, shard, &frame).map_err(|_| unreachable())?)
             }
         }
     }
 }
+
 #[derive(Clone)]
 pub struct Internal {
     pub(super) groups: Arc<Fleet>,
@@ -163,13 +175,16 @@ pub struct Internal {
     pub governor: takt_governor::Governor,
     pub cid: String,
 }
+
 pub struct Replica {
     pub raft: Raft,
     pub installs: Arc<AtomicU64>,
 }
+
 fn failed<T>(_: T) -> Status {
     Status::unavailable("replica unavailable")
 }
+
 #[tonic::async_trait]
 impl RaftInternalService for Internal {
     async fn observe(&self, r: Request<Frame>) -> Reply {
@@ -179,16 +194,19 @@ impl RaftInternalService for Internal {
             .map_err(failed)?;
         Ok(Response::new(encode(&self.cid, 0, &data)?))
     }
+
     async fn health(&self, r: Request<Frame>) -> Reply {
         let _: () = decode(&self.cid, 0, r.get_ref())?;
         Ok(Response::new(encode(&self.cid, 0, &self.dir.id)?))
     }
+
     async fn reserve(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let req: pools::Reserve = decode(&self.cid, shard, r.get_ref())?;
         self.dir.reserve(&self.governor, shard, req).await?;
         Ok(Response::new(encode(&self.cid, shard, &())?))
     }
+
     async fn close_lease(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let (id, token): (_, takt_core::FencingToken) = decode(&self.cid, shard, r.get_ref())?;
@@ -198,6 +216,7 @@ impl RaftInternalService for Internal {
         self.governor.close(takt_governor::LeaseKey { id, token });
         Ok(Response::new(encode(&self.cid, shard, &())?))
     }
+
     async fn reconfigure(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         if self.dir.total == 1 {
@@ -208,6 +227,7 @@ impl RaftInternalService for Internal {
         directory::edit(&group.raft, edit).await?;
         Ok(Response::new(encode(&self.cid, shard, &())?))
     }
+
     async fn vote(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
@@ -218,6 +238,7 @@ impl RaftInternalService for Internal {
             .map_err(failed)?;
         Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
+
     async fn pre_vote(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
@@ -228,6 +249,7 @@ impl RaftInternalService for Internal {
             .map_err(failed)?;
         Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
+
     async fn append_entries(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
@@ -239,6 +261,7 @@ impl RaftInternalService for Internal {
             .map_err(Into::into);
         Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
+
     async fn transfer_leader(&self, r: Request<Frame>) -> Reply {
         let shard = r.get_ref().shard_id;
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
@@ -249,6 +272,7 @@ impl RaftInternalService for Internal {
             .map_err(failed)?;
         Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
+
     async fn install_snapshot(&self, r: Request<tonic::Streaming<Frame>>) -> Reply {
         let mut stream = r.into_inner();
         let invalid = || Status::invalid_argument("invalid snapshot stream");
@@ -309,6 +333,7 @@ impl Cluster {
     pub(crate) fn node_id(&self) -> u64 {
         self.id
     }
+
     pub(crate) async fn observations(
         &self,
         node: &NodeInfo,
@@ -323,6 +348,7 @@ impl Cluster {
             .into_inner();
         decode(&t.cluster_id, 0, &frame)
     }
+
     pub(crate) async fn drain_member(&self, groups: &Fleet, id: u64) -> Result<(), Status> {
         self.dir
             .change(groups, directory::Admin::Drain(id))

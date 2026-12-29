@@ -36,10 +36,7 @@ fn publish(store: &mut Storage<SimDisk>, s: &mut ShardState) -> Result<u64> {
     Err(StorageError::Interrupted)
 }
 fn small() -> Config {
-    Config {
-        segment_bytes: 128,
-        ..Default::default()
-    }
+    Config::default().with_segment_bytes(128)
 }
 #[test]
 fn node_lock_and_identity() {
@@ -161,10 +158,8 @@ fn missing_segment_and_directory_barrier_failure() {
 #[test]
 fn async_cut_replays_tail_and_purges_only_sealed_prefix() {
     let d = SimDisk::default();
-    let cfg = Config {
-        snapshot_threshold_bytes: 1,
-        ..small()
-    };
+    let mut cfg = small();
+    cfg.snapshot_threshold_bytes = 1;
     let (mut store, mut s) = open(&d, cfg.clone()).unwrap();
     add(&store, &mut s, 10);
     assert!(store.snapshot_due());
@@ -243,7 +238,7 @@ proptest! {
     #[test]
     fn crashes_preserve_acknowledged_prefix(count in 1usize..20,cut in 0usize..44,seg in 90u64..360){
         let d=SimDisk::default();
-        let cfg=Config{segment_bytes:seg,..Default::default()};
+        let cfg = Config::default().with_segment_bytes(seg);
         let (store,mut s)=open(&d,cfg.clone()).unwrap();
         add(&store,&mut s,count);
         d.power_cut_after(cut);
@@ -307,11 +302,8 @@ fn submit(i: u128) -> Command {
 #[test]
 fn soft_admission_and_hard_limits_leave_completion_reserve() {
     let d = SimDisk::default();
-    let cfg = Config {
-        segment_bytes: 1024,
-        max_wal_bytes: 4096,
-        ..Default::default()
-    };
+    let mut cfg = Config::default().with_segment_bytes(1024);
+    cfg.max_wal_bytes = 4096;
     let (store, mut s) = open(&d, cfg).unwrap();
     init(&store, &mut s);
     append(&store, &mut s, submit(1)).unwrap();
@@ -342,10 +334,7 @@ fn soft_admission_and_hard_limits_leave_completion_reserve() {
 #[test]
 fn cut_plus_tail_restores_fifo_guards_quota_and_receipts() {
     let d = SimDisk::default();
-    let cfg = Config {
-        segment_bytes: 512,
-        ..Default::default()
-    };
+    let cfg = Config::default().with_segment_bytes(512);
     let (mut store, mut s) = open(&d, cfg.clone()).unwrap();
     init(&store, &mut s);
     for i in 1..=4 {
@@ -453,11 +442,8 @@ fn invalid_tail_header_must_not_supply_the_truncation_length() {
 #[test]
 fn large_admission_cannot_spend_completion_reserve() {
     let d = SimDisk::default();
-    let cfg = Config {
-        segment_bytes: 4096,
-        max_wal_bytes: 4096,
-        ..Default::default()
-    };
+    let mut cfg = Config::default().with_segment_bytes(4096);
+    cfg.max_wal_bytes = 4096;
     let (store, mut s) = open(&d, cfg).unwrap();
     init(&store, &mut s);
     append(&store, &mut s, submit(1)).unwrap();

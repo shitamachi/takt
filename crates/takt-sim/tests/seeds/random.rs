@@ -33,26 +33,12 @@ struct SimWorker {
 fn governor() -> Governor {
     Governor::new(
         [
-            (
-                "slot".into(),
-                ResourcePoolPolicy {
-                    concurrency: 10,
-                    ..Default::default()
-                },
-            ),
-            (
-                "call".into(),
-                ResourcePoolPolicy {
-                    concurrency: 2,
-                    acquire_on_charge: true,
-                    circuit: Some(CircuitPolicy {
-                        failure_threshold: 1,
-                        initial_delay_ms: 4,
-                        max_delay_ms: 16,
-                    }),
-                    ..Default::default()
-                },
-            ),
+            ("slot".into(), ResourcePoolPolicy::new(10)),
+            ("call".into(), {
+                let mut policy = ResourcePoolPolicy::scoped(2);
+                policy.circuit = Some(CircuitPolicy::new(1, 4, 16));
+                policy
+            }),
         ]
         .into(),
     )

@@ -13,6 +13,7 @@ pub(super) struct Reserve {
     deadline: u64,
     resources: Vec<takt_core::ResourceDemand>,
 }
+
 impl Directory {
     pub(super) async fn reserve(&self, g: &Governor, shard: u32, r: Reserve) -> Result<(), Status> {
         if shard == 0 || shard > self.total || r.token.shard.0 != shard || self.total == 1 {
@@ -43,6 +44,7 @@ impl Directory {
         Ok(())
     }
 }
+
 impl Cluster {
     pub(crate) fn owner<'a>(
         &self,
@@ -62,6 +64,7 @@ impl Cluster {
         }
         Ok(())
     }
+
     pub(crate) fn batch_owner<'a>(
         &self,
         pools: impl Iterator<Item = &'a str>,
@@ -70,6 +73,7 @@ impl Cluster {
         batch_owner(&self.dir.policies, &t, pools)
     }
 }
+
 fn batch_owner<'a>(
     policies: &BTreeMap<String, ResourcePoolPolicy>,
     t: &ClusterTopology,
@@ -103,6 +107,7 @@ pub(crate) struct Reservations {
     pub local: Vec<ResourceDemand>,
     peers: Vec<(Peer, Vec<ResourceDemand>)>,
 }
+
 fn targets(
     t: &ClusterTopology,
     local: u64,
@@ -156,6 +161,7 @@ impl RaftConsensus {
             .collect();
         Ok(Some(Reservations { local, peers }))
     }
+
     pub(crate) fn release_peers(&mut self, key: LeaseKey) {
         let Some(peers) = self.reservations.remove(&key) else {
             return;
@@ -178,6 +184,7 @@ impl RaftConsensus {
             }
         }
     }
+
     // Release uses exactly the peers that received Reserve even after a
     // placement change. No state or topology borrow crosses the wait.
     pub(crate) async fn prepare(
@@ -251,13 +258,11 @@ mod tests {
         let mut policies = BTreeMap::new();
         let mut t = ClusterTopology::default();
         for (name, group) in [("one", ""), ("two", ""), ("a", "one"), ("b", "one")] {
-            policies.insert(
-                name.into(),
-                ResourcePoolPolicy {
-                    affinity_group: group.into(),
-                    ..Default::default()
-                },
-            );
+            policies.insert(name.into(), {
+                let mut policy = ResourcePoolPolicy::new(1);
+                policy.affinity_group = group.into();
+                policy
+            });
             t.pool_owners.insert(name.into(), 2);
         }
         for pair in [["one", "two"], ["one", "a"], ["b", "one"]] {

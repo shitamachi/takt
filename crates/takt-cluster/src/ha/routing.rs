@@ -8,6 +8,7 @@ impl Cluster {
     pub(crate) fn total(&self) -> u32 {
         self.dir.total
     }
+
     pub(crate) fn topology(&self) -> Arc<ClusterTopology> {
         if self.total() > 1 {
             self.dir.top.load_full()
@@ -15,6 +16,7 @@ impl Cluster {
             self.routes.load_full()
         }
     }
+
     pub(crate) fn leader(&self) -> (u64, String, u64) {
         let t = self.routes.load();
         let id = t.shards.first().map_or(0, |s| s.leader_node_id);
@@ -27,9 +29,11 @@ impl Cluster {
             .unwrap_or_default();
         (id, addr, t.epoch)
     }
+
     pub(crate) fn redirect(&self) -> Status {
         self.redirect_to(self.shard, self.leader().0, &self.topology())
     }
+
     pub(super) fn redirect_to(
         &self,
         shard_id: u32,
@@ -56,6 +60,7 @@ impl Cluster {
         );
         status
     }
+
     pub(crate) fn forward<T>(
         &self,
         request: &mut Request<T>,
@@ -87,6 +92,7 @@ impl Cluster {
             .max_encoding_message_size(takt_proto::INPUT)
             .max_decoding_message_size(takt_proto::OUTPUT))
     }
+
     pub(crate) async fn read_index(&self) -> Result<(), Status> {
         #[cfg(test)]
         self.read_indexes.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +106,7 @@ impl Cluster {
         .map_err(|_| self.redirect())?;
         Ok(())
     }
+
     pub(super) async fn transfer(&self, id: u64) -> Result<(), Status> {
         if !self.serving() {
             return Err(self.redirect());
@@ -134,6 +141,7 @@ impl Cluster {
         .map_err(|_| Status::deadline_exceeded("transfer pending"))?
     }
 }
+
 impl Engine {
     pub async fn transfer_before_drain(&self) {
         if let Some(groups) = &self.fleet {
@@ -142,6 +150,7 @@ impl Engine {
             self.transfer_one().await
         }
     }
+
     async fn transfer_one(&self) {
         if let Some(c) = &self.cluster
             && c.serving()
@@ -171,6 +180,7 @@ impl Engine {
             }
         }
     }
+
     pub(crate) fn topology_routes(
         &self,
         routes: tonic::service::Routes,
@@ -204,6 +214,7 @@ impl Engine {
         routes
     }
 }
+
 #[derive(Clone)]
 struct Discovery {
     fleet: Option<Arc<Fleet>>,
@@ -211,6 +222,7 @@ struct Discovery {
     control: Credentials,
     worker: Credentials,
 }
+
 impl Discovery {
     fn check<T>(&self, r: &Request<T>, admin: bool) -> Result<(), Status> {
         if self.control.accepts(r) || (!admin && self.worker.accepts(r)) {
@@ -220,6 +232,7 @@ impl Discovery {
         }
     }
 }
+
 type Rpc<T> = Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl cluster_service_server::ClusterService for Discovery {
@@ -259,6 +272,7 @@ impl cluster_service_server::ClusterService for Discovery {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+
     async fn transfer_leadership(&self, r: Request<TransferLeadershipRequest>) -> Rpc<Empty> {
         self.check(&r, true)?;
         let r = r.into_inner();
@@ -274,6 +288,7 @@ impl cluster_service_server::ClusterService for Discovery {
         }
         Ok(Response::new(Empty {}))
     }
+
     async fn add_node(&self, r: Request<AddNodeRequest>) -> Rpc<ClusterTopology> {
         self.check(&r, true)?;
         let groups = self
@@ -286,6 +301,7 @@ impl cluster_service_server::ClusterService for Discovery {
             .await
             .map(Response::new)
     }
+
     async fn remove_node(&self, r: Request<RemoveNodeRequest>) -> Rpc<ClusterTopology> {
         self.check(&r, true)?;
         let groups = self
@@ -298,6 +314,7 @@ impl cluster_service_server::ClusterService for Discovery {
             .await
             .map(Response::new)
     }
+
     async fn drain_node(&self, r: Request<DrainNodeRequest>) -> Rpc<ClusterTopology> {
         self.check(&r, true)?;
         let groups = self

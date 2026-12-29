@@ -139,11 +139,7 @@ async fn measure(full: bool) -> Result<(u64, u64)> {
     if full {
         seed(d.path())?;
     }
-    let e = Engine::open(Config {
-        data_dir: d.path().into(),
-        ..Default::default()
-    })
-    .await?;
+    let e = Engine::open(Config::new(d.path())).await?;
     if full {
         let jobs = e
             .get_admission_budgets(tonic::Request::new(GetAdmissionBudgetsRequest {

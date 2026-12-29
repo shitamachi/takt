@@ -1,5 +1,11 @@
 [package]
 name = "takt-proto"
+description = "Takt RPC bindings, validation and shard routing"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-proto"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

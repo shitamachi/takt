@@ -35,19 +35,14 @@ fn open(d: SimDisk) -> (Storage<SimDisk>, ShardState) {
         max_unfinished: 10,
         reserved_slots: 1,
     };
-    Storage::open(
-        d,
-        Path::new("sim"),
-        [1; 16],
-        ShardId(1),
-        Config {
-            budget: BudgetConfig {
-                capacity: 10,
-                groups: vec![group],
-            },
-            ..Default::default()
-        },
-    )
+    Storage::open(d, Path::new("sim"), [1; 16], ShardId(1), {
+        let mut config = Config::default();
+        config.budget = BudgetConfig {
+            capacity: 10,
+            groups: vec![group],
+        };
+        config
+    })
     .unwrap()
 }
 struct Node {
@@ -223,18 +218,7 @@ async fn scenario(seed: u64, coverage: &mut random::Coverage) {
         vec![rng.random_range(1..1000); 40],
         vec![rng.random_range(1..5000); 40],
     );
-    let gov = Governor::new(
-        [(
-            "p".into(),
-            ResourcePoolPolicy {
-                concurrency: 1,
-                acquire_on_charge: true,
-                ..Default::default()
-            },
-        )]
-        .into(),
-    )
-    .unwrap();
+    let gov = Governor::new([("p".into(), ResourcePoolPolicy::scoped(1))].into()).unwrap();
     let mut n = Node {
         disk,
         store: Some(store),

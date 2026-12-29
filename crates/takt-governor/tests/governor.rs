@@ -22,11 +22,7 @@ fn add(g: &Governor, id: u64) {
     );
 }
 fn pool() -> ResourcePoolPolicy {
-    ResourcePoolPolicy {
-        concurrency: 1,
-        acquire_on_charge: true,
-        ..Default::default()
-    }
+    ResourcePoolPolicy::scoped(1)
 }
 fn call(n: &str) -> AcquireDemand {
     AcquireDemand::scoped(n, 1)
@@ -81,16 +77,9 @@ async fn unrelated_traffic_never_repolls() {
 }
 #[tokio::test(start_paused = true)]
 async fn timers_probes_and_cancellation() {
-    let p = ResourcePoolPolicy {
-        per_second: 2,
-        burst: 1,
-        circuit: Some(CircuitPolicy {
-            failure_threshold: 1,
-            initial_delay_ms: 100,
-            max_delay_ms: 500,
-        }),
-        ..pool()
-    };
+    let mut p = ResourcePoolPolicy::rate_limited(1, 2, 1);
+    p.acquire_on_charge = true;
+    p.circuit = Some(CircuitPolicy::new(1, 100, 500));
     let g = Governor::new([("p".into(), p)].into()).unwrap();
     add(&g, 1);
     add(&g, 2);
@@ -129,13 +118,7 @@ async fn deadline_wakes_capacity_and_declared_release_is_guarded() {
     let g = Governor::new(
         [
             ("p".into(), pool()),
-            (
-                "base".into(),
-                ResourcePoolPolicy {
-                    concurrency: 1,
-                    ..Default::default()
-                },
-            ),
+            ("base".into(), ResourcePoolPolicy::new(1)),
         ]
         .into(),
     )
@@ -204,4 +187,27 @@ fn synchronous_deadlines_do_not_require_a_runtime() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(10));
     add(&gov, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn freed_capacity_rechecks_rate_deadline() {
+    let mut policy = ResourcePoolPolicy::scoped(1);
+    policy.per_second = 1;
+    policy.burst = 1;
+    let governor = Governor::new([("p".into(), policy)].into()).unwrap();
+    add(&governor, 1);
+    add(&governor, 2);
+    governor
+        .acquire_batch(key(1), &[call("p")], false)
+        .await
+        .unwrap();
+    let waiting = governor.clone();
+    let next = tokio::spawn(async move { waiting.acquire_batch(key(2), &[call("p")], true).await });
+    tokio::task::yield_now().await;
+    assert_eq!(governor.usage()[0].waiting, [1, 0, 0]);
+    governor.close(key(1));
+    tokio::task::yield_now().await;
+    assert_eq!(governor.usage()[0].waiting, [0, 1, 0]);
+    advance(Duration::from_secs(1)).await;
+    assert!(next.await.unwrap().is_ok());
 }

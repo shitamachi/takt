@@ -8,10 +8,28 @@ use tonic::{
     service::{Routes, interceptor::InterceptedService},
 };
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct Auth {
     pub control: Option<String>,
     pub worker: Option<String>,
 }
+
+impl Auth {
+    /// Configure independent control and worker credentials.
+    pub fn new(control: Option<String>, worker: Option<String>) -> Self {
+        Self { control, worker }
+    }
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth")
+            .field("control_enabled", &self.control.is_some())
+            .field("worker_enabled", &self.worker.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Credentials(Option<Arc<str>>);
 
@@ -75,6 +93,7 @@ impl Engine {
         self.topology_routes(routes, keys)
     }
 }
+
 type Rpc<T> = Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl worker_service_server::WorkerService for Engine {
@@ -87,6 +106,7 @@ impl worker_service_server::WorkerService for Engine {
         result
     }
 }
+
 fn key(id: u64, t: Option<FencingToken>) -> crate::Result<LeaseKey> {
     let token = decode::token(t)?;
     if token.shard.0 == 0 {
@@ -94,6 +114,7 @@ fn key(id: u64, t: Option<FencingToken>) -> crate::Result<LeaseKey> {
     }
     Ok(LeaseKey { id, token })
 }
+
 #[tonic::async_trait]
 impl governor_service_server::GovernorService for Engine {
     async fn acquire_batch(&self, r: Request<AcquireBatchRequest>) -> Rpc<AcquireBatchResponse> {
@@ -137,6 +158,7 @@ impl governor_service_server::GovernorService for Engine {
                 .collect(),
         }))
     }
+
     async fn report_call(&self, r: Request<ReportCallRequest>) -> Rpc<Empty> {
         let start = std::time::Instant::now();
         let result = async {
@@ -168,6 +190,7 @@ impl governor_service_server::GovernorService for Engine {
             .rpc("governor", "report_call", start, result.as_ref().err());
         result
     }
+
     async fn release_resource(&self, r: Request<ReleaseResourceRequest>) -> Rpc<Empty> {
         let start = std::time::Instant::now();
         let result = async {
@@ -188,6 +211,7 @@ impl governor_service_server::GovernorService for Engine {
             .rpc("governor", "release_resource", start, result.as_ref().err());
         result
     }
+
     async fn get_pool_policies(&self, _: Request<Empty>) -> Rpc<GetPoolPoliciesResponse> {
         let start = std::time::Instant::now();
         let result = async {
@@ -220,6 +244,7 @@ impl governor_service_server::GovernorService for Engine {
         );
         result
     }
+
     async fn get_pool_usage(&self, _: Request<Empty>) -> Rpc<GetPoolUsageResponse> {
         let start = std::time::Instant::now();
         let result = async {

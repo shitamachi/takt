@@ -17,13 +17,26 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
-#[derive(Clone)]
+/// Settings shared by standalone and replicated nodes.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Config {
     pub data_dir: PathBuf,
     pub storage: takt_storage::Config,
     pub pools: BTreeMap<String, ResourcePoolPolicy>,
     pub dispatch: bool,
 }
+
+impl Config {
+    /// Configure a private durable directory with default scheduling limits.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -34,6 +47,9 @@ impl Default for Config {
         }
     }
 }
+
+/// Single-owner commit boundary. Implementations must apply a nonempty
+/// batch only after its durability barrier and return its applied position.
 pub trait ConsensusPort {
     fn state(&self) -> &ShardState;
     fn term(&self) -> u64;
@@ -42,6 +58,7 @@ pub trait ConsensusPort {
         batch: c::CommittedDelta,
     ) -> impl Future<Output = Result<LogPosition>> + Send;
 }
+
 pub struct LocalConsensus {
     pub(crate) state: ShardState,
     pub(crate) term: u64,
@@ -50,13 +67,16 @@ pub struct LocalConsensus {
     pub(crate) probes: Probes,
     pub(crate) batch_limit: usize,
 }
+
 impl ConsensusPort for LocalConsensus {
     fn state(&self) -> &ShardState {
         &self.state
     }
+
     fn term(&self) -> u64 {
         self.term
     }
+
     async fn commit(&mut self, batch: c::CommittedDelta) -> Result<LogPosition> {
         if batch.term() != self.term
             || batch.shard() != self.state.shard()
@@ -84,6 +104,7 @@ impl ConsensusPort for LocalConsensus {
         Ok(view::position(&self.state))
     }
 }
+
 pub fn now() -> Timestamp {
     Timestamp(
         SystemTime::now()
@@ -92,6 +113,7 @@ pub fn now() -> Timestamp {
             .as_millis() as u64,
     )
 }
+
 impl LocalConsensus {
     pub(crate) async fn transact(
         &mut self,
@@ -117,9 +139,11 @@ impl LocalConsensus {
         }
         Ok(receipt)
     }
+
     pub(crate) async fn command(&mut self, cmd: Command) -> Result<MutationReceipt> {
         self.transact(|tx| Ok(tx.stage(cmd)?)).await
     }
+
     async fn open(cfg: &Config, probes: Probes) -> Result<Self> {
         let path = cfg.data_dir.clone();
         let storage = cfg.storage.clone();
@@ -169,13 +193,31 @@ impl LocalConsensus {
         Ok(port)
     }
 }
+
 type Inspection = Box<dyn FnOnce(&mut Actor) + Send>;
 type Mutation = Box<dyn for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, ()> + Send>;
 
-enum ActorCmd {
+type Reply<T> = oneshot::Sender<Result<T>>;
+
+pub(crate) enum ActorCmd {
+    Register {
+        registration: WorkerRegister,
+        output: mpsc::Sender<hub::Output>,
+        stop: oneshot::Sender<()>,
+        reply: Reply<u64>,
+    },
+    Frames {
+        session_id: u64,
+        frames: Vec<worker_frame::Payload>,
+        reply: Reply<bool>,
+    },
+    Disconnect {
+        session_id: u64,
+        reply: Reply<()>,
+    },
     Inspect(Inspection),
     Mutate(Mutation),
-    Drain(oneshot::Sender<Result<()>>),
+    Drain(Reply<()>),
 }
 
 #[derive(Clone)]
@@ -188,16 +230,28 @@ pub struct Engine {
     pub(crate) cluster: Option<Arc<ha::Cluster>>,
     pub probes: Probes,
 }
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("shards", &self.total())
+            .field("ready", &self.probes.is_ready())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Engine {
     pub async fn open(cfg: Config) -> Result<Self> {
-        let governor = Governor::new(cfg.pools.clone())?;
-        let probes = Probes::new(&governor, false);
         let scope = Scope::default();
         let guard = scope.cancel.clone().drop_guard();
+        let (governor, expiry) = Governor::supervised(cfg.pools.clone())?;
+        let probes = Probes::new(&governor, false);
+        scope.background(expiry);
         let mut engine = Self::start(cfg, None, governor, probes, scope).await?;
         engine.owner = Some(Arc::new(guard));
         Ok(engine)
     }
+
     pub(crate) async fn start(
         cfg: Config,
         replica: Option<(ShardState, ha::RaftConsensus)>,
@@ -267,32 +321,48 @@ impl Engine {
         });
         Ok(engine)
     }
-    pub(crate) async fn call<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Actor) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (tx, rx) = oneshot::channel();
+
+    /// A task owned by this engine must never keep the external guard alive.
+    pub(crate) fn background_handle(&self) -> Self {
+        Self {
+            owner: None,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> ActorCmd) -> Result<T> {
+        let (reply, result) = oneshot::channel();
         self.tx
-            .send(ActorCmd::Inspect(Box::new(move |actor| {
-                let _ = tx.send(f(actor));
-            })))
+            .send(command(reply))
             .await
             .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        result.await.map_err(|_| Error::Closed)?
+    }
+
+    pub(crate) async fn call<T: Send + 'static>(
+        &self,
+        inspect: impl FnOnce(&mut Actor) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.request(|reply| {
+            ActorCmd::Inspect(Box::new(move |actor| {
+                let _ = reply.send(inspect(actor));
+            }))
+        })
+        .await
     }
 
     pub(crate) async fn mutate<T: Send + 'static>(
         &self,
-        f: impl for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, Result<T>> + Send + 'static,
+        apply: impl for<'a> FnOnce(&'a mut Actor) -> BoxFuture<'a, Result<T>> + Send + 'static,
     ) -> Result<T> {
-        let (reply, result) = oneshot::channel();
-        let command = ActorCmd::Mutate(Box::new(move |actor| {
-            Box::pin(async move {
-                let _ = reply.send(f(actor).await);
-            })
-        }));
-        self.tx.send(command).await.map_err(|_| Error::Closed)?;
-        result.await.map_err(|_| Error::Closed)?
+        self.request(|reply| {
+            ActorCmd::Mutate(Box::new(move |actor| {
+                Box::pin(async move {
+                    let _ = reply.send(apply(actor).await);
+                })
+            }))
+        })
+        .await
     }
 
     /// Stop granting leases, allow existing streams to finish, then signal
@@ -305,13 +375,9 @@ impl Engine {
         }
         self.drain_one().await
     }
+
     async fn drain_one(&self) -> Result<()> {
-        let (send, done) = oneshot::channel();
-        self.tx
-            .send(ActorCmd::Drain(send))
-            .await
-            .map_err(|_| Error::Closed)?;
-        done.await.map_err(|_| Error::Closed)?
+        self.request(ActorCmd::Drain).await
     }
 
     /// Cancel all replicas and wait for background work and disk writers.
@@ -346,6 +412,7 @@ impl Engine {
         rx.await.map_err(|_| Error::Closed)?
     }
 }
+
 pub(crate) struct Actor {
     pub port: LocalConsensus,
     pub gov: Governor,
@@ -358,11 +425,13 @@ pub(crate) struct Actor {
     drain: Option<oneshot::Sender<Result<()>>>,
     pub quiescing: bool,
 }
+
 impl Actor {
     #[cfg(test)]
     pub(crate) fn stop(&mut self, done: oneshot::Sender<()>) {
         self.stopping = Some(done);
     }
+
     fn pump(&mut self) -> Option<Instant> {
         let store = self.port.store.as_mut()?;
         if self.snap_start.is_none() && store.snapshot_due() {
@@ -394,6 +463,7 @@ impl Actor {
             Ok(_) => return Some(Instant::now() + Duration::from_millis(1)),
             Err(e) => {
                 self.port.probes.snapshot_running(false);
+                tracing::error!(shard = self.port.state.shard().0, error = %e, "snapshot failed");
                 self.port.probes.snapshot_error();
                 self.snap_start = None;
                 if let Some(tx) = self.snapshot.take() {
@@ -406,6 +476,7 @@ impl Actor {
         }
         None
     }
+
     async fn leadership(&mut self) -> Result<bool> {
         let Some(raft) = &self.port.raft else {
             return Ok(true);
@@ -475,6 +546,7 @@ impl Actor {
         }
         Ok(true)
     }
+
     async fn schedule(&mut self) -> Result<Option<Instant>> {
         if !self.leadership().await? {
             if let Some(done) = self.drain.take() {
@@ -503,6 +575,41 @@ impl Actor {
         }
         Ok(wake)
     }
+
+    // Complete every accepted mutation even when its RPC caller goes away.
+    // Worker traffic uses typed messages with no per-frame boxed future.
+    async fn handle(&mut self, command: ActorCmd) {
+        match command {
+            ActorCmd::Register {
+                registration,
+                output,
+                stop,
+                reply,
+            } => {
+                let _ = reply.send(self.register(registration, output, stop).await);
+            }
+            ActorCmd::Frames {
+                session_id,
+                frames,
+                reply,
+            } => {
+                let _ = reply.send(self.receive(session_id, frames).await);
+            }
+            ActorCmd::Disconnect { session_id, reply } => {
+                let _ = reply.send(self.disconnect(session_id).await);
+            }
+            ActorCmd::Inspect(inspect) => inspect(self),
+            ActorCmd::Mutate(mutate) => mutate(self).await,
+            ActorCmd::Drain(done) if self.quiescing => {
+                let _ = done.send(Err(CoreError::Conflict.into()));
+            }
+            ActorCmd::Drain(done) => {
+                self.quiescing = true;
+                self.drain = Some(done);
+            }
+        }
+    }
+
     async fn run(&mut self, mut rx: mpsc::Receiver<ActorCmd>, cancel: &CancellationToken) {
         let mut role = self.port.raft.as_ref().map(|raft| raft.shared.metrics());
         let mut gauges = metrics::ActorGauges::new(&self.port.probes, &self.port.state);
@@ -554,15 +661,7 @@ impl Actor {
                     }
                 } => event.apply(&mut self.port.state),
                 command = rx.recv() => match command {
-                    Some(ActorCmd::Inspect(inspect)) => inspect(self),
-                    Some(ActorCmd::Mutate(mutate)) => mutate(self).await,
-                    Some(ActorCmd::Drain(done)) if self.quiescing => {
-                        let _ = done.send(Err(CoreError::Conflict.into()));
-                    }
-                    Some(ActorCmd::Drain(done)) => {
-                        self.quiescing = true;
-                        self.drain = Some(done);
-                    }
+                    Some(command) => self.handle(command).await,
                     None => break,
                 },
                 Some(Ok(entity)) = self.waits.join_next(), if !self.waits.is_empty() => self.wake_entity(entity),

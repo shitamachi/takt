@@ -15,22 +15,33 @@ struct Table {
     leaders: HashMap<u32, usize>,
     pools: HashMap<String, usize>,
 }
+
 struct Routes {
-    seeds: Vec<(String, Connection)>,
+    seeds: Vec<(String, RpcChannel)>,
     table: Mutex<Table>,
-    fallback: Connection,
+    fallback: RpcChannel,
     changes: tokio::sync::watch::Sender<()>,
 }
+
 #[derive(Clone)]
+/// Cloneable client with a shared topology cache and configured seed allowlist.
+#[non_exhaustive]
 pub struct RemoteClient(Arc<Routes>, pub(crate) u32);
+/// Control RPCs with typed routing and operation-specific replay rules.
+#[non_exhaustive]
 pub struct RoutedControl(RemoteClient);
 impl RemoteClient {
+    /// Connect to one endpoint URI.
     pub async fn connect(addr: impl Into<String>) -> Result<Self> {
         Self::with_endpoint(endpoint(addr)?, None).await
     }
+
+    /// Connect with a preconfigured transport and optional bearer token.
     pub async fn with_endpoint(ep: Endpoint, token: Option<String>) -> Result<Self> {
         Self::with_endpoints(vec![ep], token).await
     }
+
+    /// Build a client from one or more allowed endpoint URIs.
     pub async fn connect_seeds(seeds: impl IntoIterator<Item = String>) -> Result<Self> {
         Self::with_endpoints(
             seeds.into_iter().map(endpoint).collect::<Result<_>>()?,
@@ -38,12 +49,14 @@ impl RemoteClient {
         )
         .await
     }
+
+    /// Use configured endpoints for TLS, discovery and leader redirects.
     pub async fn with_endpoints(eps: Vec<Endpoint>, token: Option<String>) -> Result<Self> {
         if eps.is_empty() {
             return Err(Error::Invalid);
         }
         let multi = eps.len() > 1;
-        let auth = bearer(token)?;
+        let auth = authorization(token)?;
         let mut seeds = Vec::new();
         for ep in eps {
             let addr = ep.uri().authority().ok_or(Error::Invalid)?.to_string();
@@ -53,7 +66,7 @@ impl RemoteClient {
             } else {
                 ep.connect().await.map_err(|_| Error::Connection)?
             };
-            seeds.push((addr, InterceptedService::new(channel, auth.clone())));
+            seeds.push((addr, RpcChannel::new(channel, auth.clone())));
         }
         let client = Self(
             Arc::new(Routes {
@@ -69,18 +82,34 @@ impl RemoteClient {
         }
         Ok(client)
     }
+
+    pub(super) async fn require_single(&self) -> Result<()> {
+        if self.table().total == 0 {
+            self.refresh().await;
+        }
+        match self.table().total {
+            0 => Err(Error::Connection),
+            1 => Ok(()),
+            _ => Err(Error::RoutingRequired),
+        }
+    }
+
     pub(crate) fn ha(&self) -> bool {
         self.0.seeds.len() > 1
     }
+
     pub(crate) fn group(&self, shard: u32) -> Self {
         Self(self.0.clone(), shard)
     }
+
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         self.0.table.lock().unwrap_or_else(|e| e.into_inner())
     }
+
     pub(crate) fn total(&self) -> u32 {
         self.table().total.max(1)
     }
+
     pub(crate) async fn discover(&self) {
         let mut n = 0u32;
         while self.ha() && self.table().total == 0 {
@@ -88,6 +117,7 @@ impl RemoteClient {
             n = n.saturating_add(1);
         }
     }
+
     pub(crate) fn redirect_pool(&self, pool: &str, status: &Status) -> bool {
         let Some(h) = hint(status) else { return false };
         let Some(idx) = self.0.seeds.iter().position(|(s, _)| s == &h.leader_addr) else {
@@ -100,6 +130,7 @@ impl RemoteClient {
         table.pools.insert(pool.to_owned(), idx);
         true
     }
+
     fn selected(&self) -> usize {
         self.table()
             .leaders
@@ -107,30 +138,36 @@ impl RemoteClient {
             .copied()
             .unwrap_or_default()
     }
-    pub(crate) fn current(&self) -> Connection {
+
+    pub(crate) fn current(&self) -> RpcChannel {
         self.channel(self.selected())
     }
-    pub(crate) fn owner(&self, pool: &str) -> Connection {
+
+    pub(crate) fn owner(&self, pool: &str) -> RpcChannel {
         let idx = self.table().pools.get(pool).copied();
         self.channel(idx.unwrap_or_else(|| self.selected()))
     }
-    fn channel(&self, index: usize) -> Connection {
+
+    fn channel(&self, index: usize) -> RpcChannel {
         self.0
             .seeds
             .get(index)
             .map(|(_, c)| c.clone())
             .unwrap_or_else(|| self.0.fallback.clone())
     }
-    pub fn cluster(&self, shard: u32) -> ClusterServiceClient<Connection> {
+
+    /// Return a raw administration client for the selected shard.
+    pub fn cluster(&self, shard: u32) -> ClusterServiceClient<RpcChannel> {
         ClusterServiceClient::new(self.group(shard).current())
     }
+
     /// Retry a cluster operation once, only on an explicit redirect for this
     /// group to a configured endpoint. Transport failures remain ambiguous.
     pub async fn cluster_command<T>(
         &self,
         shard: u32,
         call: impl AsyncFn(
-            ClusterServiceClient<Connection>,
+            ClusterServiceClient<RpcChannel>,
         ) -> std::result::Result<tonic::Response<T>, Status>,
     ) -> std::result::Result<tonic::Response<T>, Status> {
         match call(self.cluster(shard)).await {
@@ -144,15 +181,19 @@ impl RemoteClient {
             result => result,
         }
     }
+
     /// Raw channel for callers controlling retries themselves.
-    pub fn control(&self) -> ControlServiceClient<Connection> {
+    pub fn control(&self) -> ControlServiceClient<RpcChannel> {
         ControlServiceClient::new(self.current())
             .max_decoding_message_size(takt_proto::OUTPUT)
             .max_encoding_message_size(takt_proto::INPUT)
     }
+
+    /// Return the high-level routing facade for control RPCs.
     pub fn routed(&self) -> RoutedControl {
         RoutedControl(self.clone())
     }
+
     pub(crate) fn accept(&self, shard_id: u32, epoch: u64, addr: &str) -> bool {
         if shard_id > 128 {
             return false;
@@ -169,6 +210,7 @@ impl RemoteClient {
         }
         true
     }
+
     fn learn(&self, t: wire::ClusterTopology) {
         let mut table = self.table();
         if t.epoch < table.epoch {
@@ -203,6 +245,7 @@ impl RemoteClient {
             self.0.changes.send_replace(());
         }
     }
+
     async fn refresh(&self) {
         let mut queries = tokio::task::JoinSet::new();
         for (_, conn) in &self.0.seeds {
@@ -235,9 +278,10 @@ impl RemoteClient {
             }
         }
     }
+
     /// A session takes both values before connecting so a concurrent
     /// topology update cannot be lost between registration and the first read.
-    pub(crate) fn session_target(&self) -> (Connection, impl Future<Output = ()> + Send + '_) {
+    pub(crate) fn session_target(&self) -> (RpcChannel, impl Future<Output = ()> + Send + '_) {
         let mut changes = self.0.changes.subscribe();
         let index = self.selected();
         (self.channel(index), async move {
@@ -283,10 +327,12 @@ impl RemoteClient {
             attempt = attempt.saturating_add(1);
         }
     }
+
     pub(crate) async fn retry(&self, n: u32) {
         backoff(n).await;
         self.refresh().await;
     }
+
     fn redirect(&self, s: &Status) -> Option<bool> {
         let h = hint(s)?;
         // A guessed target may differ before discovery. Cache the hint for
@@ -294,10 +340,12 @@ impl RemoteClient {
         Some(self.accept(h.shard_id, h.topology_epoch, &h.leader_addr) && h.shard_id == self.1)
     }
 }
+
 async fn backoff(n: u32) {
     let delay = 10_u64 << n.min(3);
     tokio::time::sleep(Duration::from_millis(delay + rand::random_range(0..delay))).await;
 }
+
 pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
     if s.code() != tonic::Code::FailedPrecondition {
         return None;
@@ -306,6 +354,7 @@ pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
     let h = wire::LeaderRedirect::decode(b).ok()?;
     Some(h)
 }
+
 fn is_transport_error(s: &Status) -> bool {
     s.code() == tonic::Code::Unavailable
         || (s.code() == tonic::Code::Unknown && std::error::Error::source(s).is_some())
@@ -317,7 +366,7 @@ impl RoutedControl {
         req: Request<I>,
         safe: bool,
         send: impl AsyncFn(
-            ControlServiceClient<Connection>,
+            ControlServiceClient<RpcChannel>,
             Request<I>,
         ) -> std::result::Result<tonic::Response<O>, Status>,
     ) -> std::result::Result<tonic::Response<O>, Status> {
@@ -355,7 +404,9 @@ impl RoutedControl {
 macro_rules! unary {
     ($($method:ident,$input:ident,$output:ident,$safe:literal;)*) => {
         impl RoutedControl {
-            $(pub async fn $method(
+            $(
+            #[doc = concat!("Route the `", stringify!($method), "` RPC using its typed shard selector. Transport replay enabled: `", stringify!($safe), "`.")]
+            pub async fn $method(
                 &self,
                 request: impl tonic::IntoRequest<wire::$input>,
             ) -> std::result::Result<tonic::Response<wire::$output>, Status> {
@@ -366,6 +417,7 @@ macro_rules! unary {
         }
     }
 }
+
 unary! {
     put_policy,PutPolicyRequest,MutationReceipt,false;
     list_policies,ListPoliciesRequest,ListPoliciesResponse,true;
@@ -402,6 +454,7 @@ mod tests {
             .await
             .unwrap()
     }
+
     fn interrupted() -> Status {
         let status = Status::from_error(Box::new(std::io::Error::from(
             std::io::ErrorKind::BrokenPipe,

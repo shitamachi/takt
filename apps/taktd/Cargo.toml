@@ -1,5 +1,11 @@
 [package]
 name = "taktd"
+description = "Standalone and Raft-replicated Takt scheduling daemon"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/taktd"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -12,6 +18,8 @@ workspace = true
 ui = ["dep:rust-embed"]
 
 [dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing.workspace = true
 rust-embed = {version="8",optional=true,features=["debug-embed"]}
 takt-cluster.workspace = true
 takt-governor.workspace = true

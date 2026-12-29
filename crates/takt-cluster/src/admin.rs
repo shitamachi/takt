@@ -39,6 +39,7 @@ enum Failure {
     Offline,
     WrongNode,
 }
+
 impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         match e {
@@ -49,6 +50,7 @@ impl From<Error> for Failure {
         }
     }
 }
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         let (status, error) = match self {
@@ -79,6 +81,7 @@ impl IntoResponse for Failure {
         (status, Json(json!({"error":error}))).into_response()
     }
 }
+
 async fn authorize(State(a): State<Admin>, req: Request, next: Next) -> Result<Response, Failure> {
     let key = a.key.ok_or(Failure::Disabled)?;
     let mut values = req.headers().get_all(header::AUTHORIZATION).iter();
@@ -91,6 +94,7 @@ async fn authorize(State(a): State<Admin>, req: Request, next: Next) -> Result<R
     }
     Ok(next.run(req).await)
 }
+
 impl Engine {
     pub fn admin(&self, control: Option<String>) -> Router {
         let a = Admin {
@@ -137,10 +141,12 @@ impl Engine {
         Router::new().nest("/api/v1", api)
     }
 }
+
 impl Admin {
     fn node(&self) -> u64 {
         self.engine.cluster.as_ref().map_or(1, |c| c.node_id())
     }
+
     fn group(&self, id: u32) -> Result<&Engine, Failure> {
         match &self.engine.fleet {
             Some(f) => f.get(&id),
@@ -148,6 +154,7 @@ impl Admin {
         }
         .ok_or(Failure::Missing)
     }
+
     fn leader(&self, id: u32) -> Result<&Engine, Failure> {
         let e = self.group(id)?;
         if let Some(c) = &e.cluster
@@ -158,6 +165,7 @@ impl Admin {
         }
         Ok(e)
     }
+
     async fn mutate(
         &self,
         id: u32,
@@ -184,11 +192,13 @@ impl Admin {
         ))
     }
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dispatch {
     enabled: bool,
 }
+
 async fn dispatch(
     State(a): State<Admin>,
     Path(id): Path<u32>,
@@ -203,6 +213,7 @@ async fn dispatch(
     })
     .await
 }
+
 async fn cancel(State(a): State<Admin>, Path((id, key)): Path<(u32, String)>) -> Reply {
     a.mutate(id, move |actor| {
         Box::pin(async move {
@@ -214,6 +225,7 @@ async fn cancel(State(a): State<Admin>, Path((id, key)): Path<(u32, String)>) ->
     })
     .await
 }
+
 async fn toggle(
     State(a): State<Admin>,
     Path((id, key)): Path<(u32, String)>,
@@ -256,8 +268,9 @@ async fn toggle(
     })
     .await
 }
+
 async fn snapshot(State(a): State<Admin>, Path(id): Path<u32>) -> Result<Code, Failure> {
-    let e = a.leader(id)?.clone();
+    let e = a.leader(id)?.background_handle();
     if e.probes.pending().swap(true, Ordering::AcqRel) {
         return Err(Failure::Busy);
     }
@@ -269,6 +282,7 @@ async fn snapshot(State(a): State<Admin>, Path(id): Path<u32>) -> Result<Code, F
     });
     Ok(Code::ACCEPTED)
 }
+
 async fn drain(State(a): State<Admin>, Path(id): Path<u64>) -> Result<Code, Failure> {
     if let Some(groups) = &a.engine.fleet {
         let meta = a.leader(0)?;

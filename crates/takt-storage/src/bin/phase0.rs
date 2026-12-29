@@ -24,10 +24,7 @@ fn open(path: &Path) -> Result<(Store, ShardState)> {
         path,
         NODE,
         ShardId(1),
-        Config {
-            segment_bytes: 4 << 20,
-            ..Config::default()
-        },
+        Config::default().with_segment_bytes(4 << 20),
     )?)
 }
 fn rss() -> Result<f64> {

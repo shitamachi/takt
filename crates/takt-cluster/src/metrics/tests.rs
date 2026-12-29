@@ -84,10 +84,7 @@ async fn multi_scrape_has_ordered_unique_headers_and_node_ingress() {
     let gov = Governor::new(
         [(
             "slots".to_owned(),
-            takt_governor::ResourcePoolPolicy {
-                concurrency: 3,
-                ..Default::default()
-            },
+            takt_governor::ResourcePoolPolicy::new(3),
         )]
         .into(),
     )

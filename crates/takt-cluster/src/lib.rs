@@ -20,6 +20,7 @@ use takt_proto::v1::*;
 use takt_storage::StorageError;
 use tonic::{Code, Status};
 #[derive(Debug, Clone, Copy, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("cross-shard mutation rejected")]
     CrossShard,
@@ -32,6 +33,7 @@ pub enum Error {
     #[error("engine unavailable")]
     Closed,
 }
+
 pub type Result<T> = std::result::Result<T, Error>;
 fn admission(c: AdmissionCause) -> Status {
     let mut e = Status::resource_exhausted("admission denied");
@@ -43,6 +45,7 @@ fn admission(c: AdmissionCause) -> Status {
     );
     e
 }
+
 impl From<Error> for Status {
     fn from(e: Error) -> Status {
         let code = match e {
@@ -85,6 +88,7 @@ impl From<Error> for Status {
         Status::new(code, e.to_string())
     }
 }
+
 pub(crate) fn selector(shard: u32) -> Result<()> {
     if shard > 1 {
         Err(CoreError::Invalid.into())

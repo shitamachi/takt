@@ -1,5 +1,11 @@
 [package]
 name = "takt-cli"
+description = "Command-line administration for Takt nodes and shards"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-cli"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -9,6 +15,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 takt.workspace = true
 tokio.workspace = true
 tonic.workspace = true

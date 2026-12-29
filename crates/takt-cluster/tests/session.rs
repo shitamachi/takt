@@ -79,18 +79,11 @@ impl Stream {
     }
 }
 fn config(dir: &tempfile::TempDir) -> Config {
-    Config {
-        data_dir: dir.path().into(),
-        pools: [(
-            "cpu".into(),
-            takt_governor::ResourcePoolPolicy {
-                concurrency: 1,
-                ..Default::default()
-            },
-        )]
-        .into(),
-        ..Default::default()
-    }
+    let mut config = Config::new(dir.path());
+    config
+        .pools
+        .insert("cpu".into(), takt_governor::ResourcePoolPolicy::new(1));
+    config
 }
 async fn submit(e: &Engine, i: u128, timeout_ms: u64) -> LogPosition {
     let j = job(i, timeout_ms);

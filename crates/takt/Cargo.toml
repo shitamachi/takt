@@ -1,5 +1,11 @@
 [package]
 name = "takt"
+description = "Embedded and remote Rust SDK for durable job and monitor scheduling"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -9,6 +15,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+tracing.workspace = true
 rand.workspace = true
 futures-util.workspace = true
 prost.workspace = true

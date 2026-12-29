@@ -220,10 +220,7 @@ async fn single_voter_restart_and_identity() {
     let dir = tempfile::tempdir().unwrap();
     let mut ha = configs().remove(0);
     ha.members.truncate(1);
-    let cfg = Config {
-        data_dir: dir.path().into(),
-        ..Default::default()
-    };
+    let cfg = Config::new(dir.path());
     let e = Engine::open_ha(cfg.clone(), ha.clone(), None)
         .await
         .unwrap();

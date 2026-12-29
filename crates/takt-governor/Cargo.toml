@@ -1,5 +1,11 @@
 [package]
 name = "takt-governor"
+description = "Lease-bound concurrency, rate and circuit controls for Takt"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/takt-governor"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

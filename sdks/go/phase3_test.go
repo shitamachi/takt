@@ -44,7 +44,21 @@ func TestConsole(t *testing.T) {
 	}
 	d := deployWithControl(t, shards, compound, key, prepare)
 	ctx := t.Context()
-	var leader [shards + 1]int
+	// Restored topology can predate the current metadata election. Resolve
+	// each independent group just before the requests that need its leader.
+	leaderFor := func(shard uint32) int {
+		t.Helper()
+		top, err := v1.NewClusterServiceClient(d.cli.conn).GetTopology(ctx, &v1.Empty{})
+		must(t, err)
+		for _, route := range top.Shards {
+			if route.ShardId == shard && route.LeaderNodeId > 0 && route.LeaderNodeId <= uint64(len(d.probes)) {
+				t.Logf("shard %d leader %d epoch %d", shard, route.LeaderNodeId, top.Epoch)
+				return int(route.LeaderNodeId) - 1
+			}
+		}
+		t.Fatalf("missing leader for shard %d at epoch %d", shard, top.Epoch)
+		return -1
+	}
 
 	if prepare == nil {
 		for i := 1; i <= shards; i++ {
@@ -77,11 +91,6 @@ func TestConsole(t *testing.T) {
 	for range lanes {
 		must(t, <-results)
 	}
-	top, err := v1.NewClusterServiceClient(d.cli.conn).GetTopology(ctx, &v1.Empty{})
-	must(t, err)
-	for _, s := range top.Shards {
-		leader[s.ShardId] = int(s.LeaderNodeId) - 1
-	}
 	t.Logf("prepared %d via replicated batches and %d via gRPC in %s", first, n-first, time.Since(begin))
 	started := make(chan struct{})
 	finish := make(chan struct{})
@@ -104,7 +113,7 @@ func TestConsole(t *testing.T) {
 	defer close(finish)
 	active := job(n+1, "active")
 	active.Execution.TimeoutMs = 600000
-	_, err = d.cli.Submit(ctx, active)
+	_, err := d.cli.Submit(ctx, active)
 	must(t, err)
 	select {
 	case <-started:
@@ -119,7 +128,7 @@ func TestConsole(t *testing.T) {
 	r, err := d.cli.Submit(ctx, queued)
 	must(t, err)
 	shard := r.Position.ShardId
-	node := leader[shard]
+	node := leaderFor(shard)
 	root := fmt.Sprintf("/api/v1/shards/%d", shard)
 	t.Logf("admin http://%s shard %d", d.probes[node], shard)
 	type page struct {
@@ -218,7 +227,8 @@ func TestConsole(t *testing.T) {
 		must(t, err)
 		time.Sleep(duration)
 	}
-	call(leader[0], fmt.Sprintf("/api/v1/nodes/%d/drain", (leader[0]+1)%3+1), "{}", key, 204)
+	meta := leaderFor(0)
+	call(meta, fmt.Sprintf("/api/v1/nodes/%d/drain", (meta+1)%len(d.probes)+1), "{}", key, 204)
 }
 
 // Verify the contents of the daemon response without a frontend dev server.

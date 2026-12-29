@@ -24,63 +24,97 @@ macro_rules! owner_call {
         }
     }};
 }
-pub struct Outcome(pub wire::Outcome);
+
+/// A completion sent to the engine for one fenced attempt.
+#[non_exhaustive]
+pub struct Outcome(
+    /// Wire representation of the completion.
+    pub wire::Outcome,
+);
 impl Outcome {
+    /// Wrap a protocol outcome.
     pub fn new(kind: K) -> Self {
         Self(wire::Outcome { kind: Some(kind) })
     }
+
+    /// Report successful completion.
     pub fn completed() -> Self {
         Self::new(K::Completed(wire::OutcomeCompleted {}))
     }
+
+    /// Select a rule using its numeric outcome tag and variant.
     pub fn policy_result(outcome_tag: u32, variant: u32) -> Self {
         Self::new(K::PolicyResult(wire::OutcomePolicyResult {
             outcome_tag,
             variant,
         }))
     }
+
+    /// Request another attempt under the configured retry policy.
     pub fn retryable() -> Self {
         Self::new(K::Retryable(wire::OutcomeRetryable::default()))
     }
+
+    /// Report terminal failure. Supply a non-sensitive reason.
     pub fn failed(reason: impl Into<String>) -> Self {
         Self::new(K::PermanentFailure(wire::OutcomePermanentFailure {
             reason: reason.into(),
         }))
     }
 }
+
+/// Application callback invoked once per dispatch. Execution is at least once.
+/// Use an idempotency key for external effects and observe cancellation.
 pub trait Handler: Send + Sync + 'static {
+    /// Application error. Only its static type is recorded by default.
     type Error: Send;
+    /// Handle a payload and return its completion or a retryable error.
     fn execute(
         &self,
         ctx: ExecutionContext,
         payload: Bytes,
     ) -> impl Future<Output = std::result::Result<Outcome, Self::Error>> + Send;
 }
+
 type JobFuture = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 type Handlers = HashMap<String, Arc<dyn Fn(ExecutionContext, Bytes) -> JobFuture + Send + Sync>>;
 #[derive(Clone)]
 enum Transport {
     Local(Engine),
-    Remote(Connection, RemoteClient),
+    Remote(RpcChannel, RemoteClient),
 }
+
+/// Attempt-local dispatch metadata, resource access and cancellation.
+#[non_exhaustive]
 pub struct ExecutionContext {
+    /// Dispatch metadata with the payload moved into the handler argument.
     pub dispatch: wire::EngineDispatch,
     cancel: CancellationToken,
     governor: GovernorClient,
 }
+
 impl ExecutionContext {
+    /// Borrow the resource client for this dispatch.
     pub fn governor(&self) -> &GovernorClient {
         &self.governor
     }
+
+    /// Observe cancellation, lease retirement and session loss.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancel
     }
 }
+
+/// Resource operations bound to a single live attempt.
+#[non_exhaustive]
 pub struct GovernorClient {
     cancel: CancellationToken,
     transport: Transport,
     key: takt_governor::LeaseKey,
 }
+
 impl GovernorClient {
+    /// Wait for all demands to be granted atomically or for cancellation.
     pub async fn acquire_batch(&self, ds: &[ResourceCallDemand]) -> Result<Vec<Grant>> {
         tokio::select! {
             biased;
@@ -88,12 +122,15 @@ impl GovernorClient {
             result = self.acquire(ds,true) => result,
         }
     }
+
+    /// Try the whole batch once without waiting for capacity.
     pub async fn try_acquire(&self, ds: &[ResourceCallDemand]) -> Result<Vec<Grant>> {
         if self.cancel.is_cancelled() {
             return Err(Error::Interrupted);
         }
         self.acquire(ds, false).await
     }
+
     async fn acquire(&self, ds: &[ResourceCallDemand], wait: bool) -> Result<Vec<Grant>> {
         match &self.transport {
             Transport::Local(e) => e
@@ -137,6 +174,8 @@ impl GovernorClient {
             }
         }
     }
+
+    /// Report every grant concurrently. Return the first error in input order.
     pub async fn report_all(&self, grants: &[Grant], outcome: CallOutcome) -> Result<()> {
         let reports = grants.iter().map(|grant| self.report(grant, outcome));
         futures_util::future::join_all(reports)
@@ -173,6 +212,8 @@ impl GovernorClient {
         }
         Ok(())
     }
+
+    /// Release an eligible declared resource before completion.
     pub async fn release(&self, pool: &str) -> Result<()> {
         match &self.transport {
             Transport::Local(e) => e
@@ -195,12 +236,14 @@ impl GovernorClient {
         Ok(())
     }
 }
+
 #[derive(Clone)]
 struct Worker {
     handlers: Handlers,
     id: String,
     credits: u32,
 }
+
 impl Default for Worker {
     fn default() -> Self {
         Self {
@@ -210,28 +253,41 @@ impl Default for Worker {
         }
     }
 }
+
 #[derive(Default)]
+/// Configuration for an embedded engine and optional worker.
+#[non_exhaustive]
 pub struct Builder {
     config: EmbeddedConfig,
     worker: Worker,
 }
+
 impl Builder {
+    /// Replace the embedded engine configuration.
     pub fn config(mut self, c: EmbeddedConfig) -> Self {
         self.config = c;
         self
     }
+
+    /// Choose a private directory for durable state.
     pub fn data_dir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.config.data_dir = path.into();
         self
     }
+
+    /// Set a WAL ceiling and adjust segment and snapshot thresholds.
     pub fn wal_max_bytes(mut self, n: u64) -> Self {
         self.config.storage.set_wal_max_bytes(n);
         self
     }
+
+    /// Define or replace a named resource policy.
     pub fn resource_pool(mut self, name: impl Into<String>, p: ResourcePoolPolicy) -> Self {
         self.config.pools.insert(name.into(), p);
         self
     }
+
+    /// Recover local storage and start any configured handlers.
     pub async fn build(self) -> Result<EmbeddedEngine> {
         let local = Engine::open(self.config).await?;
         let stop = CancellationToken::new();
@@ -247,12 +303,17 @@ impl Builder {
         Ok(EmbeddedEngine { local, task, stop })
     }
 }
+
+/// A remote worker with a shared session pool and registered handlers.
+#[non_exhaustive]
 pub struct RemoteWorker {
     worker: Worker,
     endpoint: Result<Vec<Endpoint>>,
     token: Option<String>,
 }
+
 impl RemoteWorker {
+    /// Start configuring a worker against a single endpoint URI.
     pub fn builder(addr: impl Into<String>) -> Self {
         Self {
             worker: Worker::default(),
@@ -260,6 +321,8 @@ impl RemoteWorker {
             token: None,
         }
     }
+
+    /// Use one preconfigured endpoint, including its TLS settings.
     pub fn with_endpoint(ep: Endpoint) -> Self {
         Self {
             worker: Worker::default(),
@@ -267,6 +330,8 @@ impl RemoteWorker {
             token: None,
         }
     }
+
+    /// Use a set of preconfigured endpoints for leader discovery.
     pub fn with_endpoints(endpoints: Vec<Endpoint>) -> Self {
         Self {
             worker: Worker::default(),
@@ -274,6 +339,8 @@ impl RemoteWorker {
             token: None,
         }
     }
+
+    /// Use endpoint URIs as the redirect allowlist.
     pub fn seeds(seeds: impl IntoIterator<Item = String>) -> Self {
         Self {
             worker: Worker::default(),
@@ -281,10 +348,14 @@ impl RemoteWorker {
             token: None,
         }
     }
+
+    /// Set the worker credential for all session and resource RPCs.
     pub fn bearer(mut self, t: impl Into<String>) -> Self {
         self.token = Some(t.into());
         self
     }
+
+    /// Run shard sessions until cancellation, draining siblings on fatal errors.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
         tokio::select! {
@@ -338,6 +409,9 @@ impl RemoteWorker {
                     }
                 }
             };
+            if let Err(error) = &result {
+                tracing::warn!(shard = routes.1, attempt, error = %error, "worker session disconnected");
+            }
             if !routes.ha() {
                 return result;
             }
@@ -372,17 +446,21 @@ impl RemoteWorker {
         }
     }
 }
+
 macro_rules! registration {
     ($t:ty) => {
         impl $t {
+            /// Set the worker identity presented during registration.
             pub fn worker_id(mut self, id: impl Into<String>) -> Self {
                 self.worker.id = id.into();
                 self
             }
+            /// Set maximum concurrent attempts per session, from 1 to 4096.
             pub fn credits(mut self, n: u32) -> Self {
                 self.worker.credits = n;
                 self
             }
+            /// Register or replace the handler for this work kind.
             pub fn handler<H: Handler>(mut self, kind: impl Into<String>, handler: H) -> Self {
                 let h = Arc::new(handler);
                 self.worker.handlers.insert(
@@ -390,9 +468,20 @@ macro_rules! registration {
                     Arc::new(move |ctx, payload| {
                         let h = h.clone();
                         Box::pin(async move {
-                            h.execute(ctx, payload)
-                                .await
-                                .unwrap_or_else(|_| Outcome::retryable())
+                            match h.execute(ctx, payload).await {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    // Display and Debug are application-controlled and may
+                                    // contain payloads, credentials or checkpoint values.
+                                    tracing::warn!(
+                                        handler = std::any::type_name::<H>(),
+                                        error_type = std::any::type_name::<H::Error>(),
+                                        variant = ?std::mem::discriminant(&error),
+                                        "handler failed, requesting retry"
+                                    );
+                                    Outcome::retryable()
+                                }
+                            }
                         })
                     }),
                 );
@@ -401,6 +490,7 @@ macro_rules! registration {
         }
     };
 }
+
 registration!(Builder);
 registration!(RemoteWorker);
 type Frames = Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;

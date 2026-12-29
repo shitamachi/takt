@@ -26,14 +26,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (tx, mut started) = mpsc::channel(1);
     let engine = EmbeddedEngine::builder()
         .data_dir(dir.path())
-        .resource_pool(
-            "shared",
-            ResourcePoolPolicy {
-                acquire_on_charge: true,
-                concurrency: 1,
-                ..Default::default()
-            },
-        )
+        .resource_pool("shared", ResourcePoolPolicy::scoped(1))
         .handler("local", Local(tx))
         .build()
         .await?;

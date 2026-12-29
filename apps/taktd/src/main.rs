@@ -2,13 +2,14 @@
 mod http;
 use serde::Deserialize;
 use std::time::Duration;
-use std::{collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeMap, env, net::SocketAddr, path::PathBuf, process::ExitCode};
 use takt_cluster::{Auth, Config, Engine};
 use takt_governor::ResourcePoolPolicy;
 use tokio::{net::TcpListener, time::timeout};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tracing_subscriber::{EnvFilter, filter::filter_fn, prelude::*};
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -27,7 +28,7 @@ struct Settings {
     cluster: Option<takt_cluster::ha::ClusterConfig>,
     pools: BTreeMap<String, ResourcePoolPolicy>,
 }
-fn settings() -> Result<(Settings, bool)> {
+async fn settings() -> Result<(Settings, bool)> {
     let mut path = env::var("TAKT_CONFIG").ok();
     let mut allow = false;
     let mut args = env::args().skip(1);
@@ -39,12 +40,22 @@ fn settings() -> Result<(Settings, bool)> {
         }
     }
     let mut cfg = if let Some(p) = path {
-        toml::from_str::<Settings>(&fs::read_to_string(p).map_err(|_| "cannot read config")?)
-            .map_err(|_| "invalid config")?
+        toml::from_str::<Settings>(
+            &tokio::fs::read_to_string(p)
+                .await
+                .map_err(|_| "cannot read config")?,
+        )
+        .map_err(|_| "invalid config")?
     } else {
         Settings::default()
     };
-    macro_rules! override_env{($($field:ident),*)=>{$(if let Ok(v)=env::var(format!("TAKT_{}",stringify!($field).to_uppercase())){cfg.$field=Some(v.parse().map_err(|_|"invalid setting")?);})*}}
+    macro_rules! override_env {
+        ($($field:ident),*) => {
+            $(if let Ok(value) = env::var(format!("TAKT_{}", stringify!($field).to_uppercase())) {
+                cfg.$field = Some(value.parse().map_err(|_| "invalid setting")?);
+            })*
+        };
+    }
     override_env!(
         data_dir,
         grpc_addr,
@@ -64,22 +75,30 @@ async fn signal() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
 }
 async fn run() -> Result<()> {
-    let (s, allow) = settings()?;
+    let (s, allow) = settings().await?;
     let grpc = s.grpc_addr.unwrap_or(([127, 0, 0, 1], 7233).into());
     let http = s.http_addr.unwrap_or(([127, 0, 0, 1], 7234).into());
     let mut server = Server::builder();
     let mut peer_tls = None;
     match (s.tls_cert, s.tls_key, s.tls_ca) {
         (Some(cert), Some(key), Some(ca)) => {
-            let read = |p: String| fs::read(p).map_err(|_| "cannot read TLS files");
-            let identity = Identity::from_pem(read(cert)?, read(key)?);
-            let ca = Certificate::from_pem(read(ca)?);
+            let (cert, key, ca) = tokio::try_join!(
+                tokio::fs::read(cert),
+                tokio::fs::read(key),
+                tokio::fs::read(ca)
+            )
+            .map_err(|_| "cannot read TLS files")?;
+            let identity = Identity::from_pem(cert, key);
+            let ca = Certificate::from_pem(ca);
             peer_tls = Some(
                 tonic::transport::ClientTlsConfig::new()
                     .identity(identity.clone())
@@ -99,10 +118,7 @@ async fn run() -> Result<()> {
     if s.control_token.as_deref() == Some("") || s.worker_token.as_deref() == Some("") {
         return Err("empty bearer token");
     }
-    let auth = Auth {
-        control: s.control_token,
-        worker: s.worker_token,
-    };
+    let auth = Auth::new(s.control_token, s.worker_token);
     let mut storage = takt_storage::Config::default();
     if let Some(n) = s.wal_max_bytes {
         storage.set_wal_max_bytes(n);
@@ -110,12 +126,10 @@ async fn run() -> Result<()> {
     if let Some(n) = s.job_capacity {
         storage.budget.capacity = n;
     }
-    let cfg = Config {
-        data_dir: s.data_dir.unwrap_or_else(|| ".data".into()),
-        dispatch: s.dispatch.unwrap_or(true),
-        storage,
-        pools: s.pools,
-    };
+    let mut cfg = Config::new(s.data_dir.unwrap_or_else(|| ".data".into()));
+    cfg.dispatch = s.dispatch.unwrap_or(true);
+    cfg.storage = storage;
+    cfg.pools = s.pools;
     let grpc = TcpListener::bind(grpc)
         .await
         .map_err(|_| "gRPC bind failed")?;
@@ -177,17 +191,30 @@ async fn serve(
     match timeout(Duration::from_secs(2), serving).await {
         Ok(result) => result,
         Err(_) => {
-            eprintln!("server drain deadline reached");
+            tracing::warn!("server drain deadline reached");
             Ok(())
         }
     }
 }
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Even at trace level never enable lower-level wire or storage dumps.
+    let targets = filter_fn(|meta| {
+        matches!(
+            meta.target().split("::").next(),
+            Some("taktd" | "takt_cluster" | "takt_storage" | "takt_governor" | "takt")
+        )
+    });
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(targets)
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .init();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            tracing::error!(reason = e, "daemon stopped");
             ExitCode::FAILURE
         }
     }
@@ -208,12 +235,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_stops_accepting_before_finishing_an_inflight_unary() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open(Config {
-            data_dir: dir.path().into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        let engine = Engine::open(Config::new(dir.path())).await.unwrap();
         let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = grpc.local_addr().unwrap();

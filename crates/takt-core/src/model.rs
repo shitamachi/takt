@@ -177,6 +177,28 @@ pub struct MonitorInFlight {
     pub failures: u32,
 }
 
+/// A round may outlive its lease. Suspended rounds own their window until
+/// completion, but consume no admission slots between attempts.
+///
+/// Postcard tags 0 and 1 must match the original optional boxed lease in
+/// both full monitor records and compact advances.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorRound {
+    #[default]
+    Idle,
+    InFlight(Box<MonitorInFlight>),
+    Suspended,
+}
+
+impl MonitorRound {
+    pub(crate) fn flight(&self) -> Option<&MonitorInFlight> {
+        match self {
+            Self::InFlight(flight) => Some(flight),
+            Self::Idle | Self::Suspended => None,
+        }
+    }
+}
+
 /// Runtime slot with boxed optional progress and leases.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSlot {
@@ -196,7 +218,7 @@ pub struct MonitorSlot {
     pub streak_counters: [u16; 2],   // Compact streak counters for StreakBackoff
     pub failures: u32,
     pub checkpoint: Option<Box<Checkpoint>>, // Protected or Rebuildable
-    pub in_flight: Option<Box<MonitorInFlight>>, // Boxed so idle monitors pay only 8 bytes!
+    pub round: MonitorRound,
     pub last_attempt: AttemptId,
 }
 
@@ -480,7 +502,7 @@ impl CoreError {
 pub(crate) fn valid(ok: bool) -> Result<(), CoreError> {
     ok.then_some(()).ok_or(CoreError::Invalid)
 }
-pub(crate) fn symbol(s: &str) -> Result<(), CoreError> {
+pub fn symbol(s: &str) -> Result<(), CoreError> {
     valid(
         (1..=64).contains(&s.len())
             && s.bytes()
@@ -659,8 +681,22 @@ impl Cadence {
     }
 }
 impl Monitor {
+    /// Active lease details. Suspended rounds have no active lease.
+    pub fn in_flight(&self) -> Option<&MonitorInFlight> {
+        self.round.flight()
+    }
+
     pub fn leases(&self) -> usize {
-        self.in_flight.as_ref().map_or(0, |f| 1 + f.parallel.len())
+        self.in_flight().map_or(0, |f| 1 + f.parallel.len())
+    }
+
+    pub(crate) fn suspend_until(&mut self, due: Timestamp) {
+        // Parallel dispatch already advanced the periodic cursor. Finishing
+        // or recovering a lease must leave other windows' deadlines alone.
+        if !self.cadence.parallel() {
+            self.round = MonitorRound::Suspended;
+            self.next_due = Some(due);
+        }
     }
 
     /// True when the monitor currently holds a non-rebuildable checkpoint.
@@ -668,11 +704,10 @@ impl Monitor {
         self.checkpoint.as_ref().is_some_and(|cp| !cp.rebuildable)
     }
 
-    /// True when `UpdateMode::ApplyWhenIdle` must refuse `spec` because an
-    /// attempt is active or protected progress would be discarded or disrupted
-    /// mid-round.
+    /// True when `UpdateMode::ApplyWhenIdle` must refuse `spec` because a
+    /// round is unfinished or protected progress would be discarded.
     pub fn blocks_idle_update(&self, spec: &MonitorSpec) -> bool {
-        if self.in_flight.is_some() {
+        if !matches!(self.round, MonitorRound::Idle) {
             return true;
         }
         if !self.has_protected_checkpoint() {

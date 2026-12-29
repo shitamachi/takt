@@ -125,7 +125,8 @@ impl SeedBuilder {
         }
         valid(
             monitor.revision.0 >= 1
-                && monitor.in_flight.is_none()
+                && monitor.in_flight().is_none()
+                && (!monitor.cadence.parallel() || monitor.checkpoint.is_none())
                 && usize::from(monitor.kind.0) < self.state.kinds.len()
                 && usize::from(monitor.initial_class.0) < self.state.classes.len()
                 && usize::from(monitor.current_class.0) < self.state.classes.len()
@@ -138,6 +139,17 @@ impl SeedBuilder {
                     .is_none_or(|cp| cp.data.len() <= 4096)
                 && (monitor.status == MonitorStatus::Enabled || monitor.next_due.is_none()),
         )?;
+        if matches!(monitor.round, MonitorRound::Suspended) {
+            valid(
+                !monitor.cadence.parallel()
+                    && monitor.last_attempt.0 != 0
+                    && match monitor.status {
+                        MonitorStatus::Enabled => monitor.next_due.is_some(),
+                        MonitorStatus::Paused => true,
+                        MonitorStatus::Deleted => false,
+                    },
+            )?;
+        }
         match monitor.cadence {
             Cadence::FixedInterval { missed, .. } => {
                 valid(!matches!(missed, MissedPolicy::CatchUp(n) if n.get() > 1024))?;
@@ -174,6 +186,7 @@ impl SeedBuilder {
         }
         valid(
             accepted_term >= 1
+                && job.accepted_at_index >= 1
                 && (1..=128).contains(&job.key.namespace.len())
                 && (1..=128).contains(&job.key.idempotency_key.len())
                 && usize::from(job.work.kind.0) < self.state.kinds.len()
@@ -230,6 +243,7 @@ impl SeedBuilder {
         }
         valid(
             accepted_term >= 1
+                && receipt.accepted_at_index >= 1
                 && (1..=128).contains(&receipt.key.namespace.len())
                 && (1..=128).contains(&receipt.key.idempotency_key.len())
                 && receipt.subject.len() <= 128
@@ -242,9 +256,26 @@ impl SeedBuilder {
             valid(reason.len() <= 256)?;
         }
         if let Some(job) = self.state.job(job_id) {
-            valid(job.key == receipt.key)?;
-        } else if self.state.identities.contains_key(&receipt.key) {
-            return Err(CoreError::Conflict);
+            valid(
+                job.key == receipt.key
+                    && job.accepted_at_index == receipt.accepted_at_index
+                    && self.state.accepted_term(job_id) == accepted_term,
+            )?;
+            match (&job.state, &receipt.terminal_summary) {
+                (JobState::Scheduled { .. }, None) => {}
+                (JobState::Terminal { outcome, .. }, Some(summary)) => valid(
+                    outcome == &summary.outcome
+                        && job.failures == summary.failures
+                        && job.last_attempt == summary.last_attempt,
+                )?,
+                _ => return Err(CoreError::Invalid),
+            }
+        } else {
+            // After reclamation this is the only surviving response to a retry.
+            valid(receipt.terminal_summary.is_some())?;
+            if self.state.identities.contains_key(&receipt.key) {
+                return Err(CoreError::Conflict);
+            }
         }
         self.state.apply_change(&Change::AcceptedReceipt(
             job_id,
@@ -262,5 +293,27 @@ impl SeedBuilder {
         self.state.reclaim = ReclaimQueue(ids);
         self.state.publish();
         self.state
+    }
+}
+
+impl ShardState {
+    /// Construct a log-index-zero shard with a deployment-defined symbol prefix.
+    /// The caller must bind the same prefix to the log on every replica.
+    pub fn with_symbols<'a>(
+        shard: ShardId,
+        budget: BudgetConfig,
+        kinds: impl IntoIterator<Item = &'a str>,
+        classes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, CoreError> {
+        let mut builder = SeedBuilder {
+            state: Self::new(shard, budget)?,
+        };
+        for name in kinds {
+            builder.intern_kind(name.into())?;
+        }
+        for name in classes {
+            builder.intern_class(name.into())?;
+        }
+        Ok(builder.finish())
     }
 }

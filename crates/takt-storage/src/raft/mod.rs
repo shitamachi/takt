@@ -65,6 +65,10 @@ pub fn ha_identity(
     budget: &takt_core::BudgetConfig,
 ) -> io::Result<Vec<u8>> {
     if total_shards == 1 {
+        // Match the daemon's voter order even for an offline import from
+        // an unsorted configuration. Keep the existing on-disk encoding.
+        let mut members = members.to_vec();
+        members.sort_unstable_by_key(|m| m.0);
         pack(&(cluster_id, node_id, members, bootstrap_node, budget))
     } else {
         pack(&("multi-v1", cluster_id, node_id, total_shards, shard, budget))

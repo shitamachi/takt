@@ -19,6 +19,8 @@ struct Settings {
     http_addr: Option<SocketAddr>,
     wal_max_bytes: Option<u64>,
     job_capacity: Option<usize>,
+    #[serde(default)]
+    admission: takt_storage::AdmissionPlan,
     dispatch: Option<bool>,
     control_token: Option<String>,
     worker_token: Option<String>,
@@ -128,6 +130,7 @@ async fn run() -> Result<()> {
     }
     let mut cfg = Config::new(s.data_dir.unwrap_or_else(|| ".data".into()));
     cfg.dispatch = s.dispatch.unwrap_or(true);
+    storage.admission = s.admission;
     cfg.storage = storage;
     cfg.pools = s.pools;
     let grpc = TcpListener::bind(grpc)

@@ -3677,6 +3677,7 @@ type GetMonitorsRequest struct {
 	ShardId       uint32                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	Ids           []string               `protobuf:"bytes,2,rep,name=ids,proto3" json:"ids,omitempty"` // 1..=64
 	Consistency   Consistency            `protobuf:"varint,3,opt,name=consistency,proto3,enum=takt.v1.Consistency" json:"consistency,omitempty"`
+	AllowMissing  bool                   `protobuf:"varint,4,opt,name=allow_missing,json=allowMissing,proto3" json:"allow_missing,omitempty"` // Omit absent IDs, preserving order and one shared read position.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3730,6 +3731,13 @@ func (x *GetMonitorsRequest) GetConsistency() Consistency {
 		return x.Consistency
 	}
 	return Consistency_CONSISTENCY_UNSPECIFIED
+}
+
+func (x *GetMonitorsRequest) GetAllowMissing() bool {
+	if x != nil {
+		return x.AllowMissing
+	}
+	return false
 }
 
 type GetMonitorsResponse struct {
@@ -5039,6 +5047,7 @@ type GetAdmissionBudgetsResponse struct {
 	JobRetained      uint64                 `protobuf:"varint,3,opt,name=job_retained,json=jobRetained,proto3" json:"job_retained,omitempty"`
 	ReservedUnfilled uint64                 `protobuf:"varint,4,opt,name=reserved_unfilled,json=reservedUnfilled,proto3" json:"reserved_unfilled,omitempty"`
 	Budgets          []*AdmissionBudgetView `protobuf:"bytes,5,rep,name=budgets,proto3" json:"budgets,omitempty"`
+	Unfinished       *uint64                `protobuf:"varint,6,opt,name=unfinished,proto3,oneof" json:"unfinished,omitempty"` // Active occupancy, excluding retained terminal jobs.
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -5106,6 +5115,13 @@ func (x *GetAdmissionBudgetsResponse) GetBudgets() []*AdmissionBudgetView {
 		return x.Budgets
 	}
 	return nil
+}
+
+func (x *GetAdmissionBudgetsResponse) GetUnfinished() uint64 {
+	if x != nil && x.Unfinished != nil {
+		return *x.Unfinished
+	}
+	return 0
 }
 
 type SetDispatchRequest struct {
@@ -8390,11 +8406,12 @@ const file_takt_v1_takt_proto_rawDesc = "" +
 	"\x11GetMonitorRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
 	"\tshard_key\x18\x02 \x01(\tR\bshardKey\x126\n" +
-	"\vconsistency\x18\x03 \x01(\x0e2\x14.takt.v1.ConsistencyR\vconsistency\"y\n" +
+	"\vconsistency\x18\x03 \x01(\x0e2\x14.takt.v1.ConsistencyR\vconsistency\"\x9e\x01\n" +
 	"\x12GetMonitorsRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x10\n" +
 	"\x03ids\x18\x02 \x03(\tR\x03ids\x126\n" +
-	"\vconsistency\x18\x03 \x01(\x0e2\x14.takt.v1.ConsistencyR\vconsistency\"{\n" +
+	"\vconsistency\x18\x03 \x01(\x0e2\x14.takt.v1.ConsistencyR\vconsistency\x12#\n" +
+	"\rallow_missing\x18\x04 \x01(\bR\fallowMissing\"{\n" +
 	"\x13GetMonitorsResponse\x120\n" +
 	"\bposition\x18\x01 \x01(\v2\x14.takt.v1.LogPositionR\bposition\x122\n" +
 	"\bmonitors\x18\x02 \x03(\v2\x16.takt.v1.MonitorDetailR\bmonitors\"\xfe\x01\n" +
@@ -8510,13 +8527,17 @@ const file_takt_v1_takt_proto_rawDesc = "" +
 	"\x0ereserved_slots\x18\x05 \x01(\x04R\rreservedSlots\x12\x1e\n" +
 	"\n" +
 	"unfinished\x18\x06 \x01(\x04R\n" +
-	"unfinished\"\xfa\x01\n" +
+	"unfinished\"\xae\x02\n" +
 	"\x1bGetAdmissionBudgetsResponse\x120\n" +
 	"\bposition\x18\x01 \x01(\v2\x14.takt.v1.LogPositionR\bposition\x12!\n" +
 	"\fjob_capacity\x18\x02 \x01(\x04R\vjobCapacity\x12!\n" +
 	"\fjob_retained\x18\x03 \x01(\x04R\vjobRetained\x12+\n" +
 	"\x11reserved_unfilled\x18\x04 \x01(\x04R\x10reservedUnfilled\x126\n" +
-	"\abudgets\x18\x05 \x03(\v2\x1c.takt.v1.AdmissionBudgetViewR\abudgets\"I\n" +
+	"\abudgets\x18\x05 \x03(\v2\x1c.takt.v1.AdmissionBudgetViewR\abudgets\x12#\n" +
+	"\n" +
+	"unfinished\x18\x06 \x01(\x04H\x00R\n" +
+	"unfinished\x88\x01\x01B\r\n" +
+	"\v_unfinished\"I\n" +
 	"\x12SetDispatchRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x18\n" +
 	"\aenabled\x18\x02 \x01(\bR\aenabled\"r\n" +
@@ -9275,6 +9296,7 @@ func file_takt_v1_takt_proto_init() {
 	file_takt_v1_takt_proto_msgTypes[53].OneofWrappers = []any{}
 	file_takt_v1_takt_proto_msgTypes[54].OneofWrappers = []any{}
 	file_takt_v1_takt_proto_msgTypes[55].OneofWrappers = []any{}
+	file_takt_v1_takt_proto_msgTypes[61].OneofWrappers = []any{}
 	file_takt_v1_takt_proto_msgTypes[66].OneofWrappers = []any{
 		(*WorkerFrame_Register)(nil),
 		(*WorkerFrame_Heartbeat)(nil),

@@ -15,7 +15,7 @@ pub(crate) struct Advance {
     pub streaks: [u16; 2],
     pub failures: u32,
     pub last_attempt: AttemptId,
-    pub flight: Option<Box<MonitorInFlight>>,
+    pub round: MonitorRound,
     pub checkpoint: Option<Option<Box<Checkpoint>>>,
 }
 
@@ -29,7 +29,7 @@ impl Advance {
             streaks: m.streak_counters,
             failures: m.failures,
             last_attempt: m.last_attempt,
-            flight: m.in_flight.clone(),
+            round: m.round.clone(),
             checkpoint: (old.checkpoint != m.checkpoint).then(|| m.checkpoint.clone()),
         }
     }
@@ -42,7 +42,7 @@ impl Advance {
         m.streak_counters = self.streaks;
         m.failures = self.failures;
         m.last_attempt = self.last_attempt;
-        m.in_flight = self.flight.clone();
+        m.round = self.round.clone();
         if let Some(cp) = &self.checkpoint {
             m.checkpoint = cp.clone();
         }
@@ -299,6 +299,21 @@ impl ShardState {
             catalog: Catalog::default(),
             cut: None,
         })
+    }
+
+    /// All kind bindings in ascending ID order, including currently unused kinds.
+    pub fn kind_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.kind_names.iter().map(String::as_str)
+    }
+
+    /// All class bindings in ascending ID order, starting with the default class.
+    pub fn class_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.class_names.iter().map(String::as_str)
+    }
+
+    /// All execution specifications in ascending ID order.
+    pub fn executions(&self) -> impl ExactSizeIterator<Item = &ExecutionSpec> {
+        self.specs.iter().map(AsRef::as_ref)
     }
 
     pub fn kind_name(&self, id: KindId) -> Option<&str> {

@@ -219,3 +219,8 @@ changes and the quorum lease deadline drive role changes. Metrics text is
 encoded on demand from published counters, so idle replicas do no formatting.
 The last external engine handle initiates cancellation. Explicit shutdown also
 waits for tracked tasks and disk threads, including on partial startup failure.
+The internal listener stays available during leadership transfer and worker
+drain. At final cancellation the node stops accepting peers, signals HTTP/2
+graceful shutdown and awaits the accepted connections. After one second it
+aborts any remaining sockets, including stalled snapshot streams. A peer can
+then reconnect to the same address after an in-process restart.

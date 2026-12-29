@@ -662,14 +662,16 @@ class GetMonitorRequest(_message.Message):
     def __init__(self, id: _Optional[str] = ..., shard_key: _Optional[str] = ..., consistency: _Optional[_Union[Consistency, str]] = ...) -> None: ...
 
 class GetMonitorsRequest(_message.Message):
-    __slots__ = ("shard_id", "ids", "consistency")
+    __slots__ = ("shard_id", "ids", "consistency", "allow_missing")
     SHARD_ID_FIELD_NUMBER: _ClassVar[int]
     IDS_FIELD_NUMBER: _ClassVar[int]
     CONSISTENCY_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_MISSING_FIELD_NUMBER: _ClassVar[int]
     shard_id: int
     ids: _containers.RepeatedScalarFieldContainer[str]
     consistency: Consistency
-    def __init__(self, shard_id: _Optional[int] = ..., ids: _Optional[_Iterable[str]] = ..., consistency: _Optional[_Union[Consistency, str]] = ...) -> None: ...
+    allow_missing: bool
+    def __init__(self, shard_id: _Optional[int] = ..., ids: _Optional[_Iterable[str]] = ..., consistency: _Optional[_Union[Consistency, str]] = ..., allow_missing: _Optional[bool] = ...) -> None: ...
 
 class GetMonitorsResponse(_message.Message):
     __slots__ = ("position", "monitors")
@@ -899,18 +901,20 @@ class AdmissionBudgetView(_message.Message):
     def __init__(self, name: _Optional[str] = ..., kinds: _Optional[_Iterable[str]] = ..., classes: _Optional[_Iterable[str]] = ..., max_unfinished: _Optional[int] = ..., reserved_slots: _Optional[int] = ..., unfinished: _Optional[int] = ...) -> None: ...
 
 class GetAdmissionBudgetsResponse(_message.Message):
-    __slots__ = ("position", "job_capacity", "job_retained", "reserved_unfilled", "budgets")
+    __slots__ = ("position", "job_capacity", "job_retained", "reserved_unfilled", "budgets", "unfinished")
     POSITION_FIELD_NUMBER: _ClassVar[int]
     JOB_CAPACITY_FIELD_NUMBER: _ClassVar[int]
     JOB_RETAINED_FIELD_NUMBER: _ClassVar[int]
     RESERVED_UNFILLED_FIELD_NUMBER: _ClassVar[int]
     BUDGETS_FIELD_NUMBER: _ClassVar[int]
+    UNFINISHED_FIELD_NUMBER: _ClassVar[int]
     position: LogPosition
     job_capacity: int
     job_retained: int
     reserved_unfilled: int
     budgets: _containers.RepeatedCompositeFieldContainer[AdmissionBudgetView]
-    def __init__(self, position: _Optional[_Union[LogPosition, _Mapping]] = ..., job_capacity: _Optional[int] = ..., job_retained: _Optional[int] = ..., reserved_unfilled: _Optional[int] = ..., budgets: _Optional[_Iterable[_Union[AdmissionBudgetView, _Mapping]]] = ...) -> None: ...
+    unfinished: int
+    def __init__(self, position: _Optional[_Union[LogPosition, _Mapping]] = ..., job_capacity: _Optional[int] = ..., job_retained: _Optional[int] = ..., reserved_unfilled: _Optional[int] = ..., budgets: _Optional[_Iterable[_Union[AdmissionBudgetView, _Mapping]]] = ..., unfinished: _Optional[int] = ...) -> None: ...
 
 class SetDispatchRequest(_message.Message):
     __slots__ = ("shard_id", "enabled")

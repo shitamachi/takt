@@ -409,6 +409,7 @@ pub(crate) fn seed_standalone(
     node_id: [u8; 16],
     shard: ShardId,
     state: &mut ShardState,
+    admission: &AdmissionPlan,
 ) -> Result<()> {
     if state.shard() != shard || state.term() == 0 || state.index() == 0 {
         return Err(Invalid);
@@ -437,10 +438,7 @@ pub(crate) fn seed_standalone(
     {
         return Err(Busy);
     }
-    let mut meta = b"TKMT\x01\x00".to_vec();
-    meta.extend(node_id);
-    meta.extend(shard.0.to_le_bytes());
-    meta.extend(crc32c::crc32c(&meta).to_le_bytes());
+    let meta = admission.shard_meta(node_id, shard, state.budget().capacity)?;
     atomic(&disk, &dir, "shard.meta", &meta)?;
 
     let header = state.begin_cut().map_err(|_| Busy)?;

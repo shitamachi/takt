@@ -52,11 +52,26 @@ impl Scratch<'_, '_> {
         let window = spec
             .reset_first_window
             .unwrap_or_else(|| old.map_or(0, |monitor| monitor.next_window));
-        let flight = if mode == UpdateMode::KeepInFlightContinue {
-            old.and_then(|monitor| monitor.in_flight.clone())
-        } else {
-            None
+        let round = match (mode, old) {
+            (UpdateMode::KeepInFlightContinue, Some(monitor)) => {
+                // A continued attempt still owns its original window. Switching
+                // to dispatch-time advancement would give it two cursors.
+                if !matches!(monitor.round, MonitorRound::Idle)
+                    && (spec.reset_first_window.is_some()
+                        || monitor.cadence.parallel() != spec.cadence.parallel())
+                {
+                    return Err(CoreError::NotReady);
+                }
+                monitor.round.clone()
+            }
+            _ => MonitorRound::Idle,
         };
+        if spec.cadence.parallel()
+            && spec.reset_first_window.is_none()
+            && old.is_some_and(|m| m.checkpoint.is_some())
+        {
+            return Err(CoreError::Invalid);
+        }
         let continued = old.filter(|monitor| {
             spec.reset_first_window.is_none()
                 && std::mem::discriminant(&monitor.cadence) == std::mem::discriminant(&spec.cadence)
@@ -75,11 +90,13 @@ impl Scratch<'_, '_> {
             }
             Cadence::CompletionDriven { .. } => (),
         }
-        let next_due = if !spec.enabled || (flight.is_some() && !spec.cadence.parallel()) {
+        let next_due = if !spec.enabled || (round.flight().is_some() && !spec.cadence.parallel()) {
             None
         } else if let Some(monitor) = continued {
             if (monitor.status == MonitorStatus::Paused
-                || (monitor.in_flight.is_some() && flight.is_none() && monitor.next_due.is_none()))
+                || (monitor.in_flight().is_some()
+                    && round.flight().is_none()
+                    && monitor.next_due.is_none()))
                 && monitor.condition != PARKED
             {
                 Some(spec.initial_due)
@@ -125,7 +142,7 @@ impl Scratch<'_, '_> {
             checkpoint: old
                 .filter(|_| spec.reset_first_window.is_none())
                 .and_then(|monitor| monitor.checkpoint.clone()),
-            in_flight: flight,
+            round,
             last_attempt: old.map_or(AttemptId(0), |monitor| monitor.last_attempt),
         };
         self.put_monitor(monitor, true)?;
@@ -140,7 +157,9 @@ impl Scratch<'_, '_> {
     ) -> Result<(), CoreError> {
         let mut monitor = self.tx.monitor(id).ok_or(CoreError::Missing)?.clone();
         let now = self.tx.batch.now;
-        let flight = monitor.in_flight.as_mut().ok_or(CoreError::StaleLease)?;
+        let MonitorRound::InFlight(flight) = &mut monitor.round else {
+            return Err(CoreError::StaleLease);
+        };
         if let Some(t) = token {
             if flight.started_token == t {
                 if let Some(l) = flight.parallel.pop() {
@@ -148,7 +167,7 @@ impl Scratch<'_, '_> {
                     flight.started_token = l.token;
                     flight.started_at = l.started_at;
                 } else {
-                    monitor.in_flight = None;
+                    monitor.round = MonitorRound::Idle;
                 }
             } else if let Some(i) = flight.parallel.iter().position(|l| l.token == t) {
                 flight.parallel.swap_remove(i);
@@ -164,12 +183,9 @@ impl Scratch<'_, '_> {
             {
                 return Err(CoreError::StaleLease);
             }
-            monitor.in_flight = None;
+            monitor.round = MonitorRound::Idle;
         }
         let spec = self.tx.spec(monitor.exec_spec)?;
-        // Parallel dispatch already advanced the periodic cursor. A result
-        // for one window has no authority to move another window's deadline.
-        let parallel_window = token.is_some() && monitor.cadence.parallel();
         let previous = monitor.failures;
         monitor.failures = 0;
         let mut emit = None;
@@ -224,28 +240,25 @@ impl Scratch<'_, '_> {
             }
             Outcome::Deferred(t) => {
                 monitor.failures = previous;
-                if !parallel_window {
-                    monitor.next_due = Some(t);
-                }
+                monitor.suspend_until(t);
             }
             Outcome::Retryable { until, .. } => {
                 monitor.failures = previous.saturating_add(1);
-                if !parallel_window {
-                    monitor.next_due = (monitor.failures < spec.max_failures)
-                        .then(|| until.unwrap_or_else(|| spec.retry_at(now, monitor.failures)));
+                if monitor.failures < spec.max_failures {
+                    monitor.suspend_until(
+                        until.unwrap_or_else(|| spec.retry_at(now, monitor.failures)),
+                    );
                 }
             }
             Outcome::PermanentFailure { .. } => {
                 monitor.failures = previous.saturating_add(1);
-                if !parallel_window {
-                    monitor.next_due = None;
-                }
             }
             Outcome::Yield {
                 until,
                 checkpoint,
                 class,
             } => {
+                valid(!monitor.cadence.parallel())?;
                 monitor.failures = previous;
                 if let Some(c) = class {
                     self.tx.class(c)?;
@@ -255,9 +268,7 @@ impl Scratch<'_, '_> {
                     monitor.checkpoint.as_deref(),
                     checkpoint,
                 )?));
-                if !parallel_window {
-                    monitor.next_due = Some(until);
-                }
+                monitor.suspend_until(until);
             }
             Outcome::CompletionNext {
                 next_due,
@@ -296,7 +307,8 @@ impl Scratch<'_, '_> {
             } => {
                 self.admission = true;
                 valid(
-                    children.len() <= 64
+                    !monitor.cadence.parallel()
+                        && children.len() <= 64
                         && ack_failures.len() <= 64
                         && children.iter().map(|j| j.work.payload.len()).sum::<usize>() <= 131072,
                 )?;
@@ -304,13 +316,12 @@ impl Scratch<'_, '_> {
                     monitor.checkpoint.as_deref(),
                     checkpoint,
                 )?));
-                monitor.next_due = Some(next_due);
-                monitor.next_window = monitor.next_window.saturating_add(1);
+                monitor.suspend_until(next_due);
                 emit = Some((children, ack_failures));
             }
         }
         if monitor.status != MonitorStatus::Enabled
-            || (monitor.in_flight.is_some() && !monitor.cadence.parallel())
+            || (monitor.in_flight().is_some() && !monitor.cadence.parallel())
         {
             monitor.next_due = None;
         }

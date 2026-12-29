@@ -87,6 +87,48 @@ struct Volume<D: WalIo> {
     _lock: D::File,
 }
 
+impl<D: WalIo> Volume<D> {
+    fn open(d: &D, root: &Path, identity: &[u8], shard: ShardId) -> io::Result<(Self, [u8; 32])> {
+        d.create_dir(root)?;
+        let name = if shard.0 == 1 {
+            "node.lock".to_owned()
+        } else {
+            format!("node-{}.lock", shard.0)
+        };
+        let mut lock = d.open_or_create(&root.join(name))?;
+        lock.try_lock().map_err(disk)?;
+        let token = encode(&("takt-ha-v1", identity))?;
+        // A compiled budget may exceed 64 KiB. Bound the read by the local
+        // expected encoding, never by an untrusted length from the volume.
+        if lock.is_empty()? {
+            lock.write_vectored_all(&[IoSlice::new(&token)])?;
+            lock.sync_data()?;
+            d.sync_dir(root)?;
+        } else if read_file(&lock, token.len() as u64).map_err(disk)? != token {
+            return Err(bad());
+        }
+        let dir = super::directory(root, shard);
+        for path in [
+            root.join("shards"),
+            dir.clone(),
+            dir.join("wal"),
+            dir.join("snapshots"),
+        ] {
+            d.create_dir(&path)?;
+        }
+        use sha2::Digest;
+        let identity: [u8; 32] = sha2::Sha256::digest(&token).into();
+        Ok((
+            Self {
+                shard,
+                dir,
+                _lock: lock,
+            },
+            identity,
+        ))
+    }
+}
+
 struct Journal<D: WalIo> {
     volume: Arc<Volume<D>>,
     commits: Option<CommitLog>,
@@ -112,36 +154,11 @@ impl<D: WalIo> Journal<D> {
         if !(512..=1 << 30).contains(&limit) {
             return Err(bad());
         }
-        d.create_dir(root)?;
-        let name = if shard.0 == 1 {
-            "node.lock".to_owned()
-        } else {
-            format!("node-{}.lock", shard.0)
-        };
-        let mut lock = d.open_or_create(&root.join(name))?;
-        lock.try_lock().map_err(disk)?;
-        let token = encode(&("takt-ha-v1", identity))?;
-        if lock.is_empty()? {
-            lock.write_vectored_all(&[IoSlice::new(&token)])?;
-            lock.sync_data()?;
-            d.sync_dir(root)?;
-        } else if read_file(&lock, 65536).map_err(disk)? != token {
-            return Err(bad());
-        }
-        let dir = super::directory(root, shard);
-        for path in [
-            root.join("shards"),
-            dir.clone(),
-            dir.join("wal"),
-            dir.join("snapshots"),
-        ] {
-            d.create_dir(&path)?;
-        }
-        use sha2::Digest;
-        let identity: [u8; 32] = sha2::Sha256::digest(&token).into();
-        if d.list_dir(&dir)?.iter().any(|s| s == "shard.meta.pending") {
+        let (volume, identity) = Volume::open(&d, root, identity, shard)?;
+        let dir = volume.dir.as_path();
+        if d.list_dir(dir)?.iter().any(|s| s == "shard.meta.pending") {
             d.remove(&dir.join("shard.meta.pending"))?;
-            d.sync_dir(&dir)?;
+            d.sync_dir(dir)?;
         }
         let mut hard = match d.open(&dir.join("shard.meta")) {
             Ok(f) => checked(&read_file(&f, 65536).map_err(disk)?)?,
@@ -154,7 +171,7 @@ impl<D: WalIo> Journal<D> {
                     identity,
                     ..Default::default()
                 };
-                atomic(&d, &dir, "shard.meta", &encode(&state)?).map_err(disk)?;
+                atomic(&d, dir, "shard.meta", &encode(&state)?).map_err(disk)?;
                 state
             }
             Err(e) => return Err(e),
@@ -167,11 +184,7 @@ impl<D: WalIo> Journal<D> {
         }
         let mut j = Self {
             commits,
-            volume: Arc::new(Volume {
-                shard,
-                dir,
-                _lock: lock,
-            }),
+            volume: Arc::new(volume),
             used: 0,
             observer: None,
             disk: d,
@@ -696,50 +709,24 @@ pub(crate) fn seed_raft_log(
     bootstrap_node: u64,
 ) -> io::Result<()> {
     let d = crate::LocalDisk;
-    d.create_dir(root)?;
-    let name = if shard.0 == 1 {
-        "node.lock".to_owned()
-    } else {
-        format!("node-{}.lock", shard.0)
-    };
-    let mut lock = d.open_or_create(&root.join(name))?;
-    WalFile::try_lock(&mut lock).map_err(disk)?;
-    let token = encode(&("takt-ha-v1", identity))?;
-    if lock.is_empty()? {
-        lock.write_vectored_all(&[IoSlice::new(&token)])?;
-        lock.sync_data()?;
-        d.sync_dir(root)?;
-    } else if read_file(&lock, 65536).map_err(disk)? != token {
-        return Err(bad());
-    }
-    let dir = super::directory(root, shard);
-    let wal_dir = dir.join("wal");
-    let snap_dir = dir.join("snapshots");
-    for path in [
-        root.join("shards"),
-        dir.clone(),
-        wal_dir.clone(),
-        snap_dir.clone(),
-    ] {
-        d.create_dir(&path)?;
-    }
+    let (volume, identity) = Volume::open(&d, root, identity, shard)?;
+    let dir = volume.dir.as_path();
     if d.open(&dir.join("shard.meta")).is_ok()
-        || !d.list_dir(&wal_dir)?.is_empty()
-        || !d.list_dir(&snap_dir)?.is_empty()
+        || !d.list_dir(&dir.join("wal"))?.is_empty()
+        || !d.list_dir(&dir.join("snapshots"))?.is_empty()
     {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "target shard already initialized",
         ));
     }
-    use sha2::Digest;
     let state = HardState {
-        identity: sha2::Sha256::digest(&token).into(),
+        identity,
         vote: Some(Vote::new_committed(log_id.leader_id.term, bootstrap_node)),
         committed: Some(log_id),
         purged: Some(log_id),
     };
-    atomic(&d, &dir, "shard.meta", &encode(&state)?).map_err(disk)?;
+    atomic(&d, dir, "shard.meta", &encode(&state)?).map_err(disk)?;
     Ok(())
 }
 
@@ -762,6 +749,33 @@ mod tests {
     fn open(d: SimDisk) -> io::Result<Journal<SimDisk>> {
         Journal::open(d, Path::new("replica"), b"test", 512, ShardId(1), None)
     }
+
+    #[test]
+    fn large_volume_identity_survives_import_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let shard = ShardId(1);
+        let id = entry(1, 1).log_id;
+        let mut identity = vec![7; (64 << 10) + 1];
+        let open = |identity: &[u8]| {
+            Journal::open(crate::LocalDisk, root.path(), identity, 512, shard, None)
+        };
+        seed_raft_log(root.path(), &identity, shard, id, 1).unwrap();
+        for _ in 0..2 {
+            let journal = open(&identity).unwrap();
+            assert_eq!(journal.hard.committed, Some(id));
+        }
+        assert_eq!(
+            seed_raft_log(root.path(), &identity, shard, id, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        *identity.last_mut().unwrap() = 8;
+        assert!(open(&identity).is_err());
+        identity.truncate(8);
+        assert!(open(&identity).is_err());
+    }
+
     #[test]
     fn durable_vote_segment_rotation_conflict_and_install_gap() {
         let d = SimDisk::default();

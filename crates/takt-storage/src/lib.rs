@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod admission;
+pub use admission::{AdmissionPlan, AdmissionRule};
 mod io;
 mod sim;
 mod snapshot;
@@ -63,6 +65,7 @@ pub struct Config {
     pub max_wal_bytes: u64,
     pub snapshot_threshold_bytes: u64,
     pub budget: BudgetConfig,
+    pub admission: AdmissionPlan,
     pub queue_depth: usize,
 }
 impl Config {
@@ -87,6 +90,7 @@ impl Default for Config {
             max_wal_bytes: 1 << 30,
             snapshot_threshold_bytes: 256 << 20,
             budget: BudgetConfig::default(),
+            admission: AdmissionPlan::default(),
             queue_depth: 1024,
         }
     }
@@ -123,8 +127,9 @@ impl<D: WalIo> Storage<D> {
         root: &Path,
         node_id: [u8; 16],
         shard: ShardId,
-        config: Config,
+        mut config: Config,
     ) -> Result<(Self, ShardState)> {
+        config.budget = config.admission.compile(config.budget)?;
         if config.max_wal_bytes < 8 * 64
             || config.segment_bytes < 64
             || config.queue_depth == 0
@@ -147,13 +152,12 @@ impl<D: WalIo> Storage<D> {
         for p in [&shards, &dir, &dir.join("wal"), &dir.join("snapshots")] {
             disk.create_dir(p)?;
         }
-        let mut meta = b"TKMT\x01\x00".to_vec();
-        meta.extend(node_id);
-        meta.extend(shard.0.to_le_bytes());
-        meta.extend(crc32c::crc32c(&meta).to_le_bytes());
+        let meta = config
+            .admission
+            .shard_meta(node_id, shard, config.budget.capacity)?;
         match disk.open(&dir.join("shard.meta")) {
             Ok(f) => {
-                if io::read_file(&f, 64)? != meta {
+                if io::read_file(&f, 128)? != meta {
                     return Err(StorageError::Identity);
                 }
             }
@@ -191,7 +195,10 @@ impl<D: WalIo> Storage<D> {
             written: AtomicU64::new(0),
             unsnapped: AtomicU64::new(0),
         });
-        let mut state = snapshot::recover(&shared)?;
+        let mut state = shared
+            .config
+            .admission
+            .prepare(snapshot::recover(&shared)?)?;
         shared.cut.store(state.index(), Ordering::Release);
         let writer = wal::start(shared.clone(), &mut state)?;
         Ok((

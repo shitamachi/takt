@@ -43,7 +43,7 @@ fn cached_ticks_do_not_allocate_and_still_publish_changes() {
         s.apply_batch(&tx.into_delta_batch());
     }
     let p = Probes::new(&Governor::default(), false);
-    let mut gauges = ActorGauges::new(&p, &s);
+    let mut gauges = ActorGauges::new(&p, &[]);
     let hub = WorkerSessionHub::default();
     gauges.tick(&p, &s, &hub);
     s.advance_clock(Timestamp(1005));

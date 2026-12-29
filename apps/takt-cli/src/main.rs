@@ -9,7 +9,8 @@ use takt_proto::v1::{
 };
 use takt_sdk::RemoteClient;
 use takt_storage::import::{
-    ImportReport, ImportTarget, RaftMember, SeedDocument, import_seed, verify_snapshot,
+    ImportReport, ImportTarget, RaftMember, SeedDocument, import_seed_with_admission,
+    verify_snapshot,
 };
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
@@ -186,6 +187,8 @@ enum NodeCommand {
 struct DaemonFile {
     data_dir: Option<PathBuf>,
     job_capacity: Option<usize>,
+    #[serde(default)]
+    admission: takt_storage::AdmissionPlan,
     cluster: Option<ClusterFile>,
 }
 
@@ -265,12 +268,13 @@ fn run_offline_import(
             budget,
         }
     };
-    let report = import_seed(seed, target).map_err(|e| match e {
-        takt_storage::StorageError::Busy => "target shard directory is not empty",
-        takt_storage::StorageError::Identity => "target directory identity mismatch",
-        takt_storage::StorageError::Corrupted => "snapshot verification failed",
-        _ => "snapshot import failed",
-    })?;
+    let report =
+        import_seed_with_admission(seed, target, &daemon.admission).map_err(|e| match e {
+            takt_storage::StorageError::Busy => "target shard directory is not empty",
+            takt_storage::StorageError::Identity => "target directory identity mismatch",
+            takt_storage::StorageError::Corrupted => "snapshot verification failed",
+            _ => "snapshot import failed",
+        })?;
     show_report("imported", &report);
     Ok(())
 }

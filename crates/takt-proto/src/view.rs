@@ -136,7 +136,7 @@ pub fn monitor(s: &ShardState, m: &c::Monitor) -> Result<MonitorSummary> {
         condition: m.condition.into(),
         streak_0: a.into(),
         streak_1: b.into(),
-        in_flight: m.in_flight.is_some(),
+        in_flight: m.in_flight().is_some(),
         last_attempt: m.last_attempt.0,
     })
 }

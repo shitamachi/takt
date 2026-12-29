@@ -666,6 +666,46 @@ async fn drop_and_partial_startup_release_listener_and_all_volume_locks() {
 }
 
 #[tokio::test]
+async fn shutdown_closes_a_stalled_internal_snapshot_stream() {
+    use takt_proto::v1::{RaftEnvelope, raft_internal_service_client::RaftInternalServiceClient};
+    use tokio_util::sync::CancellationToken;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut ha = configs().remove(0);
+    ha.members.truncate(1);
+    let address = format!("http://{}", ha.listen.unwrap());
+    let engine = Engine::open_ha(Config::new(root.path()), ha, None)
+        .await
+        .unwrap();
+    let mut client = RaftInternalServiceClient::connect(address).await.unwrap();
+
+    // Leave the request open before its first frame. A second call on the
+    // same HTTP/2 channel confirms the transport is processing RPCs.
+    let started = CancellationToken::new();
+    let polled = started.clone();
+    let mut stream = client.clone();
+    let stalled = tokio::spawn(async move {
+        stream
+            .install_snapshot(futures_util::stream::poll_fn(move |_| {
+                polled.cancel();
+                std::task::Poll::<Option<RaftEnvelope>>::Pending
+            }))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started.cancelled())
+        .await
+        .unwrap();
+    let response = client.vote(RaftEnvelope::default()).await.unwrap_err();
+    assert_eq!(response.code(), tonic::Code::InvalidArgument);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        engine.shutdown().await.unwrap();
+        assert!(stalled.await.unwrap().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn node_drain_ends_an_idle_topology_watch_before_shutdown() {
     use takt_proto::v1::{WatchTopologyRequest, cluster_service_client::ClusterServiceClient};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -705,14 +745,14 @@ async fn node_drain_ends_an_idle_topology_watch_before_shutdown() {
     engine.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
-    use takt_core::{BudgetConfig, JobId, MonitorId, Uuid};
-    use takt_storage::import::{ImportTarget, RaftMember, SeedDocument, import_seed, state_digest};
+fn imported_seed(
+    monitor_id: Uuid,
+    job_id: Uuid,
+    reclaimed_id: Uuid,
+) -> takt_storage::import::SeedDocument {
+    use takt_storage::import::SeedDocument;
 
-    let monitor_id = Uuid::from_u128(501);
-    let job_id = Uuid::from_u128(502);
-    let seed: SeedDocument = serde_json::from_value(serde_json::json!({
+    let mut seed: SeedDocument = serde_json::from_value(serde_json::json!({
         "schema_version": 1,
         "shard_id": 1,
         "now_ms": 1_700_000_000_000u64,
@@ -769,10 +809,10 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
             "id": job_id.to_string(),
             "namespace": "cutover",
             "idempotency_key": "j1",
-            "kind": "fetch",
-            "class": "",
+            "kind": "alpha",
+            "class": "first",
             "execution": {
-                "timeout_ms": 5000,
+                "timeout_ms": 4000,
                 "retry_delay_ms": 100,
                 "retry_backoff": { "kind": "fixed" },
                 "max_failures": 2,
@@ -792,13 +832,97 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
             "accepted_at_index": 1,
             "accepted_term": 1
         }],
-        "receipts": []
+        "receipts": [{
+            "job_id": reclaimed_id.to_string(),
+            "namespace": "cutover",
+            "idempotency_key": "reclaimed",
+            "fingerprint_hex": "00".repeat(32),
+            "terminal_summary": {
+                "outcome": { "kind": "succeeded" },
+                "last_attempt": 3
+            }
+        }]
     }))
     .unwrap();
 
-    let cfgs = configs();
+    let mut other = seed.jobs[0].clone();
+    other.id = Uuid::from_u128(503).to_string();
+    other.idempotency_key = "j2".into();
+    other.exclusive_key = None;
+    other.kind = "beta".into();
+    other.class = "second".into();
+    other.execution.max_failures = 5;
+    seed.jobs.push(other);
+    seed
+}
+
+async fn assert_reclaimed_receipt(node: &Engine, id: Uuid) {
+    use takt_proto::v1::{self as v, control_service_server::ControlService};
+    use tonic::Request;
+
+    let receipt = node
+        .get_request(Request::new(v::GetRequestInput {
+            job_id: id.to_string(),
+            consistency: v::Consistency::Eventual as i32,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.phase(), v::JobPhase::Succeeded);
+    assert_eq!(receipt.last_attempt, 3);
+    let page = node
+        .list_requests(Request::new(v::ListRequestsInput {
+            shard_id: 1,
+            limit: 10,
+            consistency: v::Consistency::Eventual as i32,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page.requests, [receipt]);
+}
+
+#[tokio::test]
+async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
+    imported_cluster(Default::default()).await;
+}
+
+#[tokio::test]
+async fn named_admission_agrees_across_import_and_replication() {
+    // An unrelated, preallocated dictionary prefix must not mask divergence
+    // between the two reordered jobs in the portable seed.
+    let plan = toml::from_str(
+        r#"
+        [priority]
+        kinds = ["preallocated"]
+        classes = ["urgent"]
+        max_unfinished = 2
+        reserved_slots = 1
+    "#,
+    )
+    .unwrap();
+    imported_cluster(plan).await;
+}
+
+async fn imported_cluster(admission: takt_storage::AdmissionPlan) {
+    use takt_storage::import::{ImportTarget, RaftMember, import_seed_with_admission};
+
+    let monitor_id = Uuid::from_u128(501);
+    let job_id = Uuid::from_u128(502);
+    let reclaimed_id = Uuid::from_u128(505);
+    let seed = imported_seed(monitor_id, job_id, reclaimed_id);
+    let mut cfgs = configs();
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    for (dir, ha) in dirs.iter().zip(&cfgs) {
+    let mut digests = Vec::new();
+    for (dir, ha) in dirs.iter().zip(&mut cfgs) {
+        // The offline loader and daemon see the same unsorted config.
+        ha.members.reverse();
+        let mut input = seed.clone();
+        if ha.node_id == 3 {
+            input.jobs.reverse();
+        }
         let members = ha
             .members
             .iter()
@@ -808,8 +932,8 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
                 raft_addr: m.raft_addr.clone(),
             })
             .collect();
-        import_seed(
-            seed.clone(),
+        let report = import_seed_with_admission(
+            input,
             ImportTarget::Raft {
                 root: dir.path().to_path_buf(),
                 total_shards: 1,
@@ -819,24 +943,40 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
                 members,
                 budget: BudgetConfig::default(),
             },
+            &admission,
         )
         .unwrap();
+        digests.push(report.sha256);
     }
+    assert_eq!(digests[0], digests[1]);
+    assert_eq!(digests[1], digests[2]);
 
-    let mut nodes = Vec::new();
-    for (dir, ha) in dirs.iter().zip(cfgs) {
-        let mut cfg = Config::new(dir.path());
+    let boot = |i: usize| {
+        let mut cfg = Config::new(dirs[i].path());
         cfg.dispatch = false;
-        nodes.push(Engine::open_ha(cfg, ha, None).await.unwrap());
+        cfg.storage.admission = admission.clone();
+        Engine::open_ha(cfg, cfgs[i].clone(), None)
+    };
+    let mut nodes = Vec::new();
+    for i in 0..cfgs.len() {
+        nodes.push(boot(i).await.unwrap());
     }
-    wait(|| nodes.iter().any(|n| n.cluster.as_ref().unwrap().serving())).await;
-    let leader = nodes
-        .iter()
-        .find(|n| n.cluster.as_ref().unwrap().serving())
-        .unwrap();
+    let original = wait_for_leader(&nodes, None).await;
+    if !admission.0.is_empty() {
+        for node in &nodes {
+            node.call(|actor| {
+                assert_eq!(actor.budget_names, ["priority"]);
+                assert_eq!(actor.port.state.kind("preallocated"), Some(KindId(0)));
+                assert_eq!(actor.port.state.class("urgent"), Some(ClassId(1)));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+    let leader = &nodes[original];
 
-    // Commit one live write on top of the imported snapshot to prove full Raft progression.
-    let receipt = leader
+    leader
         .mutate(move |actor| {
             Box::pin(async move {
                 actor
@@ -847,7 +987,95 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
         })
         .await
         .unwrap();
-    let target = receipt.position.unwrap().log_index;
+    let first = submit_import_probe(leader, 504).await;
+    assert_imported_replicas(
+        &nodes,
+        monitor_id,
+        reclaimed_id,
+        std::slice::from_ref(&first),
+    )
+    .await;
+
+    // Reopen the old leader from its imported snapshot and replicated tail.
+    // A write by the new leader must still resolve the very same numeric IDs.
+    leader.transfer_before_drain().await;
+    let next = wait_for_leader(&nodes, Some(original)).await;
+    leader.shutdown().await.unwrap();
+    nodes[original] = boot(original).await.unwrap();
+    let second = submit_import_probe(&nodes[next], 506).await;
+    assert!(second.1.term > first.1.term);
+    assert!(second.1.log_index > first.1.log_index);
+    assert_imported_replicas(&nodes, monitor_id, reclaimed_id, &[first, second]).await;
+
+    for result in futures_util::future::join_all(nodes.iter().map(Engine::shutdown)).await {
+        result.unwrap();
+    }
+}
+
+async fn wait_for_leader(nodes: &[Engine], exclude: Option<usize>) -> usize {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some((index, _)) = nodes
+                .iter()
+                .enumerate()
+                .find(|(i, node)| Some(*i) != exclude && node.cluster.as_ref().unwrap().serving())
+            {
+                return index;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+// Reusing all three interned IDs omits the corresponding names and
+// execution spec from the replicated delta.
+async fn submit_import_probe(leader: &Engine, key: u128) -> (String, takt_proto::v1::LogPosition) {
+    use takt_proto::v1::{self as v, control_service_server::ControlService};
+    use tonic::Request;
+
+    let id = Uuid::from_u128(key).to_string();
+    let receipt = leader
+        .submit_job(Request::new(v::SubmitJobRequest {
+            spec: Some(v::JobSpec {
+                id: id.clone(),
+                namespace: "cutover".into(),
+                idempotency_key: format!("j{key}"),
+                work: Some(v::WorkPayload {
+                    kind: "alpha".into(),
+                    ..Default::default()
+                }),
+                admission_class: "first".into(),
+                execution: Some(v::ExecutionSpec {
+                    timeout_ms: 4000,
+                    retry_delay_ms: 100,
+                    max_failures: 2,
+                    backoff: Some(v::execution_spec::Backoff::Fixed(v::FixedBackoff {})),
+                    ..Default::default()
+                }),
+                retention_hold: v::RetentionHold::Reclaimable as i32,
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!receipt.duplicate);
+    (id, receipt.position.unwrap())
+}
+
+async fn assert_imported_replicas(
+    nodes: &[Engine],
+    monitor_id: Uuid,
+    reclaimed_id: Uuid,
+    jobs: &[(String, takt_proto::v1::LogPosition)],
+) {
+    use takt_proto::v1::{self as v, control_service_server::ControlService};
+    use takt_storage::import::state_digest;
+    use tonic::Request;
+
+    let target = jobs.last().unwrap().1.log_index;
     wait(|| {
         nodes.iter().all(|n| {
             n.cluster
@@ -863,7 +1091,25 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
     .await;
 
     let mut digests = Vec::new();
-    for node in &nodes {
+    for node in nodes {
+        for (id, position) in jobs {
+            let summary = node
+                .get_job(Request::new(v::GetJobRequest {
+                    id: id.clone(),
+                    consistency: v::Consistency::Eventual as i32,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .summary
+                .unwrap();
+            assert_eq!(summary.kind, "alpha");
+            assert_eq!(summary.admission_class, "first");
+            assert_eq!(summary.max_failures, 2);
+            assert_eq!(summary.accepted_at.as_ref(), Some(position));
+        }
+        assert_reclaimed_receipt(node, reclaimed_id).await;
         let digest = node
             .call(move |actor| {
                 let s = &actor.port.state;
@@ -880,8 +1126,4 @@ async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
     }
     assert_eq!(digests[0], digests[1]);
     assert_eq!(digests[1], digests[2]);
-
-    for result in futures_util::future::join_all(nodes.iter().map(Engine::shutdown)).await {
-        result.unwrap();
-    }
 }

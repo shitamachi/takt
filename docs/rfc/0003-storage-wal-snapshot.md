@@ -285,3 +285,43 @@ The WAL owner may coalesce consecutive append requests up to a bounded batch.
 A read, vote, truncation, purge or commit marker is a FIFO barrier. Returning
 from append means queued. Only IOFlushed after sync acknowledges durability.
 Failure fences the writer and fails outstanding callbacks.
+
+### Portable import and replica compatibility
+
+A v1 seed represents keyed collections. First reserve the symbol prefix of
+the configured admission plan. Then, before allocating any further IDs,
+visit policies by name, rules by (outcome tag, variant), quota pools by name,
+Monitors and Jobs by canonical UUID, and receipts by Job UUID. Order each
+execution specification's distinct demands by resource name. Duplicate keys
+remain invalid. A replicated delta can reuse a kind, class, policy or execution
+specification by numeric ID alone. Replicas must agree on all these bindings
+before serving. The single-shard Raft storage identity orders voters by node ID,
+as at daemon startup.
+
+Imported reclaimable Jobs must precede live completions in the FIFO even
+after a snapshot rebuild. If source reclamation positions are tied or exceed
+the import index, rank them at the import index by source position, breaking
+ties by Job UUID. Preserve already compatible positions. This translation
+leaves the accepted positions in Job and request history unchanged.
+
+The offline import and verification digest uses the `takt-state-v2` domain.
+It covers the ordered intern tables (including unused entries), raw references,
+admission budget and replicated state. Runtime queues and the local clock are
+excluded. Snapshot and WAL encodings are unchanged. Recompute every member's
+digest with the same tool version before comparing existing images. If they
+disagree, do not start the cluster from those images. Reimport the same seed
+into fresh directories for all members.
+
+A retained request receipt without a Job must carry a terminal summary so
+the original request can still be resolved. Attached receipts must agree
+with the Job's request key, accepted term and index. Only terminal Jobs have
+summaries, and their outcome, failure count and last attempt must match.
+Reject invalid seeds before writing any shard files.
+
+Portable monitor rows may include `"round":"suspended"` for an unfinished
+serial attempt with no live lease. A suspended round requires a positive
+last attempt and, while enabled, a continuation deadline. Deleted or
+parallel monitors cannot carry suspended rounds. A parallel monitor has
+no shared checkpoint. Missing `round` defaults to `idle` for legacy seeds.
+A converter must explicitly identify unfinished work because neither a
+checkpoint nor a deadline alone identifies a suspended round.

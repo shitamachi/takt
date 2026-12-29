@@ -29,7 +29,7 @@ impl Scratch<'_, '_> {
                 }
                 let token = self.tx.token(monitor.last_attempt)?;
                 let parallel = monitor.cadence.parallel();
-                if let Some(flight) = &mut monitor.in_flight {
+                if let MonitorRound::InFlight(flight) = &mut monitor.round {
                     if !parallel {
                         return Err(CoreError::NotReady);
                     }
@@ -38,7 +38,7 @@ impl Scratch<'_, '_> {
                         started_at: now,
                     });
                 } else {
-                    monitor.in_flight = Some(Box::new(MonitorInFlight {
+                    monitor.round = MonitorRound::InFlight(Box::new(MonitorInFlight {
                         attempt: token.attempt,
                         started_token: token,
                         started_at: now,

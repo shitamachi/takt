@@ -174,6 +174,7 @@ pub struct Internal {
     pub(super) dir: Arc<Directory>,
     pub governor: takt_governor::Governor,
     pub cid: String,
+    pub raft_id: String,
 }
 
 pub struct Replica {
@@ -233,10 +234,10 @@ impl RaftInternalService for Internal {
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
         let v = group
             .raft
-            .vote(decode(&self.cid, shard, r.get_ref())?)
+            .vote(decode(&self.raft_id, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, shard, &v)?))
+        Ok(Response::new(encode(&self.raft_id, shard, &v)?))
     }
 
     async fn pre_vote(&self, r: Request<Frame>) -> Reply {
@@ -244,10 +245,10 @@ impl RaftInternalService for Internal {
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
         let v = group
             .raft
-            .pre_vote(decode(&self.cid, shard, r.get_ref())?)
+            .pre_vote(decode(&self.raft_id, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, shard, &v)?))
+        Ok(Response::new(encode(&self.raft_id, shard, &v)?))
     }
 
     async fn append_entries(&self, r: Request<Frame>) -> Reply {
@@ -255,11 +256,11 @@ impl RaftInternalService for Internal {
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
         let v: WireResult = group
             .raft
-            .append_entries(decode(&self.cid, shard, r.get_ref())?)
+            .append_entries(decode(&self.raft_id, shard, r.get_ref())?)
             .await
             .map_err(failed)?
             .map_err(Into::into);
-        Ok(Response::new(encode(&self.cid, shard, &v)?))
+        Ok(Response::new(encode(&self.raft_id, shard, &v)?))
     }
 
     async fn transfer_leader(&self, r: Request<Frame>) -> Reply {
@@ -267,10 +268,10 @@ impl RaftInternalService for Internal {
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
         let v = group
             .raft
-            .handle_transfer_leader(decode(&self.cid, shard, r.get_ref())?)
+            .handle_transfer_leader(decode(&self.raft_id, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, shard, &v)?))
+        Ok(Response::new(encode(&self.raft_id, shard, &v)?))
     }
 
     async fn install_snapshot(&self, r: Request<tonic::Streaming<Frame>>) -> Reply {
@@ -279,7 +280,7 @@ impl RaftInternalService for Internal {
         let first = stream.message().await?.ok_or_else(invalid)?;
         let shard = first.shard_id;
         let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
-        let (vote, meta, image): (Vote, Meta, ImageMeta) = decode(&self.cid, shard, &first)?;
+        let (vote, meta, image): (Vote, Meta, ImageMeta) = decode(&self.raft_id, shard, &first)?;
         let checks = image.checks;
         if !first.chunk.is_empty() || first.offset != 0 || checks.0 == 0 {
             return Err(invalid());
@@ -298,7 +299,7 @@ impl RaftInternalService for Internal {
         let mut hash = sha2::Sha256::new();
         while let Some(f) = stream.message().await? {
             if f.shard_id != shard
-                || f.cluster_id != self.cid
+                || f.cluster_id != self.raft_id
                 || f.offset != at
                 || f.chunk.is_empty()
                 || f.chunk.len() > 256 << 10
@@ -325,7 +326,7 @@ impl RaftInternalService for Internal {
             .await
             .map_err(failed)?;
         group.installs.fetch_add(1, Ordering::Release);
-        Ok(Response::new(encode(&self.cid, shard, &resp)?))
+        Ok(Response::new(encode(&self.raft_id, shard, &resp)?))
     }
 }
 

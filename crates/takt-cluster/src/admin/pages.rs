@@ -15,7 +15,7 @@ fn label(i: usize) -> String {
     }
     .into()
 }
-fn summary(s: &ShardState) -> Value {
+fn summary(s: &ShardState, names: &[String]) -> Value {
     let m = s.metrics().load();
     let counts: BTreeMap<_, _> = s
         .monitor_distribution()
@@ -50,7 +50,8 @@ fn summary(s: &ShardState) -> Value {
         .groups
         .iter()
         .zip(m.budget_occupancy)
-        .map(|(g, n)| json!({"used":n,"limit":g.max_unfinished,"reserved":g.reserved_slots}))
+        .zip(names)
+        .map(|((g, n),name)| json!({"name":name,"used":n,"limit":g.max_unfinished,"reserved":g.reserved_slots}))
         .collect();
     let quotas: Vec<_> = s
         .quota_windows()
@@ -66,7 +67,7 @@ fn summary(s: &ShardState) -> Value {
 pub(super) async fn stats(State(a): State<Admin>, Path(id): Path<u32>) -> Reply {
     Ok(Json(
         a.group(id)?
-            .call(|actor| Ok(summary(&actor.port.state)))
+            .call(|actor| Ok(summary(&actor.port.state, &actor.budget_names)))
             .await?,
     ))
 }

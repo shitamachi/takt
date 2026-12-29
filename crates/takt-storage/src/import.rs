@@ -1,5 +1,5 @@
 //! Portable offline snapshot import and verification for standalone and Raft shards.
-use crate::{LocalDisk, Result, StorageError, WalIo, raft, snapshot};
+use crate::{AdmissionPlan, LocalDisk, Result, StorageError, WalIo, raft, snapshot};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use openraft::{BasicNode, Membership, StoredMembership};
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,9 @@ use std::{
 use takt_core::{
     AttemptId, BudgetConfig, Bytes, Cadence, Checkpoint, ClassTransition, CounterOp, Definition,
     ExecutionSpec, Job, JobId, JobState, JobSummarySnapshot, MissedPolicy, Monitor, MonitorId,
-    MonitorStatus, NextScheduleAction, OutcomeRule, OverlapPolicy, QuotaWindow, RequestKey,
-    RequestReceipt, ResourceDemand, RetentionHold, RetryBackoff, Revision, SchedulePolicy,
-    SeedBuilder, ShardId, ShardState, TerminalOutcome, Timestamp, Uuid, Work,
+    MonitorRound, MonitorStatus, NextScheduleAction, OutcomeRule, OverlapPolicy, QuotaWindow,
+    RequestKey, RequestReceipt, ResourceDemand, RetentionHold, RetryBackoff, Revision,
+    SchedulePolicy, SeedBuilder, ShardId, ShardState, TerminalOutcome, Timestamp, Uuid, Work,
 };
 
 /// Summary returned after importing or verifying a shard snapshot.
@@ -76,6 +76,43 @@ pub struct SeedDocument {
     pub quotas: Vec<SeedQuota>,
     #[serde(default)]
     pub receipts: Vec<SeedReceipt>,
+}
+
+const IMPORT_INDEX: u64 = 1;
+
+impl SeedDocument {
+    // Deltas reference interned symbols by numeric ID. Allocate them on the
+    // same first encounter even when members received different row orders.
+    fn canonicalize(&mut self) -> Result<()> {
+        self.policies.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        for policy in &mut self.policies {
+            policy
+                .rules
+                .sort_unstable_by_key(|r| (r.outcome_tag, r.variant));
+        }
+        self.quotas.sort_unstable_by(|a, b| a.pool.cmp(&b.pool));
+        self.monitors.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        self.jobs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        self.receipts
+            .sort_unstable_by(|a, b| a.job_id.cmp(&b.job_id));
+
+        // A restored FIFO is sorted by log position. Future writes begin at
+        // IMPORT_INDEX + 1, even if the source had a much longer history.
+        let mut positions: Vec<_> = self
+            .jobs
+            .iter_mut()
+            .filter_map(|job| job.reclaim_order.as_mut())
+            .collect();
+        positions.sort(); // Stable, so equal source positions retain UUID order.
+        if positions.last().is_some_and(|last| last.0 > IMPORT_INDEX)
+            || !positions.is_sorted_by(|a, b| a < b)
+        {
+            for (rank, position) in positions.into_iter().enumerate() {
+                *position = (IMPORT_INDEX, u32::try_from(rank).map_err(|_| invalid())?);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_shard() -> u32 {
@@ -230,9 +267,20 @@ pub enum SeedCadence {
     },
 }
 
+/// Offline sources must drain leases, but may retain pending continuations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedMonitorRound {
+    #[default]
+    Idle,
+    Suspended,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedMonitor {
+    #[serde(default)]
+    pub round: SeedMonitorRound,
     pub id: String,
     #[serde(default)]
     pub shard_key: String,
@@ -403,7 +451,7 @@ fn parse_b64(raw: &str) -> Result<Bytes> {
 
 fn parse_hex32(raw: &str) -> Result<[u8; 32]> {
     let (pairs, rem) = raw.as_bytes().as_chunks::<2>();
-    if pairs.len() != 32 || !rem.is_empty() {
+    if pairs.len() != 32 || !rem.is_empty() || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid());
     }
     let mut out = [0u8; 32];
@@ -434,7 +482,9 @@ fn parse_checkpoint(cp: SeedCheckpoint) -> Result<Checkpoint> {
     })
 }
 
-fn parse_execution(spec: SeedExecutionSpec) -> ExecutionSpec {
+fn parse_execution(mut spec: SeedExecutionSpec) -> ExecutionSpec {
+    spec.resources
+        .sort_unstable_by(|a, b| a.resource.cmp(&b.resource));
     ExecutionSpec {
         timeout_ms: spec.timeout_ms,
         retry_delay_ms: spec.retry_delay_ms,
@@ -477,12 +527,27 @@ fn parse_outcome(o: SeedTerminalOutcome) -> TerminalOutcome {
 
 /// Build and validate an in-memory [`ShardState`] from a portable [`SeedDocument`].
 pub fn build_state(seed: SeedDocument, budget: BudgetConfig) -> Result<ShardState> {
+    build_state_with_admission(seed, budget, &AdmissionPlan::default())
+}
+
+fn build_state_with_admission(
+    mut seed: SeedDocument,
+    budget: BudgetConfig,
+    admission: &AdmissionPlan,
+) -> Result<ShardState> {
     if seed.schema_version != 1 || seed.shard_id == 0 {
         return Err(invalid());
     }
-    let mut builder =
-        SeedBuilder::new(ShardId(seed.shard_id), 1, 1, Timestamp(seed.now_ms), budget)
-            .map_err(|_| invalid())?;
+    seed.canonicalize()?;
+    let mut builder = SeedBuilder::new(
+        ShardId(seed.shard_id),
+        1,
+        IMPORT_INDEX,
+        Timestamp(seed.now_ms),
+        budget,
+    )
+    .map_err(|_| invalid())?;
+    admission.seed(&mut builder)?;
     builder.reserve_monitors(seed.monitors.len());
 
     for policy in seed.policies {
@@ -640,7 +705,10 @@ pub fn build_state(seed: SeedDocument, budget: BudgetConfig) -> Result<ShardStat
                 .map(parse_checkpoint)
                 .transpose()?
                 .map(Box::new),
-            in_flight: None,
+            round: match m.round {
+                SeedMonitorRound::Idle => MonitorRound::Idle,
+                SeedMonitorRound::Suspended => MonitorRound::Suspended,
+            },
             last_attempt: AttemptId(m.last_attempt),
         };
         let def = Definition {
@@ -731,11 +799,25 @@ fn hash_encoded<T: Serialize>(hasher: &mut Sha256, value: &T) -> Result<()> {
     Ok(())
 }
 
-/// Canonical deterministic SHA-256 digest of logical shard state, independent of
-/// symbol interning order and map iteration order.
+fn hash_rows<T: Serialize>(
+    hasher: &mut Sha256,
+    rows: impl ExactSizeIterator<Item = T>,
+) -> Result<()> {
+    hash_encoded(hasher, &rows.len())?;
+    for row in rows {
+        hash_encoded(hasher, &row)?;
+    }
+    Ok(())
+}
+
+/// Canonical SHA-256 over replicated state, independent of map iteration order.
+///
+/// Version 2 binds intern tables and raw IDs. Resolving IDs to names here
+/// would hide incompatible replicas until the next delta reused one of them.
+/// Recompute legacy digests with the same tool version before comparison.
 pub fn state_digest(state: &ShardState) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
-    h.update(b"takt-state-v1");
+    h.update(b"takt-state-v2");
     hash_encoded(
         &mut h,
         &(
@@ -743,153 +825,53 @@ pub fn state_digest(state: &ShardState) -> Result<[u8; 32]> {
             state.term(),
             state.index(),
             state.committed_now(),
+            state.budget(),
+            state.topology(),
         ),
     )?;
 
-    let mut policies: Vec<_> = state
+    hash_rows(&mut h, state.kind_names())?;
+    hash_rows(&mut h, state.class_names())?;
+    hash_rows(&mut h, state.executions())?;
+
+    let mut policies = state
         .policies()
-        .map(|p| {
-            let rules: Vec<_> = p
-                .rules
-                .iter()
-                .map(|r| {
-                    let class = match r.set_class {
-                        ClassTransition::Keep => (0u8, ""),
-                        ClassTransition::ToInitial => (1, ""),
-                        ClassTransition::ToHealthy => (2, ""),
-                        ClassTransition::ToFixed(c) => (3, state.class_name(c).unwrap_or_default()),
-                    };
-                    (
-                        r.outcome_tag,
-                        r.variant,
-                        r.next_schedule,
-                        r.counter_op,
-                        class,
-                        r.set_condition,
-                    )
-                })
-                .collect();
-            (p.name.as_str(), p.default_cadence_ms.get(), rules)
+        .map(|policy| {
+            let id = state
+                .policy_id(&policy.name)
+                .ok_or(StorageError::Corrupted)?;
+            Ok((id, policy))
         })
-        .collect();
-    policies.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    hash_encoded(&mut h, &policies)?;
+        .collect::<Result<Vec<_>>>()?;
+    policies.sort_unstable_by_key(|(id, _)| *id);
+    hash_rows(&mut h, policies.into_iter())?;
 
     let mut monitors: Vec<_> = state.monitors().collect();
     monitors.sort_unstable_by_key(|m| m.id);
-    hash_encoded(&mut h, &monitors.len())?;
-    for m in monitors {
-        let cadence = match m.cadence {
-            Cadence::FixedInterval {
-                anchor,
-                interval_ms,
-                missed,
-                overlap,
-            } => (
-                0u8,
-                Some((anchor, interval_ms.get(), missed, overlap)),
-                None,
-                None,
-            ),
-            Cadence::CompletionDriven {
-                min_spacing_ms,
-                carry_progress,
-            } => (
-                1u8,
-                None,
-                Some((min_spacing_ms.get(), carry_progress)),
-                None,
-            ),
-            Cadence::PolicyDriven {
-                policy,
-                phase_seed,
-                healthy_class,
-            } => (
-                2u8,
-                None,
-                None,
-                Some((
-                    phase_seed,
-                    state
-                        .policy(policy)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or_default(),
-                    state.class_name(healthy_class).unwrap_or_default(),
-                )),
-            ),
-        };
-        hash_encoded(
-            &mut h,
-            &(
-                (
-                    m.id,
-                    m.revision,
-                    m.status,
-                    state.kind_name(m.kind).unwrap_or_default(),
-                    state.class_name(m.initial_class).unwrap_or_default(),
-                    state.class_name(m.current_class).unwrap_or_default(),
-                    state.execution(m.exec_spec),
-                    m.payload_version,
-                    m.payload.as_ref(),
-                ),
-                (
-                    cadence,
-                    m.next_window,
-                    m.next_due,
-                    m.condition,
-                    m.streak_counters,
-                    m.failures,
-                    m.checkpoint.as_deref(),
-                    m.in_flight.as_deref(),
-                    m.last_attempt,
-                    state.definition(m.id),
-                ),
-            ),
-        )?;
-    }
+    hash_rows(
+        &mut h,
+        monitors.into_iter().map(|m| (m, state.definition(m.id))),
+    )?;
 
     let mut jobs: Vec<_> = state.jobs().collect();
     jobs.sort_unstable_by_key(|j| j.id);
-    hash_encoded(&mut h, &jobs.len())?;
-    for j in jobs {
-        hash_encoded(
-            &mut h,
-            &(
-                (
-                    j.id,
-                    &j.key,
-                    state.kind_name(j.work.kind).unwrap_or_default(),
-                    state.class_name(j.work.class).unwrap_or_default(),
-                    state.execution(j.work.exec_spec),
-                    j.work.payload_version,
-                    j.work.payload.as_ref(),
-                    j.hold,
-                    &j.exclusive_key,
-                ),
-                (
-                    &j.state,
-                    j.last_attempt,
-                    j.failures,
-                    j.accepted_at_index,
-                    state.accepted_term(j.id),
-                    &j.checkpoint,
-                    j.started_at,
-                    j.reclaim_order,
-                ),
-            ),
-        )?;
-    }
+    hash_rows(
+        &mut h,
+        jobs.into_iter().map(|j| (j, state.accepted_term(j.id))),
+    )?;
 
     let mut quotas: Vec<_> = state.quota_windows().collect();
     quotas.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    hash_encoded(&mut h, &quotas)?;
+    hash_rows(&mut h, quotas.into_iter())?;
 
     let mut receipts: Vec<_> = state.receipts().collect();
     receipts.sort_unstable_by_key(|(id, _)| *id);
-    hash_encoded(&mut h, &receipts.len())?;
-    for (id, r) in receipts {
-        hash_encoded(&mut h, &(id, r, state.accepted_term(id)))?;
-    }
+    hash_rows(
+        &mut h,
+        receipts
+            .into_iter()
+            .map(|(id, r)| (id, r, state.accepted_term(id))),
+    )?;
 
     Ok(h.finalize().into())
 }
@@ -909,24 +891,31 @@ fn report(state: &ShardState) -> Result<ImportReport> {
 }
 
 /// Validate `seed`, write a canonical initial snapshot into an empty target shard
-/// directory, and verify bit-for-bit read-back before returning.
+/// directory, and verify the recovered state digest before returning.
 pub fn import_seed(seed: SeedDocument, target: ImportTarget) -> Result<ImportReport> {
+    import_seed_with_admission(seed, target, &AdmissionPlan::default())
+}
+
+/// Import a seed with the same admission plan the daemon will use on startup.
+/// The plan reserves its symbols before any seed records receive IDs.
+pub fn import_seed_with_admission(
+    seed: SeedDocument,
+    target: ImportTarget,
+    admission: &AdmissionPlan,
+) -> Result<ImportReport> {
     let shard = ShardId(seed.shard_id);
-    match target {
+    let (expected, recovered) = match target {
         ImportTarget::Standalone {
             root,
             node_id,
             budget,
         } => {
-            let mut state = build_state(seed, budget)?;
-            let expected = state_digest(&state)?;
-            snapshot::seed_standalone(&root, node_id, shard, &mut state)?;
-            let recovered =
-                snapshot::verify_standalone(&root, shard)?.ok_or(StorageError::Corrupted)?;
-            if state_digest(&recovered)? != expected {
-                return Err(StorageError::Corrupted);
-            }
-            report(&recovered)
+            let budget = admission.compile(budget)?;
+            let mut state = build_state_with_admission(seed, budget, admission)?;
+            let expected = report(&state)?;
+            snapshot::seed_standalone(&root, node_id, shard, &mut state, admission)?;
+            drop(state);
+            (expected, snapshot::verify_standalone(&root, shard)?)
         }
         ImportTarget::Raft {
             root,
@@ -957,6 +946,7 @@ pub fn import_seed(seed: SeedDocument, target: ImportTarget) -> Result<ImportRep
             if !voters.contains(&node_id) || !voters.contains(&bootstrap_node) {
                 return Err(invalid());
             }
+            let budget = admission.compile(budget)?;
             let identity = raft::ha_identity(
                 &cluster_id,
                 node_id,
@@ -966,11 +956,12 @@ pub fn import_seed(seed: SeedDocument, target: ImportTarget) -> Result<ImportRep
                 &member_refs,
                 &budget,
             )?;
-            let mut state = build_state(seed, budget)?;
-            let expected = state_digest(&state)?;
+            let identity = admission.identity(identity)?;
+            let mut state = build_state_with_admission(seed, budget, admission)?;
+            let expected = report(&state)?;
             let log_id = raft::Id::new(
                 openraft::alias::CommittedLeaderIdOf::<raft::Types>::new(1),
-                1,
+                IMPORT_INDEX,
             );
             let membership = Membership::new(vec![voters], nodes).map_err(|_| invalid())?;
             let meta = raft::Meta {
@@ -980,14 +971,16 @@ pub fn import_seed(seed: SeedDocument, target: ImportTarget) -> Result<ImportRep
             raft::seed_raft_log(&root, &identity, shard, log_id, bootstrap_node)
                 .map_err(map_io_conflict)?;
             raft::seed_raft_snapshot(&root, shard, &mut state, meta).map_err(map_io_conflict)?;
-            let recovered =
-                raft::verify_raft_snapshot(&root, shard)?.ok_or(StorageError::Corrupted)?;
-            if state_digest(&recovered)? != expected {
-                return Err(StorageError::Corrupted);
-            }
-            report(&recovered)
+            drop(state);
+            (expected, raft::verify_raft_snapshot(&root, shard)?)
         }
+    };
+    let recovered = recovered.ok_or(StorageError::Corrupted)?;
+    let actual = report(&recovered)?;
+    if actual != expected {
+        return Err(StorageError::Corrupted);
     }
+    Ok(actual)
 }
 
 fn map_io_conflict(err: std::io::Error) -> StorageError {

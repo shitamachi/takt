@@ -11,6 +11,8 @@ use tokio::time::Instant;
 
 #[path = "seeds/random.rs"]
 mod random;
+#[path = "seeds/rounds.rs"]
+mod rounds;
 
 fn digest(s: &mut ShardState) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -89,6 +91,27 @@ impl Node {
     }
 }
 impl Node {
+    fn new(seed: u64) -> Self {
+        let disk = SimDisk::default();
+        let (store, s) = open(disk.clone());
+        let gov = Governor::new([("p".into(), ResourcePoolPolicy::scoped(1))].into()).unwrap();
+        Self {
+            disk,
+            store: Some(store),
+            s,
+            clock: SimClock {
+                tick: 0,
+                wall: 10000,
+            },
+            ack: 0,
+            spent: 0,
+            term: 1,
+            completed: HashSet::new(),
+            gov,
+            seed,
+        }
+    }
+
     fn check(&mut self) {
         let (_, mut replay) = open(self.disk.durable_image());
         assert_eq!(replay.index(), self.ack, "seed {}", self.seed);
@@ -212,28 +235,12 @@ enum Event {
 }
 async fn scenario(seed: u64, coverage: &mut random::Coverage) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let disk = SimDisk::default();
-    let (store, s) = open(disk.clone());
-    disk.latencies(
+    let mut n = Node::new(seed);
+    n.disk.latencies(
         vec![rng.random_range(1..1000); 40],
         vec![rng.random_range(1..5000); 40],
     );
-    let gov = Governor::new([("p".into(), ResourcePoolPolicy::scoped(1))].into()).unwrap();
-    let mut n = Node {
-        disk,
-        store: Some(store),
-        s,
-        clock: SimClock {
-            tick: 0,
-            wall: 10000,
-        },
-        ack: 0,
-        spent: 1,
-        term: 1,
-        completed: HashSet::new(),
-        gov,
-        seed,
-    };
+    n.spent = 1;
     let mid = MonitorId(Uuid::from_u128(u128::from(seed) + 100));
     let m = Entity::Monitor(mid);
     let j = Entity::Job(job(1).id);

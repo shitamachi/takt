@@ -265,3 +265,96 @@ async fn replacement_status_survives_a_full_outbound_queue() {
     ));
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn moving_an_active_lease_wakes_the_previous_budget_group() {
+    use control_service_server::ControlService;
+    use tonic::Request;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::new(dir.path());
+    cfg.dispatch = false;
+    cfg.storage.admission = toml::from_str("[single]\nkinds=['a']\nmax_unfinished=1").unwrap();
+    let e = Engine::open(cfg).await.unwrap();
+    let request = |id: u128, kind: &str, revision| {
+        Request::new(UpsertMonitorRequest {
+            spec: Some(MonitorSpec {
+                id: c::Uuid::from_u128(id).to_string(),
+                enabled: true,
+                work: Some(WorkPayload {
+                    kind: kind.into(),
+                    payload_version: 1,
+                    ..Default::default()
+                }),
+                execution: Some(ExecutionSpec {
+                    timeout_ms: 30000,
+                    max_failures: 2,
+                    backoff: Some(execution_spec::Backoff::Fixed(FixedBackoff {})),
+                    ..Default::default()
+                }),
+                cadence: Some(monitor_spec::Cadence::CompletionDriven(
+                    CompletionDrivenCadence {
+                        min_spacing_ms: 1,
+                        ..Default::default()
+                    },
+                )),
+                cursor_mode: CursorUpdateMode::Continue as i32,
+                ..Default::default()
+            }),
+            expected_revision: revision,
+            update_mode: UpdateMode::KeepInFlightContinue as i32,
+        })
+    };
+    e.upsert_monitor(request(1, "a", 0)).await.unwrap();
+    e.upsert_monitor(request(2, "a", 0)).await.unwrap();
+    let (send, mut out) = mpsc::channel(8);
+    let first = e
+        .mutate(move |a| {
+            Box::pin(async move {
+                a.register(
+                    WorkerRegister {
+                        worker_id: "both".into(),
+                        kinds: vec!["a".into()],
+                        max_credits: 2,
+                        ..Default::default()
+                    },
+                    send,
+                    oneshot::channel().0,
+                )
+                .await?;
+                let time = now();
+                let id = a.port.state.next_monitor(time).unwrap().id;
+                assert!(a.dispatch_batch(time).await?);
+                assert!(a.dispatch_batch(time).await?);
+                assert_eq!(a.hub.budget.len(), 1);
+                assert!(a.port.state.next_monitor(time).is_none());
+                Ok(id)
+            })
+        })
+        .await
+        .unwrap();
+    e.upsert_monitor(request(first.0.as_u128(), "b", 1))
+        .await
+        .unwrap();
+    e.mutate(move |a| {
+        Box::pin(async move {
+            assert!(a.hub.budget.is_empty());
+            assert_eq!(a.port.state.monitor(first).unwrap().leases(), 1);
+            assert!(a.dispatch_batch(now()).await?);
+            assert_eq!(a.hub.owners.len(), 2);
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        out.try_recv().unwrap().unwrap().payload,
+        Some(E::Registered(_))
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            out.try_recv().unwrap().unwrap().payload,
+            Some(E::Dispatch(_))
+        ));
+    }
+    e.shutdown().await.unwrap();
+}

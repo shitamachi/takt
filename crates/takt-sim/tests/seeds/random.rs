@@ -465,7 +465,21 @@ pub(super) async fn exercise(
                 let w = workers.swap_remove(rng.random_range(0..workers.len()));
                 let o = result(n, w.entity, child, rng);
                 coverage.fanouts += usize::from(matches!(o, Outcome::EmitBatch { .. }));
-                w.finish(n, o);
+                if w.entity == Entity::Monitor(ids[2]) && matches!(o, Outcome::Yield { .. }) {
+                    // A parallel window cannot own shared progress. Rejection
+                    // leaves the token live for a corrected terminal reply.
+                    n.rejected(
+                        Command::Complete {
+                            entity: w.entity,
+                            token: w.key.token,
+                            outcome: o,
+                        },
+                        CoreError::Invalid,
+                    );
+                    w.finish(n, Outcome::Completed);
+                } else {
+                    w.finish(n, o);
+                }
             }
             _ => {
                 if let Some(&entity) = runnable(n).choose(rng) {

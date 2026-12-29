@@ -20,14 +20,15 @@ pub use guards::{
 };
 use guards::{QuotaDebit, Usage};
 pub use indexes::{FairQueue, MonitorIndex, ReclaimQueue, TimingWheel};
+pub use model::symbol as validate_symbol;
 pub use model::{
     AttemptId, Bytes, Cadence, Checkpoint, ClassId, ClassTransition, Command, CoreError, CounterOp,
     Entity, ExecutionSpec, ExecutionSpecId, FencingToken, Job, JobId, JobSlot, JobSpec, JobState,
     JobSummarySnapshot, KindId, Lease, MissedPolicy, Monitor, MonitorId, MonitorInFlight,
-    MonitorSlot, MonitorSpec, MonitorStatus, NextScheduleAction, Outcome, OutcomeRule,
-    OverlapPolicy, PolicyId, PoolNameId, QuotaCharge, ReceiptSpec, RequestKey, RequestReceipt,
-    ResourceDemand, RetentionHold, RetryBackoff, Revision, SchedulePolicy, ShardId, StageResult,
-    TerminalOutcome, Timestamp, UpdateMode, Uuid, Work,
+    MonitorRound, MonitorSlot, MonitorSpec, MonitorStatus, NextScheduleAction, Outcome,
+    OutcomeRule, OverlapPolicy, PolicyId, PoolNameId, QuotaCharge, ReceiptSpec, RequestKey,
+    RequestReceipt, ResourceDemand, RetentionHold, RetryBackoff, Revision, SchedulePolicy, ShardId,
+    StageResult, TerminalOutcome, Timestamp, UpdateMode, Uuid, Work,
 };
 use model::{PARKED, symbol, valid};
 pub use seed::SeedBuilder;

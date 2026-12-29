@@ -30,7 +30,7 @@ fn credits(probes: &Probes, kind: &str) -> [Gauge; 2] {
 }
 
 impl ActorGauges {
-    pub(crate) fn new(probes: &Probes, state: &ShardState) -> Self {
+    pub(crate) fn new(probes: &Probes, budget_names: &[String]) -> Self {
         use JobPhase::*;
         Self {
             sessions: probes.gauge("takt_worker_sessions_active", probes.labels()),
@@ -56,7 +56,7 @@ impl ActorGauges {
             held: ["failure", "terminal"]
                 .map(|h| probes.gauge("takt_jobs_held_total", add(probes.labels(), "hold", h))),
             budgets: std::iter::once("all".to_owned())
-                .chain((0..state.budget().groups.len()).map(|n| n.to_string()))
+                .chain(budget_names.iter().cloned())
                 .map(|i| {
                     [
                         "takt_admission_budget_unfinished",

@@ -3,7 +3,7 @@ use super::*;
 
 impl ShardState {
     fn put_monitor(&mut self, monitor: Monitor) {
-        if monitor.in_flight.is_some() {
+        if monitor.in_flight().is_some() {
             self.active.insert(Entity::Monitor(monitor.id));
         } else if !self.active.is_empty() {
             self.active.remove(&Entity::Monitor(monitor.id));

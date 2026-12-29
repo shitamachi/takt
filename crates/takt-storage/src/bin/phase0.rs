@@ -295,7 +295,7 @@ fn main() -> Result<()> {
             || state.monitors().len() != COUNT
             || secs >= 1.
             || digest(&state)? != env::args().nth(3).ok_or("no expected digest")?
-            || state.monitors().any(|m| m.in_flight.is_some())
+            || state.monitors().any(|m| m.in_flight().is_some())
         {
             return Err("recovery gate".into());
         }

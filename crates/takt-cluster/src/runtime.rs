@@ -286,7 +286,15 @@ impl Engine {
         } else {
             LocalConsensus::open(&cfg, probes.clone()).await?
         };
+        let budget_names = if cfg.storage.admission.0.is_empty() {
+            (0..port.state.budget().groups.len())
+                .map(|n| n.to_string())
+                .collect()
+        } else {
+            cfg.storage.admission.0.into_keys().collect()
+        };
         let mut actor = Actor {
+            budget_names,
             port,
             gov: governor,
             hub: WorkerSessionHub::default(),
@@ -422,6 +430,7 @@ impl Engine {
 }
 
 pub(crate) struct Actor {
+    pub budget_names: Vec<String>,
     pub port: LocalConsensus,
     pub gov: Governor,
     pub hub: WorkerSessionHub,
@@ -523,7 +532,7 @@ impl Actor {
                             }),
                             Entity::Monitor(id) => state
                                 .monitor(id)
-                                .and_then(|m| m.in_flight.as_ref().map(|f| f.started_token)),
+                                .and_then(|m| m.in_flight().map(|f| f.started_token)),
                         };
                         match token {
                             Some(token) if token.term == term => Command::Complete {
@@ -626,7 +635,7 @@ impl Actor {
 
     async fn run(&mut self, mut rx: mpsc::Receiver<ActorCmd>, cancel: &CancellationToken) {
         let mut role = self.port.raft.as_ref().map(|raft| raft.shared.metrics());
-        let mut gauges = metrics::ActorGauges::new(&self.port.probes, &self.port.state);
+        let mut gauges = metrics::ActorGauges::new(&self.port.probes, &self.budget_names);
         let mut retry = None;
         while self.port.probes.is_ready() && self.stopping.is_none() && !cancel.is_cancelled() {
             let snap = self.pump();

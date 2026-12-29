@@ -357,3 +357,49 @@ candidate. Keep the responding address and avoid replaying writes against
 unrelated standalone servers. A timed routed operation spends a single
 budget on requests, discovery and backoff. Neither deadline expiry nor
 transport failure proves rollback.
+
+### Named admission groups
+
+Numeric kind and class IDs are local to a shard. An operator cannot predict
+their first-use order. Both the daemon and offline importer therefore accept
+the same optional TOML declarations, e.g.
+
+```toml
+job_capacity = 128
+[admission.priority]
+kinds = ["copy"]
+classes = ["interactive"]
+max_unfinished = 16
+reserved_slots = 4
+```
+
+Group names are unique symbols other than the aggregate label `all`.
+Omit classes for any class, or use `[""]` for the default class alone.
+Each of at most 64 groups counts every matching unfinished job and active
+monitor lease, including matches shared with other groups. Limits and
+reservations are per data shard. The control RPC, summary and gauges use
+the group names, even before the first admission.
+
+The deployment compiles selectors in lexical order into immutable dictionary
+prefixes before the first command or seed record. It binds the canonical
+declarations and capacity to the volume identity and peer protocol to prevent
+log replay under conflicting symbol assignments. Changing them requires a
+fresh import. Empty declarations preserve the existing identity bytes,
+numeric API, snapshot encoding and first-use allocation.
+
+### Sparse batch lookup
+
+A controller reconciling a mix of existing and new definitions needs one
+read position for the whole batch. With `GetMonitorsRequest.allow_missing`
+the server omits absent IDs, keeps the requested order and multiplicity for
+existing IDs, and always returns a position, including an all-missing batch.
+Malformed IDs remain errors. The default still fails the entire request on
+a missing ID. Clients requiring the sparse semantics must treat NOT_FOUND
+from older servers as an unsupported read, never as an empty batch.
+
+`GetAdmissionBudgetsResponse.unfinished` reports the same active occupancy as
+the aggregate gauge. It includes active monitor leases and excludes completed
+jobs retained for lookup. The field is optional so an old server can be
+distinguished from an empty shard. `job_retained` retains its existing meaning.
+Two named groups that reserve slots cannot share a matching kind/class pair,
+as one item must never satisfy two independent reservations.

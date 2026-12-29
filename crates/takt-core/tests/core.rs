@@ -3,6 +3,9 @@ use proptest::prelude::*;
 use std::num::{NonZeroU32, NonZeroU64};
 use takt_core::*;
 
+#[path = "core/rounds.rs"]
+mod rounds;
+
 fn nz(v: u64) -> NonZeroU64 {
     NonZeroU64::new(v).unwrap()
 }
@@ -492,7 +495,7 @@ proptest! {
             let cmd=match op{
                 0=>create(monitor(i)),
                 1=>Command::Dispatch(Entity::Monitor(m)),
-                2|3=>if let Some(f)=s.monitor(m).and_then(|m|m.in_flight.as_ref()){
+                2|3=>if let Some(f)=s.monitor(m).and_then(Monitor::in_flight){
                     complete(Entity::Monitor(m),f.started_token,policy(u16::from(op-2)))
                 }else{create(monitor(i))},
                 4=>Command::DeleteMonitor{id:m,expected:Revision(1)},
@@ -894,14 +897,27 @@ fn edit_keeps_retry_until_cadence_variant_changes() {
     )
     .unwrap();
     spec.initial_due = Timestamp(20);
-    run(&mut s, 2, edit(spec.clone(), 1)).unwrap();
+    let continued = |spec, revision| Command::UpsertMonitor {
+        spec,
+        expected: Revision(revision),
+        mode: UpdateMode::KeepInFlightContinue,
+    };
+    assert_eq!(
+        run(&mut s, 2, edit(spec.clone(), 1)),
+        Err(CoreError::NotReady)
+    );
+    run(&mut s, 2, continued(spec.clone(), 1)).unwrap();
     assert_eq!(s.monitor(spec.id).unwrap().failures, 1);
     assert_eq!(s.next_wake_at(), Some(Timestamp(60)));
     spec.cadence = Cadence::CompletionDriven {
         min_spacing_ms: nz(2),
         carry_progress: true,
     };
-    run(&mut s, 3, edit(spec.clone(), 2)).unwrap();
+    assert_eq!(
+        run(&mut s, 3, edit(spec.clone(), 2)),
+        Err(CoreError::NotReady)
+    );
+    run(&mut s, 3, continued(spec.clone(), 2)).unwrap();
     assert_eq!(s.monitor(spec.id).unwrap().failures, 0);
     assert_eq!(s.next_wake_at(), Some(spec.initial_due));
 }
@@ -1083,7 +1099,7 @@ fn policy_and_fixed_rounds_retire_checkpoint_advance_window_and_guard_idle_updat
     )
     .unwrap();
     let yielded = s.monitor(mid(1)).unwrap();
-    assert!(yielded.in_flight.is_none());
+    assert!(yielded.in_flight().is_none());
     assert!(yielded.has_protected_checkpoint());
     assert_eq!(yielded.next_window, 7);
 

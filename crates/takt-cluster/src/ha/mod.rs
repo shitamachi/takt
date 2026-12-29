@@ -1,5 +1,6 @@
 //! Node startup, leadership observation and the Raft commit boundary.
 mod directory;
+mod incoming;
 mod network;
 mod pools;
 mod routing;
@@ -435,6 +436,26 @@ impl Engine {
         {
             return Err(invalid(()));
         }
+        // Preserve the public topology ID. Raft peers must additionally agree
+        // on all implicit symbol IDs before they can vote or replicate a log.
+        let admission = &cfg.storage.admission;
+        let budget = admission
+            .compile(cfg.storage.budget.clone())
+            .map_err(invalid)?;
+        let raft_id = if admission.0.is_empty() {
+            ha.cluster_id.clone()
+        } else {
+            let identity = admission
+                .identity((budget.capacity as u64).to_le_bytes().to_vec())
+                .map_err(invalid)?;
+            // Longer than the maximum legacy cluster ID, so a legacy voter
+            // can never join this protocol by choosing a colliding name.
+            format!(
+                "admission-v1:{:x}{:x}",
+                sha2::Sha256::digest(&ha.cluster_id),
+                sha2::Sha256::digest(identity)
+            )
+        };
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(closed)?;
@@ -489,6 +510,7 @@ impl Engine {
             let (link, mut rx) = mpsc::unbounded_channel();
             let root = root_dir.clone();
             let storage = cfg.storage.clone();
+            let budget = budget.clone();
             let member_refs = ha
                 .members
                 .iter()
@@ -501,9 +523,10 @@ impl Engine {
                 shard,
                 ha.bootstrap_node,
                 &member_refs,
-                &storage.budget,
+                &budget,
             )
             .map_err(invalid)?;
+            let identity = admission.identity(identity).map_err(invalid)?;
             let probes = if total == 1 {
                 Probes::new(&governor, true)
             } else {
@@ -525,7 +548,11 @@ impl Engine {
                 if let Some(worker) = log.take_worker() {
                     supervisor.supervise(worker);
                 }
-                let (sm, state) = TaktStateMachine::open_replica(&log, storage.budget, link)?;
+                let (sm, state) = TaktStateMachine::open_replica(&log, budget, link)?;
+                let state = storage
+                    .admission
+                    .prepare(state)
+                    .map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>((log, sm, state))
             })
             .await
@@ -566,7 +593,7 @@ impl Engine {
                 shard,
                 listen,
                 tls: peer_tls.clone(),
-                cid: ha.cluster_id.clone(),
+                cid: raft_id.clone(),
             };
             let create = Raft::new(id, Arc::new(rc), network, log, sm);
             tokio::pin!(create);
@@ -642,6 +669,7 @@ impl Engine {
             root: root_dir,
             replicas: Arc::new(replicas),
             cid: ha.cluster_id,
+            raft_id,
             governor,
             dir: dir.clone(),
         };
@@ -649,14 +677,28 @@ impl Engine {
             .max_decoding_message_size(network::MAX)
             .max_encoding_message_size(network::MAX);
         let supervisor = scope.clone();
-        scope.background(async move {
-            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-            if server
+        // Tonic runs accepted HTTP/2 connections in separate tasks. Dropping
+        // the listener alone leaves peers talking to the previous replica.
+        scope.tasks.spawn(async move {
+            use futures_util::TryStreamExt;
+            let cutoff = CancellationToken::new();
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener)
+                .map_ok(|tcp| incoming::PeerIo::new(tcp, &cutoff));
+            let serving = server
                 .add_service(service)
-                .serve_with_incoming(incoming)
-                .await
-                .is_err()
-            {
+                .serve_with_incoming_shutdown(incoming, supervisor.cancel.cancelled());
+            tokio::pin!(serving);
+            let result = tokio::select! {
+                result = &mut serving => result,
+                () = async {
+                    supervisor.cancel.cancelled().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } => {
+                    cutoff.cancel();
+                    serving.await
+                }
+            };
+            if result.is_err() {
                 supervisor.fail();
             }
         });

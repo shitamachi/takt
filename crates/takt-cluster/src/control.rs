@@ -163,11 +163,17 @@ impl control_service_server::ControlService for Engine {
                 let spec = r.spec.as_ref().ok_or(Invalid)?;
                 a.validate(spec.execution.as_ref())?;
                 let id = monitor(&spec.id)?;
-                let cancel = r.update_mode() == UpdateMode::ImmediateCancelInFlight;
+                let mode = r.update_mode();
                 let v = a.port.transact(|tx| Ok(decode::upsert(tx, r)?)).await?;
                 a.wake_entity(Entity::Monitor(id));
-                if cancel {
+                if mode == UpdateMode::ImmediateCancelInFlight {
                     a.cancel(Entity::Monitor(id), true).await?;
+                } else if mode == UpdateMode::KeepInFlightContinue
+                    && a.port.state.monitor(id).is_some_and(|m| m.leases() != 0)
+                {
+                    // An active lease may now count against another group.
+                    // Its former group has no completion event to wake it.
+                    a.budget_changed();
                 }
                 Ok(v)
             })
@@ -235,7 +241,11 @@ impl control_service_server::ControlService for Engine {
             check((1..=64).contains(&r.ids.len()))?;
             let mut monitors = Vec::new();
             for id in r.ids {
-                monitors.push(view::detail(s, monitor(&id)?)?);
+                let id = monitor(&id)?;
+                if r.allow_missing && s.monitor(id).is_none() {
+                    continue;
+                }
+                monitors.push(view::detail(s, id)?);
             }
             Ok(GetMonitorsResponse {
                 position: Some(view::position(s)),
@@ -639,16 +649,16 @@ impl control_service_server::ControlService for Engine {
             let counters = s.metrics().load();
             let mut budgets = Vec::new();
             let mut unfilled = 0;
-            for (i, (g, n)) in s
+            for ((g, n), name) in s
                 .budget()
                 .groups
                 .iter()
                 .zip(counters.budget_occupancy)
-                .enumerate()
+                .zip(&a.budget_names)
             {
                 unfilled += g.reserved_slots.saturating_sub(n);
                 budgets.push(AdmissionBudgetView {
-                    name: i.to_string(),
+                    name: name.clone(),
                     kinds: g
                         .kinds
                         .iter()
@@ -669,6 +679,7 @@ impl control_service_server::ControlService for Engine {
                 position: Some(view::position(s)),
                 job_capacity: s.budget().capacity as u64,
                 job_retained: s.jobs().len() as u64,
+                unfinished: Some(counters.unfinished as u64),
                 reserved_unfilled: unfilled as u64,
                 budgets,
             })

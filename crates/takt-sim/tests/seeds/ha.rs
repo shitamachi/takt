@@ -11,9 +11,48 @@ use openraft::{
 use std::collections::BTreeMap;
 use takt_sim::SimNetwork;
 use takt_storage::raft::{Image, Proposal, TaktLogStore, TaktStateMachine, Types, Vote};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 type Raft = openraft::Raft<Types, TaktStateMachine>;
 type Rpc<T> = Result<T, RPCError<Types>>;
+
+// SimDisk and the network model their own delays. Snapshot files, in
+// contrast, go through the host blocking pool and real filesystem syncs.
+// Drive one paused runtime per lab. Host scheduling must not spend virtual
+// retry time, and a stuck host operation must still fail the scenario.
+#[derive(Clone, Default)]
+struct Driver {
+    snapshot_io: Arc<RwLock<()>>,
+}
+
+impl Driver {
+    async fn drive<T>(&self, scenario: impl Future<Output = T>) -> T {
+        tokio::select! {
+            biased;
+            () = self.tick() => unreachable!(),
+            result = scenario => result,
+        }
+    }
+
+    async fn tick(&self) {
+        loop {
+            // Stay runnable to prevent Tokio's automatic time jumps while a
+            // real WAL thread is running independently of the executor.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            let start = std::time::Instant::now();
+            while self.snapshot_io.try_write().is_err() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "snapshot I/O stalled"
+                );
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 struct Fabric {
     links: SimNetwork,
     peers: BTreeMap<u64, Raft>,
@@ -23,6 +62,7 @@ struct Fabric {
 struct Transport {
     root: std::path::PathBuf,
     src: u64,
+    driver: Driver,
     fabric: Arc<Mutex<Fabric>>,
 }
 struct Peer {
@@ -93,7 +133,10 @@ impl RaftNetworkV2<Types> for Peer {
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let (peer, _) = self.link(false).await?;
         let root = self.net.root.join(self.dst.to_string());
-        // Model delivery into a receiver-owned file, like the gRPC stream.
+        // The successful link and reply still run on simulated time. Only
+        // host file copy and the receiver's durable install are synchronous
+        // from the simulated network's perspective. Neither needs a timer.
+        let copying = self.net.driver.snapshot_io.read().await;
         let incoming = tokio::task::spawn_blocking(move || {
             let mut tmp = Image::staging_file(&root)?;
             let mut src = s.snapshot.file;
@@ -113,6 +156,7 @@ impl RaftNetworkV2<Types> for Peer {
             )
             .await
             .map_err(offline)?;
+        drop(copying);
         self.net.fabric.lock().await.installed += 1;
         self.link(true).await?;
         Ok(r)
@@ -148,6 +192,7 @@ async fn record(s: &mut ShardState, history: &History) {
     }
 }
 struct Lab {
+    driver: Driver,
     net: Arc<Mutex<Fabric>>,
     history: History,
     root: tempfile::TempDir,
@@ -186,6 +231,7 @@ impl Lab {
             Transport {
                 root: self.root.path().to_path_buf(),
                 src: id,
+                driver: self.driver.clone(),
                 fabric: self.net.clone(),
             },
             log(disk.clone()),
@@ -209,6 +255,7 @@ impl Lab {
         r.disk.durable_image()
     }
     async fn barrier(&self, l: &Replica, nodes: &[&Replica], index: u64) {
+        let start = Instant::now();
         for i in 0..500 {
             if nodes.iter().all(|r| r.applied() >= index) {
                 return;
@@ -216,10 +263,7 @@ impl Lab {
             if i % 5 == 0 {
                 l.raft.trigger().heartbeat().await.unwrap();
             }
-            for _ in 0..64 {
-                tokio::task::yield_now().await
-            }
-            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::time::sleep_until(start + Duration::from_millis((i + 1) * 10)).await;
         }
         panic!(
             "seed {} waiting for {index} from {}: {:?}",
@@ -279,11 +323,12 @@ fn complete(entity: Entity, token: FencingToken) -> Command {
         outcome: Outcome::Completed,
     }
 }
-async fn scenario(seed: u64) {
+async fn scenario(seed: u64, driver: Driver) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut links = SimNetwork::new(seed);
     links.jitter = rng.random_range(1..9);
     let lab = Lab {
+        driver,
         net: Arc::new(Mutex::new(Fabric {
             links,
             peers: Default::default(),
@@ -549,26 +594,44 @@ fn multi_node_faults() {
 
 #[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn run_range(start: u64, count: u64) {
-    // Do not let Tokio skip a timer merely because an OS WAL thread is
-    // flushing. Only the simulator may advance election and retry time.
-    let hold = tokio::spawn(async {
-        loop {
-            for _ in 0..32 {
-                tokio::task::yield_now().await;
-            }
-            tokio::time::advance(Duration::from_millis(1)).await;
-        }
-    });
     for seed in start..start + count {
         if seed % 100 == 0 || count < 100 {
             eprintln!("seed={seed}");
         }
-        tokio::time::timeout(Duration::from_secs(30), scenario(seed))
+        let driver = Driver::default();
+        driver
+            .drive(tokio::time::timeout(
+                Duration::from_secs(30),
+                scenario(seed, driver.clone()),
+            ))
             .await
             .unwrap_or_else(|_| panic!("seed {seed} timeout"));
     }
     eprintln!("passed {count} HA seeds starting at {start}");
-    hold.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_snapshot_io_cannot_consume_the_replication_deadline() {
+    let driver = Driver::default();
+    driver
+        .drive(async {
+            let start = Instant::now();
+            let copying = driver.snapshot_io.read().await;
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let host = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            // Keep the host callback pending for many simulator turns without
+            // relying on the machine's wall-clock speed.
+            for _ in 0..256 {
+                tokio::task::yield_now().await;
+            }
+            assert!(start.elapsed().is_zero());
+            release.send(()).unwrap();
+            host.await.unwrap().unwrap();
+            drop(copying);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(start.elapsed() >= Duration::from_millis(1));
+        })
+        .await;
 }
 
 #[test]

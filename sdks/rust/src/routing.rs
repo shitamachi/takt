@@ -490,8 +490,13 @@ pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
 }
 
 fn is_transport_error(s: &Status) -> bool {
-    s.code() == tonic::Code::Unavailable
-        || (s.code() == tonic::Code::Unknown && std::error::Error::source(s).is_some())
+    // Tonic can map a dropped HTTP/2 request during peer shutdown to
+    // CANCELLED. Only a locally generated status retains a source error.
+    match s.code() {
+        tonic::Code::Unavailable => true,
+        tonic::Code::Unknown | tonic::Code::Cancelled => std::error::Error::source(s).is_some(),
+        _ => false,
+    }
 }
 
 // Tonic exposes Request::set_timeout but no getter. Read its wire format
@@ -739,6 +744,33 @@ mod tests {
             Status::unavailable("offline"),
             2,
             true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn transport_cancellation_during_a_restart_preserves_replay_boundaries() {
+        let mut reset = Status::cancelled("request cancelled");
+        reset.set_source(std::sync::Arc::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        check_attempts(wire::GetJobRequest::default(), true, reset.clone(), 2, true).await;
+        check_attempts(
+            wire::SubmitJobRequest::default(),
+            true,
+            reset.clone(),
+            2,
+            true,
+        )
+        .await;
+        check_attempts(wire::UpsertMonitorRequest::default(), false, reset, 1, true).await;
+        // A peer's explicit CANCELLED has no local transport cause.
+        check_attempts(
+            wire::SubmitJobRequest::default(),
+            true,
+            Status::cancelled("request cancelled"),
+            1,
+            false,
         )
         .await;
     }

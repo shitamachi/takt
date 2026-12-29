@@ -375,7 +375,7 @@ impl Scratch<'_, '_> {
                 let mut m = old.clone();
                 m.revision = Revision(expected.0.checked_add(1).ok_or(CoreError::Invalid)?);
                 m.status = MonitorStatus::Deleted;
-                m.in_flight = None;
+                m.round = MonitorRound::Idle;
                 m.next_due = None;
                 m.payload = Bytes::new();
                 m.checkpoint = None;

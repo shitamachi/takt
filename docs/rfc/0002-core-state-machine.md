@@ -216,7 +216,15 @@ pub struct MonitorInFlight {
     pub failures: u32,
 }
 
-/// Compact runtime state of a Monitor (~88 bytes hot struct excluding Bytes backing).
+/// Postcard tags 0 and 1 preserve the former optional lease encoding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorRound {
+    Idle,
+    InFlight(Box<MonitorInFlight>),
+    Suspended,
+}
+
+/// Compact runtime state of a Monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorSlot {
     pub id: MonitorId,
@@ -233,8 +241,9 @@ pub struct MonitorSlot {
     pub next_due: Option<Timestamp>,     // None when parked, paused, deleted, or serial-in-flight
     pub condition: u8,                   // Policy-driven condition code (0=Active)
     pub streak_counters: [u16; 2],       // Compact streak counters for StreakBackoff
-    pub checkpoint: Option<Checkpoint>,  // Protected or Rebuildable
-    pub in_flight: Option<Box<MonitorInFlight>>, // Boxed so idle monitors pay only 8 bytes!
+    pub failures: u32,
+    pub checkpoint: Option<Box<Checkpoint>>,
+    pub round: MonitorRound,
     pub last_attempt: AttemptId,
 }
 
@@ -246,7 +255,7 @@ pub struct Checkpoint {
 ```
 
 **Memory Math Check (333,673 Online Monitors)**:
-- `MonitorSlot` inline size: `~168 bytes` (with `in_flight: Option<Box<_>>` = 8B when idle, `checkpoint: None` = 24B, `payload: Bytes` ~16B inline + tiny ~32B shared buffer).
+- `MonitorSlot` takes approximately 168 bytes inline on 64-bit platforms. Leases and checkpoints use separate allocations only when present.
 - Index overhead:
   - `HashMap<MonitorId, MonitorIdx>`: ~32B/entry
   - `TimingWheel` / `MonitorIndex` entry: ~24B/entry
@@ -394,6 +403,27 @@ pub struct TxOverlay<'a> {
   subsequent scheduling. A parallel window cannot reschedule or park the
   periodic cursor on failure or backoff. Policy timestamp overflow is invalid
   because only an explicit park decision should remove the next deadline.
+- A serial round spans all its attempts. `Yield`, `EmitBatch`, `Deferred`,
+  recovery of a lost lease and a retry with remaining attempts suspend the
+  round. They release its lease, preserve the window and schedule a continuation.
+  Each page commits the checkpoint and child effects atomically. Only the
+  final result advances the cursor, applying the missed-window policy once.
+  Parallel intervals already advance at dispatch and cannot accept `EmitBatch`
+  or `Yield`. A shared checkpoint or admission class cannot identify an
+  individual parallel window. Reject either outcome atomically, leaving
+  the lease available for correction.
+- `ApplyWhenIdle` rejects both leased and suspended rounds with `NotReady`,
+  even when progress is absent or rebuildable. Terminal failure and exhausted
+  retries release the round. Protected checkpoints continue to block resets.
+  Completed progress carried between completion-driven rounds may survive
+  compatible edits without a reset. `KeepInFlightContinue` preserves the
+  current round and refuses a reset or a switch between parallel and serial
+  advancement until the round ends. An explicit cancellation may abandon it.
+- The WAL and snapshot store the same round state. Existing idle and leased
+  encodings remain readable. Legacy records with no lease cannot distinguish
+  a deferred attempt from a completed round. Their checkpoint protections
+  remain in effect. Readers must understand the suspended tag before writers
+  persist it.
 - A configuration edit with the same cadence variant and no cursor reset keeps
   the runtime class, condition, streaks, failures and deadline. Pausing disarms
   the monitor. Resuming uses the supplied initial due time unless the monitor

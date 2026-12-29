@@ -16,6 +16,7 @@ fn configs() -> Vec<ClusterConfig> {
         .collect();
     let members: Vec<_> = (0..3)
         .map(|i| Member {
+            zone: String::new(),
             id: i + 1,
             raft_addr: ports[i as usize].local_addr().unwrap().to_string(),
             client_addr: ports[i as usize + 3].local_addr().unwrap().to_string(),
@@ -24,6 +25,8 @@ fn configs() -> Vec<ClusterConfig> {
     members
         .iter()
         .map(|m| ClusterConfig {
+            total_shards: None,
+            join_only: false,
             node_id: m.id,
             cluster_id: "replication".into(),
             bootstrap_node: 1,
@@ -400,4 +403,87 @@ async fn control_barriers_and_bounded_forwarding() {
     }).await;
     b.shutdown().await.unwrap();
     a.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn metadata_join_promote_transfer_drain_remove() {
+    use super::directory::Admin;
+    use takt_proto::v1::{AddNodeRequest, NodeInfo};
+    let root = tempfile::tempdir().unwrap();
+    let mut setup = configs();
+    let mut extra = setup[0].clone();
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fourth = Member {
+        id: 4,
+        raft_addr: a.local_addr().unwrap().to_string(),
+        client_addr: b.local_addr().unwrap().to_string(),
+        zone: "z4".into(),
+    };
+    extra.join_only = true;
+    extra.node_id = 4;
+    extra.listen = Some(a.local_addr().unwrap());
+    extra.members.push(fourth.clone());
+    setup.push(extra);
+    drop((a, b));
+    let mut engines = vec![];
+    for mut ha in setup {
+        ha.total_shards = Some(3);
+        let e = Engine::open_ha(
+            Config {
+                data_dir: root.path().join(ha.node_id.to_string()),
+                ..Default::default()
+            },
+            ha,
+            None,
+        )
+        .await
+        .unwrap();
+        engines.push(e);
+    }
+    let fleet = engines[0].fleet.as_ref().unwrap();
+    let dir = &fleet[&0].cluster.as_ref().unwrap().dir;
+    wait(|| dir.top.load().shards.iter().all(|r| r.leader_node_id > 0)).await;
+    let leader = dir.top.load().shards[0].leader_node_id;
+    let groups = engines[leader as usize - 1].fleet.as_ref().unwrap();
+    let dir = &groups[&0].cluster.as_ref().unwrap().dir;
+    let add = |as_voter| {
+        Admin::Add(AddNodeRequest {
+            node: Some(NodeInfo {
+                node_id: 4,
+                raft_addr: fourth.raft_addr.clone(),
+                client_addr: fourth.client_addr.clone(),
+                zone: "z4".into(),
+                ..Default::default()
+            }),
+            as_voter,
+        })
+    };
+    let t = dir.change(groups, add(false)).await.unwrap();
+    assert!(t.shards.iter().all(|s| s.learners.contains(&4)));
+    let t = dir.change(groups, add(true)).await.unwrap();
+    assert!(t.shards.iter().all(|s| s.voters.contains(&4)));
+    let id = t.shards[1].leader_node_id;
+    let old = &engines[id as usize - 1].fleet.as_ref().unwrap()[&1];
+    old.cluster.as_ref().unwrap().transfer(4).await.unwrap();
+    wait(|| dir.top.load().shards[1].leader_node_id == 4).await;
+    dir.change(groups, Admin::Drain(4)).await.unwrap();
+    wait(|| {
+        dir.top
+            .load()
+            .shards
+            .iter()
+            .all(|s| s.leader_node_id != 4 && s.leader_node_id != 0)
+    })
+    .await;
+    let t = dir.change(groups, Admin::Remove(4)).await.unwrap();
+    assert_eq!(t.nodes.len(), 3);
+    assert!(
+        t.shards
+            .iter()
+            .all(|s| !s.voters.contains(&4) && s.learners.is_empty())
+    );
+    for e in engines {
+        e.shutdown().await.unwrap();
+    }
 }

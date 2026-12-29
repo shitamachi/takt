@@ -420,3 +420,7 @@ pub struct TxOverlay<'a> {
 ### Phase 1 adapter notes
 
 A wire operation can introduce symbols for all 64 children of one EmitBatch. Intern operations use their own bounded allowance in the overlay, separate from the 64 command limit. An immediate cancellation removing the only serial lease must rearm its absent deadline when enabled, otherwise the monitor can never run again. Existing parked or delayed deadlines remain unchanged.
+
+Shard zero accepts an opaque topology value of at most 1 MiB. It is a
+single catalog record with first-write undo. The cluster layer supplies
+the encoded value and validates membership. Core performs no networking.

@@ -34,7 +34,10 @@ pub struct Image {
 }
 impl Image {
     pub fn staging_file(root: &Path) -> io::Result<NamedTempFile> {
-        pending(&snapshot_dir(root))
+        Self::stage(root, ShardId(1))
+    }
+    pub fn stage(root: &Path, shard: ShardId) -> io::Result<NamedTempFile> {
+        pending(&snapshot_dir(root, shard)?)
     }
     pub fn received(tmp: NamedTempFile, meta: ImageMeta) -> Self {
         let (file, path) = tmp.into_parts();
@@ -45,8 +48,8 @@ impl Image {
         }
     }
 }
-fn snapshot_dir(root: &Path) -> PathBuf {
-    root.join("shards/shard-00000001/snapshots")
+fn snapshot_dir(root: &Path, shard: ShardId) -> io::Result<PathBuf> {
+    std::path::absolute(super::directory(root, shard).join("snapshots"))
 }
 fn pending(dir: &Path) -> io::Result<NamedTempFile> {
     tempfile::Builder::new()
@@ -93,6 +96,7 @@ fn apply(s: &mut ShardState, id: Id, d: Option<Proposal>) -> io::Result<bool> {
 
 #[derive(Clone)]
 struct Files {
+    shard: ShardId,
     dir: PathBuf,
     publication: Arc<Mutex<()>>,
 }
@@ -114,11 +118,11 @@ fn binding(meta: &Meta, id: &str) -> io::Result<Vec<u8>> {
     }
     pack(&(meta, id))
 }
-fn verify(meta: &Meta, image: &Image) -> io::Result<ShardState> {
+fn verify(shard: ShardId, meta: &Meta, image: &Image) -> io::Result<ShardState> {
     let id = meta.last_log_id.ok_or_else(bad)?;
     snapshot::restore(
         &image.file,
-        ShardId(1),
+        shard,
         id.leader_id.term,
         id.index,
         image.meta.checks,
@@ -201,8 +205,17 @@ pub struct TaktStateMachine {
 }
 impl TaktStateMachine {
     pub fn open(root: &Path, budget: BudgetConfig, link: Link) -> io::Result<(Self, ShardState)> {
+        Self::open_shard(root, ShardId(1), budget, link)
+    }
+    pub fn open_shard(
+        root: &Path,
+        shard: ShardId,
+        budget: BudgetConfig,
+        link: Link,
+    ) -> io::Result<(Self, ShardState)> {
         let files = Files {
-            dir: std::path::absolute(snapshot_dir(root))?,
+            shard,
+            dir: snapshot_dir(root, shard)?,
             publication: Default::default(),
         };
         if !files.dir.is_dir() {
@@ -219,12 +232,12 @@ impl TaktStateMachine {
             LocalDisk.sync_dir(&files.dir)?;
         }
         let (applied, state) = if let Some(snap) = files.current()? {
-            let s = verify(&snap.meta, &snap.snapshot)?;
+            let s = verify(shard, &snap.meta, &snap.snapshot)?;
             (snap.meta, s)
         } else {
             (
                 Meta::default(),
-                ShardState::new(ShardId(1), budget).map_err(|_| bad())?,
+                ShardState::new(shard, budget).map_err(|_| bad())?,
             )
         };
         Ok((
@@ -388,7 +401,7 @@ impl RaftStateMachine<Types> for TaktStateMachine {
         let files = self.files.clone();
         let incoming = meta.clone();
         let new = tokio::task::spawn_blocking(move || {
-            let state = verify(&incoming, &snapshot)?;
+            let state = verify(files.shard, &incoming, &snapshot)?;
             let path = snapshot.pending.ok_or_else(bad)?;
             if path.parent() != Some(files.dir.as_path()) {
                 return Err(bad());

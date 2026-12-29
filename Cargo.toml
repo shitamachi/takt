@@ -48,3 +48,4 @@ openraft = { version = "=0.10.2", default-features=false, features=["serde","tok
 futures-util = "0.3"
 futures-executor = "0.3"
 arc-swap = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

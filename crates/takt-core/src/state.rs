@@ -87,6 +87,7 @@ pub(crate) enum Change {
     Definition(Monitor, Box<Definition>),
     AcceptedJob(Box<Job>, u64),
     AcceptedReceipt(JobId, Box<RequestReceipt>, u64),
+    Topology(Bytes),
 }
 #[derive(Serialize, Deserialize)]
 pub struct CommittedDelta {
@@ -227,10 +228,14 @@ pub struct ShardState {
     monitor_counts: Map<KindId, MonitorCounts>,
     counters: ShardMetricsSnapshot,
     published: MetricsReader,
+    pub(crate) topology: Option<Bytes>,
     pub(crate) catalog: Catalog,
     pub(crate) cut: Option<SnapshotCut>,
 }
 impl ShardState {
+    pub fn topology(&self) -> Option<&Bytes> {
+        self.topology.as_ref()
+    }
     pub fn new(shard: ShardId, config: BudgetConfig) -> Result<Self, CoreError> {
         let mut classes = Map::default();
         classes.insert(String::new(), ClassId(0));
@@ -269,6 +274,7 @@ impl ShardState {
             published: MetricsReader(Arc::new(ArcSwap::from_pointee(
                 ShardMetricsSnapshot::default(),
             ))),
+            topology: None,
             catalog: Catalog::default(),
             cut: None,
         })
@@ -560,6 +566,7 @@ impl ShardState {
     pub(crate) fn apply_change(&mut self, change: &Change) {
         self.track(change);
         match change {
+            Change::Topology(b) => self.topology = Some(b.clone()),
             Change::Kind(id, s) => {
                 self.kind_names.push(s.clone());
                 self.kinds.insert(s.clone(), *id);

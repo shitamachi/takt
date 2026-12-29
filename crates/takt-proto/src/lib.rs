@@ -30,3 +30,4 @@ redact!(
     OutcomePermanentFailure,
     JobSummary
 );
+pub mod route;

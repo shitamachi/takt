@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+xxhash-rust.workspace = true
 takt-core.workspace = true
 takt-governor.workspace = true
 prost.workspace = true

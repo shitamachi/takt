@@ -258,3 +258,13 @@ Committed writes already cross a quorum. ReadIndex protects strong reads
 and a duplicate submission that returns without writing. One-hop forwarding
 has a bounded request deadline, the same wire size limits as local requests
 and records the ingress RPC outcome including redirects.
+
+### Phase 2b routing
+
+Shard 0 is reserved for topology and membership. Data RPCs with a numeric
+selector use 1 as the default. Keyed RPCs use the original string ID when
+the key is empty. Use the same key for later reads and cancellation.
+Workers register one stream per data shard. Credits are per stream.
+A cross-shard EmitBatch fails before staging any child. Pool routes are
+part of the versioned topology. Private reservation traffic shares the
+internal Raft listener and its authentication policy.

@@ -107,6 +107,15 @@ impl<'a> TxOverlay<'a> {
             attempt: AttemptId(last.0.checked_add(1).ok_or(CoreError::Invalid)?),
         })
     }
+    pub fn set_topology(&mut self, bytes: Bytes) -> Result<StageResult, CoreError> {
+        valid(
+            self.base.shard.0 == 0
+                && (1..=1048576).contains(&bytes.len())
+                && self.batch.changes.is_empty(),
+        )?;
+        self.batch.changes.push(Change::Topology(bytes));
+        Ok(StageResult::Applied)
+    }
     pub fn policy_id(&self, name: &str) -> Option<PolicyId> {
         self.base.policy_id(name)
     }
@@ -198,7 +207,8 @@ impl<'a> TxOverlay<'a> {
                         self.receipts.insert(*id, r);
                     }
                 }
-                Change::Definition(..)
+                Change::Topology(_)
+                | Change::Definition(..)
                 | Change::AcceptedReceipt(..)
                 | Change::AcceptedJob(..)
                 | Change::UpdateJob(..) => (), // Only produced during the merge below.

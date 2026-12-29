@@ -1575,6 +1575,10 @@ var ClusterService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	RaftInternalService_Health_FullMethodName          = "/takt.v1.RaftInternalService/Health"
+	RaftInternalService_Reserve_FullMethodName         = "/takt.v1.RaftInternalService/Reserve"
+	RaftInternalService_CloseLease_FullMethodName      = "/takt.v1.RaftInternalService/CloseLease"
+	RaftInternalService_Reconfigure_FullMethodName     = "/takt.v1.RaftInternalService/Reconfigure"
 	RaftInternalService_AppendEntries_FullMethodName   = "/takt.v1.RaftInternalService/AppendEntries"
 	RaftInternalService_Vote_FullMethodName            = "/takt.v1.RaftInternalService/Vote"
 	RaftInternalService_PreVote_FullMethodName         = "/takt.v1.RaftInternalService/PreVote"
@@ -1588,6 +1592,10 @@ const (
 //
 // Private replication protocol. Never expose this service on the public port.
 type RaftInternalServiceClient interface {
+	Health(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	Reserve(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	CloseLease(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
+	Reconfigure(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	AppendEntries(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	Vote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	PreVote(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
@@ -1601,6 +1609,46 @@ type raftInternalServiceClient struct {
 
 func NewRaftInternalServiceClient(cc grpc.ClientConnInterface) RaftInternalServiceClient {
 	return &raftInternalServiceClient{cc}
+}
+
+func (c *raftInternalServiceClient) Health(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_Health_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) Reserve(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_Reserve_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) CloseLease(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_CloseLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftInternalServiceClient) Reconfigure(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_Reconfigure_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *raftInternalServiceClient) AppendEntries(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
@@ -1662,6 +1710,10 @@ type RaftInternalService_InstallSnapshotClient = grpc.ClientStreamingClient[Raft
 //
 // Private replication protocol. Never expose this service on the public port.
 type RaftInternalServiceServer interface {
+	Health(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	Reserve(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	CloseLease(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
+	Reconfigure(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	AppendEntries(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	Vote(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	PreVote(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
@@ -1677,6 +1729,18 @@ type RaftInternalServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedRaftInternalServiceServer struct{}
 
+func (UnimplementedRaftInternalServiceServer) Health(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method Health not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) Reserve(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method Reserve not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) CloseLease(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method CloseLease not implemented")
+}
+func (UnimplementedRaftInternalServiceServer) Reconfigure(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method Reconfigure not implemented")
+}
 func (UnimplementedRaftInternalServiceServer) AppendEntries(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
 	return nil, status.Error(codes.Unimplemented, "method AppendEntries not implemented")
 }
@@ -1711,6 +1775,78 @@ func RegisterRaftInternalServiceServer(s grpc.ServiceRegistrar, srv RaftInternal
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&RaftInternalService_ServiceDesc, srv)
+}
+
+func _RaftInternalService_Health_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).Health(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_Health_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).Health(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_Reserve_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).Reserve(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_Reserve_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).Reserve(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_CloseLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).CloseLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_CloseLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).CloseLease(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftInternalService_Reconfigure_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).Reconfigure(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_Reconfigure_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).Reconfigure(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _RaftInternalService_AppendEntries_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -1799,6 +1935,22 @@ var RaftInternalService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "takt.v1.RaftInternalService",
 	HandlerType: (*RaftInternalServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Health",
+			Handler:    _RaftInternalService_Health_Handler,
+		},
+		{
+			MethodName: "Reserve",
+			Handler:    _RaftInternalService_Reserve_Handler,
+		},
+		{
+			MethodName: "CloseLease",
+			Handler:    _RaftInternalService_CloseLease_Handler,
+		},
+		{
+			MethodName: "Reconfigure",
+			Handler:    _RaftInternalService_Reconfigure_Handler,
+		},
 		{
 			MethodName: "AppendEntries",
 			Handler:    _RaftInternalService_AppendEntries_Handler,

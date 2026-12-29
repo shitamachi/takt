@@ -24,16 +24,16 @@ pub const MAX: usize = 36 << 20;
 fn unreachable() -> Unreachable<Types> {
     Unreachable::from_string("peer unavailable")
 }
-fn encode<T: Serialize>(cid: &str, v: &T) -> Result<Frame, Status> {
+pub(super) fn encode<T: Serialize>(cid: &str, shard: u32, v: &T) -> Result<Frame, Status> {
     Ok(Frame {
         cluster_id: cid.into(),
-        shard_id: 1,
+        shard_id: shard,
         message: postcard::to_stdvec(v).map_err(|_| Status::internal("encoding"))?,
         ..Default::default()
     })
 }
-fn decode<T: DeserializeOwned>(cid: &str, f: &Frame) -> Result<T, Status> {
-    if f.shard_id != 1 || f.cluster_id != cid {
+fn decode<T: DeserializeOwned>(cid: &str, shard: u32, f: &Frame) -> Result<T, Status> {
+    if f.shard_id != shard || f.cluster_id != cid {
         return Err(Status::permission_denied("wrong group"));
     }
     let (v, tail) = postcard::take_from_bytes(&f.message)
@@ -45,18 +45,27 @@ fn decode<T: DeserializeOwned>(cid: &str, f: &Frame) -> Result<T, Status> {
 }
 
 pub struct Network {
+    pub shard: u32,
+    pub listen: SocketAddr,
+    pub tls: Option<ClientTlsConfig>,
     pub channels: BTreeMap<u64, Channel>,
     pub cid: String,
 }
 pub struct Peer {
+    shard: u32,
     channel: Option<Channel>,
     cid: String,
 }
 impl RaftNetworkFactory<Types> for Network {
     type Network = Peer;
-    async fn new_client(&mut self, target: u64, _: &BasicNode) -> Peer {
+    async fn new_client(&mut self, target: u64, node: &BasicNode) -> Peer {
         Peer {
-            channel: self.channels.get(&target).cloned(),
+            shard: self.shard,
+            channel: self
+                .channels
+                .get(&target)
+                .cloned()
+                .or_else(|| raft_endpoint(self.listen, &node.addr, self.tls.clone()).ok()),
             cid: self.cid.clone(),
         }
     }
@@ -70,14 +79,15 @@ impl Peer {
 }
 macro_rules! send {
     ($peer:ident,$method:ident,$msg:ident,$opt:ident) => {{
-        let mut req = Request::new(encode(&$peer.cid, &$msg).map_err(|_| unreachable())?);
+        let mut req =
+            Request::new(encode(&$peer.cid, $peer.shard, &$msg).map_err(|_| unreachable())?);
         req.set_timeout($opt.hard_ttl());
         let f = tokio::time::timeout($opt.hard_ttl(), $peer.client()?.$method(req))
             .await
             .map_err(|_| unreachable())?
             .map_err(|_| unreachable())?
             .into_inner();
-        decode(&$peer.cid, &f).map_err(|_| unreachable())?
+        decode(&$peer.cid, $peer.shard, &f).map_err(|_| unreachable())?
     }};
 }
 impl RaftNetworkV2<Types> for Peer {
@@ -110,10 +120,11 @@ impl RaftNetworkV2<Types> for Peer {
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        let shard = self.shard;
         let mut client = self.client()?;
         let (tx, rx) = tokio::sync::mpsc::channel(3);
-        let head =
-            encode(&self.cid, &(vote, s.meta, s.snapshot.meta)).map_err(|_| unreachable())?;
+        let head = encode(&self.cid, shard, &(vote, s.meta, s.snapshot.meta))
+            .map_err(|_| unreachable())?;
         let cid = self.cid.clone();
         let mut file = tokio::fs::File::from_std(s.snapshot.file);
         tokio::spawn(async move {
@@ -133,7 +144,7 @@ impl RaftNetworkV2<Types> for Peer {
                 if tx
                     .send(Frame {
                         cluster_id: cid.clone(),
-                        shard_id: 1,
+                        shard_id: shard,
                         chunk,
                         offset,
                         ..Default::default()
@@ -151,7 +162,7 @@ impl RaftNetworkV2<Types> for Peer {
             e=cancel=>Err(e.into()),
             r=tokio::time::timeout(option.hard_ttl(),client.install_snapshot(stream))=>{
                 let frame=r.map_err(|_|unreachable())?.map_err(|_|unreachable())?.into_inner();
-                Ok(decode(&self.cid,&frame).map_err(|_|unreachable())?)
+                Ok(decode(&self.cid,shard,&frame).map_err(|_|unreachable())?)
             }
         }
     }
@@ -159,8 +170,13 @@ impl RaftNetworkV2<Types> for Peer {
 #[derive(Clone)]
 pub struct Internal {
     pub root: PathBuf,
-    pub raft: Raft,
+    pub(super) replicas: Arc<BTreeMap<u32, Replica>>,
+    pub(super) dir: Arc<Directory>,
+    pub governor: takt_governor::Governor,
     pub cid: String,
+}
+pub struct Replica {
+    pub raft: Raft,
     pub installs: Arc<AtomicU64>,
 }
 fn failed<T>(_: T) -> Status {
@@ -168,51 +184,90 @@ fn failed<T>(_: T) -> Status {
 }
 #[tonic::async_trait]
 impl RaftInternalService for Internal {
+    async fn health(&self, r: Request<Frame>) -> Reply {
+        let _: () = decode(&self.cid, 0, r.get_ref())?;
+        Ok(Response::new(encode(&self.cid, 0, &self.dir.id)?))
+    }
+    async fn reserve(&self, r: Request<Frame>) -> Reply {
+        let shard = r.get_ref().shard_id;
+        let req: pools::Reserve = decode(&self.cid, shard, r.get_ref())?;
+        self.dir.reserve(&self.governor, shard, req).await?;
+        Ok(Response::new(encode(&self.cid, shard, &())?))
+    }
+    async fn close_lease(&self, r: Request<Frame>) -> Reply {
+        let shard = r.get_ref().shard_id;
+        let (id, token): (_, takt_core::FencingToken) = decode(&self.cid, shard, r.get_ref())?;
+        if shard == 0 || shard > self.dir.total || token.shard.0 != shard || self.dir.total == 1 {
+            return Err(crate::cross_shard());
+        }
+        self.governor.close(takt_governor::LeaseKey { id, token });
+        Ok(Response::new(encode(&self.cid, shard, &())?))
+    }
+    async fn reconfigure(&self, r: Request<Frame>) -> Reply {
+        let shard = r.get_ref().shard_id;
+        if self.dir.total == 1 {
+            return Err(crate::cross_shard());
+        }
+        let edit = decode(&self.cid, shard, r.get_ref())?;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        directory::edit(&group.raft, edit).await?;
+        Ok(Response::new(encode(&self.cid, shard, &())?))
+    }
     async fn vote(&self, r: Request<Frame>) -> Reply {
-        let v = self
+        let shard = r.get_ref().shard_id;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        let v = group
             .raft
-            .vote(decode(&self.cid, r.get_ref())?)
+            .vote(decode(&self.cid, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, &v)?))
+        Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
     async fn pre_vote(&self, r: Request<Frame>) -> Reply {
-        let v = self
+        let shard = r.get_ref().shard_id;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        let v = group
             .raft
-            .pre_vote(decode(&self.cid, r.get_ref())?)
+            .pre_vote(decode(&self.cid, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, &v)?))
+        Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
     async fn append_entries(&self, r: Request<Frame>) -> Reply {
-        let v: WireResult = self
+        let shard = r.get_ref().shard_id;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        let v: WireResult = group
             .raft
-            .append_entries(decode(&self.cid, r.get_ref())?)
+            .append_entries(decode(&self.cid, shard, r.get_ref())?)
             .await
             .map_err(failed)?
             .map_err(Into::into);
-        Ok(Response::new(encode(&self.cid, &v)?))
+        Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
     async fn transfer_leader(&self, r: Request<Frame>) -> Reply {
-        let v = self
+        let shard = r.get_ref().shard_id;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        let v = group
             .raft
-            .handle_transfer_leader(decode(&self.cid, r.get_ref())?)
+            .handle_transfer_leader(decode(&self.cid, shard, r.get_ref())?)
             .await
             .map_err(failed)?;
-        Ok(Response::new(encode(&self.cid, &v)?))
+        Ok(Response::new(encode(&self.cid, shard, &v)?))
     }
     async fn install_snapshot(&self, r: Request<tonic::Streaming<Frame>>) -> Reply {
         let mut stream = r.into_inner();
         let invalid = || Status::invalid_argument("invalid snapshot stream");
         let first = stream.message().await?.ok_or_else(invalid)?;
-        let (vote, meta, image): (Vote, Meta, ImageMeta) = decode(&self.cid, &first)?;
+        let shard = first.shard_id;
+        let group = self.replicas.get(&shard).ok_or_else(crate::cross_shard)?;
+        let (vote, meta, image): (Vote, Meta, ImageMeta) = decode(&self.cid, shard, &first)?;
         let checks = image.checks;
         if !first.chunk.is_empty() || first.offset != 0 || checks.0 == 0 {
             return Err(invalid());
         }
         let root = self.root.clone();
         let (tmp, writer) = tokio::task::spawn_blocking(move || {
-            let tmp = Image::staging_file(&root)?;
+            let tmp = Image::stage(&root, takt_core::ShardId(shard))?;
             let writer = tmp.reopen()?;
             Ok::<_, std::io::Error>((tmp, writer))
         })
@@ -223,7 +278,7 @@ impl RaftInternalService for Internal {
         let mut at = 0u64;
         let mut hash = sha2::Sha256::new();
         while let Some(f) = stream.message().await? {
-            if f.shard_id != 1
+            if f.shard_id != shard
                 || f.cluster_id != self.cid
                 || f.offset != at
                 || f.chunk.is_empty()
@@ -245,12 +300,12 @@ impl RaftInternalService for Internal {
         file.flush().await.map_err(failed)?;
         drop(file);
         let snapshot = Image::received(tmp, image);
-        let resp = self
+        let resp = group
             .raft
             .install_full_snapshot(vote, openraft::Snapshot { meta, snapshot })
             .await
             .map_err(failed)?;
-        self.installs.fetch_add(1, Ordering::Release);
-        Ok(Response::new(encode(&self.cid, &resp)?))
+        group.installs.fetch_add(1, Ordering::Release);
+        Ok(Response::new(encode(&self.cid, shard, &resp)?))
     }
 }

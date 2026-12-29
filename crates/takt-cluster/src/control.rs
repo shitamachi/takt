@@ -1,9 +1,10 @@
-use crate::{Engine, Error, Result, runtime::Actor, selector};
+use crate::{Engine, Error, Result, runtime::Actor};
 use takt_core::{
     self as c, Command,
     CoreError::{Conflict, Invalid, Missing},
     Entity, JobId, MonitorId, StageResult,
 };
+use takt_proto::route::Route;
 use takt_proto::{
     decode::{self, uuid},
     v1::*,
@@ -45,15 +46,20 @@ impl Engine {
 // dispatch and snapshot triggers also have no linearizable read to serve.
 macro_rules! route {
     ($engine:ident,$request:ident,$method:ident,write) => {
-        route!(@leader,$engine,$request,$method,false);
+        route!(@leader,$engine,$request,$method,false,false);
     };
     ($engine:ident,$request:ident,$method:ident,$eventual:expr) => {
-        if !$eventual {
-            route!(@leader,$engine,$request,$method,true);
-        }
+        route!(@leader,$engine,$request,$method,true,$eventual);
     };
-    (@leader,$engine:ident,$request:ident,$method:ident,$barrier:literal) => {
-        if let Some(cluster) = &$engine.cluster {
+    (@leader,$engine:ident,$request:ident,$method:ident,$barrier:literal,$eventual:expr) => {
+        if let Some(groups)=&$engine.fleet {
+            let id=$request.get_ref().target($engine.total());
+            if id==0 {return Err(crate::cross_shard())}
+            let child=groups.get(&id).ok_or_else(crate::cross_shard)?;
+            return child.$method($request).await
+        }
+        if $request.get_ref().target($engine.total())!=$engine.shard(){return Err(crate::cross_shard())}
+        if let Some(cluster) = &$engine.cluster && !$eventual {
             let start = std::time::Instant::now();
             if !cluster.serving() {
                 let mut request = $request;
@@ -81,7 +87,6 @@ impl control_service_server::ControlService for Engine {
         route!(self, request, put_policy, write);
         let r = request.into_inner();
         self.control_rpc("put_policy", move |a| {
-            selector(r.shard_id)?;
             a.port.transact(|tx| {
                 let policy = decode::policy(tx, r.policy.ok_or(Invalid)?)?;
                 Ok(tx.stage(Command::PutPolicy(policy))?)
@@ -102,7 +107,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("list_policies", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             let mut policies = s
                 .policies()
@@ -184,7 +189,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("get_monitors", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             check((1..=64).contains(&r.ids.len()))?;
             let mut monitors = Vec::new();
@@ -211,7 +216,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("list_monitors", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             let n = limit(r.limit, 256)?;
             let after = r.after_id.as_deref().map(monitor).transpose()?;
@@ -320,7 +325,6 @@ impl control_service_server::ControlService for Engine {
         route!(self, request, reclaim_jobs, write);
         let r = request.into_inner();
         self.control_rpc("reclaim_jobs", move |a| {
-            selector(r.shard_id)?;
             let n = limit(r.limit, 1024)?;
             let mut reclaimed = 0;
             let v = a.port.transact(|tx| {
@@ -390,7 +394,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("get_failed_exclusive", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             let j = s
                 .owner(&r.exclusive_key)
@@ -414,7 +418,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("list_jobs", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             let n = limit(r.limit, 256)?;
             let after = r.after_id.as_deref().map(job).transpose()?;
@@ -481,7 +485,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("list_requests", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             let n = limit(r.limit, 100)?;
             let before = r.before_job_id.as_deref().map(job).transpose()?;
@@ -525,7 +529,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("get_quota_usage", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             consistency(r.consistency)?;
             check((1..=64).contains(&r.pools.len()))?;
             let pools = r
@@ -555,10 +559,9 @@ impl control_service_server::ControlService for Engine {
         request: Request<GetAdmissionBudgetsRequest>,
     ) -> std::result::Result<Response<GetAdmissionBudgetsResponse>, Status> {
         route!(self, request, get_admission_budgets, false);
-        let r = request.into_inner();
         self.control_rpc("get_admission_budgets", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             let counters = s.metrics().load();
             let mut budgets = Vec::new();
             let mut unfilled = 0;
@@ -606,7 +609,7 @@ impl control_service_server::ControlService for Engine {
         let r = request.into_inner();
         self.control_rpc("set_dispatch", move |a| {
             let s = &a.port.state;
-            selector(r.shard_id)?;
+
             a.dispatch = r.enabled;
             Ok(SetDispatchResponse {
                 position: Some(view::position(s)),
@@ -622,7 +625,6 @@ impl control_service_server::ControlService for Engine {
         route!(self, r, trigger_snapshot, write);
         let start = std::time::Instant::now();
         let result = async {
-            selector(r.into_inner().shard_id)?;
             Ok(Response::new(TriggerSnapshotResponse {
                 snapshot_position: Some(self.snapshot().await?),
             }))

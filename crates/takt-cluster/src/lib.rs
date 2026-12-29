@@ -19,6 +19,8 @@ use takt_storage::StorageError;
 use tonic::{Code, Status};
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 pub enum Error {
+    #[error("cross-shard mutation rejected")]
+    CrossShard,
     #[error(transparent)]
     Core(#[from] CoreError),
     #[error(transparent)]
@@ -42,6 +44,7 @@ fn admission(c: AdmissionCause) -> Status {
 impl From<Error> for Status {
     fn from(e: Error) -> Status {
         let code = match e {
+            Error::CrossShard => return cross_shard(),
             Error::Core(CoreError::Missing) => Code::NotFound,
             Error::Core(CoreError::Conflict) => Code::AlreadyExists,
             Error::Core(CoreError::RevisionConflict | CoreError::NotReady) => Code::Aborted,
@@ -86,4 +89,8 @@ pub(crate) fn selector(shard: u32) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn cross_shard() -> Status {
+    Status::invalid_argument("cross-shard mutation rejected")
 }

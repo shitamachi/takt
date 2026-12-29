@@ -30,12 +30,46 @@ func (w Worker) Run(ctx context.Context) error {
 	if w.Client == nil || len(w.Handlers) == 0 || w.Credits == 0 || w.Credits > 4096 {
 		return ErrInvalid
 	}
+	if r := w.Client.routes; r.ha {
+		for attempt := 0; ; attempt++ {
+			r.refresh(ctx)
+			r.mu.RLock()
+			discovered := r.total != 0
+			r.mu.RUnlock()
+			if discovered {
+				break
+			}
+			if !backoff(ctx, attempt) {
+				return nil
+			}
+		}
+	}
+	count := w.Client.routes.count()
+	if count == 1 {
+		return w.runShard(ctx, 1)
+	}
+	pool, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, count)
+	for shard := uint32(1); shard <= count; shard++ {
+		go func() { done <- w.runShard(pool, shard) }()
+	}
+	var first error
+	for range count {
+		if err := <-done; err != nil && first == nil {
+			first = err
+			cancel()
+		}
+	}
+	return first
+}
+func (w Worker) runShard(ctx context.Context, shard uint32) error {
 	for attempt := 0; ; attempt++ {
 		r := w.Client.routes
-		if r.ha {
+		if r.ha && attempt > 0 {
 			r.refresh(ctx)
 		}
-		err := w.session(ctx, r.current(), &attempt)
+		err := w.session(ctx, r.connection(shard, ""), &attempt, shard)
 		if !r.ha || err != ErrSession {
 			return err
 		}
@@ -44,14 +78,14 @@ func (w Worker) Run(ctx context.Context) error {
 		}
 	}
 }
-func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int) error {
+func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int, shard uint32) error {
 	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
 	defer closeStream()
 	stream, err := v1.NewWorkerServiceClient(conn).Session(streamCtx)
 	if err != nil {
 		return sessionError(err)
 	}
-	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: 1}
+	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: shard}
 	for k, h := range w.Handlers {
 		if h == nil {
 			return ErrInvalid
@@ -102,7 +136,7 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 		case e := <-events:
 			if e.err != nil {
 				if hint := redirect(stream.Trailer()); hint != nil {
-					w.Client.routes.accept(hint.addr, hint.epoch)
+					w.Client.routes.accept(hint, "")
 				}
 				if registered && e.err == io.EOF && drain == nil && len(active) == 0 {
 					return nil
@@ -117,7 +151,7 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 				registered = true
 				*attempt = 0
 				if w.Client.routes.ha {
-					go w.Client.routes.watch(streamCtx, conn, closeStream)
+					go w.Client.routes.watch(streamCtx, conn, closeStream, shard)
 				}
 				interval := time.Duration(p.Registered.HeartbeatIntervalMs) * time.Millisecond
 				if interval <= 0 {
@@ -141,7 +175,7 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 				active[d.LeaseId] = cancel
 				go func() {
 					defer cancel()
-					inv := Invocation{ID: d.EntityId, Kind: d.Kind, Namespace: d.Namespace, EntityKind: d.EntityKind, Window: d.MonitorWindow, Revision: d.MonitorRevision, LeaseID: d.LeaseId, DeadlineMS: d.DeadlineMs, PayloadVersion: d.PayloadVersion, Payload: d.Payload, Checkpoint: d.Checkpoint, Governor: &GovernorClient{v1.NewGovernorServiceClient(conn), d.LeaseId, d.FencingToken}}
+					inv := Invocation{ID: d.EntityId, Kind: d.Kind, Namespace: d.Namespace, EntityKind: d.EntityKind, Window: d.MonitorWindow, Revision: d.MonitorRevision, LeaseID: d.LeaseId, DeadlineMS: d.DeadlineMs, PayloadVersion: d.PayloadVersion, Payload: d.Payload, Checkpoint: d.Checkpoint, Governor: &GovernorClient{v1.NewGovernorServiceClient(w.Client.routes), d.LeaseId, d.FencingToken}}
 					o, err := handler(run, inv)
 					if err != nil || o.value == nil {
 						o = Retryable(nil)

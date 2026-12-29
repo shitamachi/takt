@@ -6,6 +6,24 @@ use wire::{
     engine_frame::Payload as E, governor_service_client::GovernorServiceClient, outcome::Kind as K,
     worker_frame::Payload as W,
 };
+// Only an explicit pre-execution redirect permits replay of these calls.
+macro_rules! owner_call {
+    ($routes:expr,$pool:expr,$method:ident,$request:expr) => {{
+        let pool = $pool;
+        let request = $request;
+        match GovernorServiceClient::new($routes.owner(pool))
+            .$method(request.clone())
+            .await
+        {
+            Err(s) if $routes.redirect_pool(pool, &s) => {
+                GovernorServiceClient::new($routes.owner(pool))
+                    .$method(request)
+                    .await
+            }
+            result => result,
+        }
+    }};
+}
 pub struct Outcome(pub wire::Outcome);
 impl Outcome {
     pub fn new(kind: K) -> Self {
@@ -42,7 +60,7 @@ type Handlers = HashMap<String, Arc<dyn Fn(ExecutionContext, Bytes) -> JobFuture
 #[derive(Clone)]
 enum Transport {
     Local(Engine),
-    Remote(Connection),
+    Remote(Connection, RemoteClient),
 }
 pub struct ExecutionContext {
     pub dispatch: wire::EngineDispatch,
@@ -83,7 +101,7 @@ impl GovernorClient {
                 .acquire_batch(self.key, ds, wait)
                 .await
                 .map_err(|e| Error::from(Status::from(takt_cluster::Error::from(e)))),
-            Transport::Remote(c) => {
+            Transport::Remote(_, routes) => {
                 let demands = ds
                     .iter()
                     .map(|d| wire::AcquireDemand {
@@ -93,8 +111,11 @@ impl GovernorClient {
                         scoped: d.scoped,
                     })
                     .collect();
-                let r = GovernorServiceClient::new(c.clone())
-                    .acquire_batch(wire::AcquireBatchRequest {
+                let r = owner_call!(
+                    routes,
+                    ds.first().map_or("", |d| d.pool.as_str()),
+                    acquire_batch,
+                    wire::AcquireBatchRequest {
                         lease_id: self.key.id,
                         fencing_token: Some(takt_proto::view::token(self.key.token)),
                         demands,
@@ -103,8 +124,8 @@ impl GovernorClient {
                         } else {
                             wire::AcquireWaitMode::NonBlocking
                         } as i32,
-                    })
-                    .await?;
+                    }
+                )?;
                 Ok(r.into_inner()
                     .grants
                     .into_iter()
@@ -123,21 +144,24 @@ impl GovernorClient {
                     .governor
                     .report(self.key, &g.pool, g.ticket, outcome)
                     .map_err(takt_cluster::Error::from)?,
-                Transport::Remote(c) => {
+                Transport::Remote(_, routes) => {
                     let o = match outcome {
                         CallOutcome::Healthy => wire::CallOutcome::Healthy,
                         CallOutcome::ResourceFailure => wire::CallOutcome::ResourceFailure,
                         CallOutcome::Neutral => wire::CallOutcome::Neutral,
                     };
-                    GovernorServiceClient::new(c.clone())
-                        .report_call(wire::ReportCallRequest {
+                    owner_call!(
+                        routes,
+                        &g.pool,
+                        report_call,
+                        wire::ReportCallRequest {
                             lease_id: self.key.id,
                             fencing_token: Some(takt_proto::view::token(self.key.token)),
                             pool: g.pool.clone(),
                             ticket: g.ticket,
                             outcome: o as i32,
-                        })
-                        .await?;
+                        }
+                    )?;
                 }
             }
         }
@@ -149,14 +173,17 @@ impl GovernorClient {
                 .governor
                 .release(self.key, pool)
                 .map_err(takt_cluster::Error::from)?,
-            Transport::Remote(c) => {
-                GovernorServiceClient::new(c.clone())
-                    .release_resource(wire::ReleaseResourceRequest {
+            Transport::Remote(_, routes) => {
+                owner_call!(
+                    routes,
+                    pool,
+                    release_resource,
+                    wire::ReleaseResourceRequest {
                         lease_id: self.key.id,
                         fencing_token: Some(takt_proto::view::token(self.key.token)),
                         pool: pool.to_owned(),
-                    })
-                    .await?;
+                    }
+                )?;
             }
         }
         Ok(())
@@ -254,20 +281,36 @@ impl RemoteWorker {
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
+        tokio::select! {_=stop.cancelled()=>return Ok(()),_=routes.discover()=>{}}
+        let mut sessions = tokio::task::JoinSet::new();
+        for shard in 1..=routes.total() {
+            sessions.spawn(Self::session(
+                self.worker.clone(),
+                routes.group(shard),
+                stop.clone(),
+            ));
+        }
+        while let Some(done) = sessions.join_next().await {
+            done.map_err(|_| Error::Interrupted)??;
+        }
+        Ok(())
+    }
+    async fn session(worker: Worker, routes: RemoteClient, stop: CancellationToken) -> Result<()> {
         let mut attempt = 0;
         loop {
             let conn = routes.current();
             if !routes.ha() {
-                return self
-                    .worker
-                    .start(Transport::Remote(conn), stop)
+                return worker
+                    .start(Transport::Remote(conn, routes.clone()), stop)
                     .await?
                     .await;
             }
-            let result = match self
-                .worker
+            let result = match worker
                 .clone()
-                .start(Transport::Remote(conn.clone()), stop.clone())
+                .start(
+                    Transport::Remote(conn.clone(), routes.clone()),
+                    stop.clone(),
+                )
                 .await
             {
                 Err(err) => Err(err),
@@ -348,7 +391,10 @@ impl Worker {
         let (tx, rx) = mpsc::channel(64);
         let register = wire::WorkerRegister {
             worker_id: self.id,
-            shard_id: 1,
+            shard_id: match &t {
+                Transport::Local(_) => 1,
+                Transport::Remote(_, r) => r.1,
+            },
             kinds: self.handlers.keys().cloned().collect(),
             max_credits: self.credits,
             ..Default::default()
@@ -361,7 +407,7 @@ impl Worker {
         let rx = ReceiverStream::new(rx);
         let mut frames: Frames = match &t {
             Transport::Local(e) => Box::pin(e.session_stream(rx.map(Ok)).await?),
-            Transport::Remote(c) => Box::pin(
+            Transport::Remote(c, _) => Box::pin(
                 wire::worker_service_client::WorkerServiceClient::new(c.clone())
                     .max_decoding_message_size(takt_proto::INPUT)
                     .max_encoding_message_size(takt_proto::INPUT)

@@ -1,5 +1,17 @@
 use openraft::Instant as _;
+mod directory;
 mod network;
+mod pools;
+use directory::Directory;
+pub(crate) type Fleet = BTreeMap<u32, Engine>;
+impl Engine {
+    pub(crate) fn shard(&self) -> u32 {
+        self.cluster.as_ref().map_or(1, |c| c.shard)
+    }
+    pub(crate) fn total(&self) -> u32 {
+        self.cluster.as_ref().map_or(1, |c| c.dir.total)
+    }
+}
 use sha2::Digest;
 use std::{
     collections::BTreeMap,
@@ -29,6 +41,8 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Server, ServerTlsConf
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
+    #[serde(default)]
+    pub zone: String,
     pub id: u64,
     pub client_addr: String,
     pub raft_addr: String,
@@ -36,6 +50,9 @@ pub struct Member {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
+    pub total_shards: Option<u32>,
+    #[serde(default)]
+    pub join_only: bool,
     pub node_id: u64,
     pub cluster_id: String,
     pub members: Vec<Member>,
@@ -49,6 +66,8 @@ pub struct ClusterConfig {
 }
 pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Cluster {
+    shard: u32,
+    dir: Arc<Directory>,
     #[cfg(test)]
     read_indexes: AtomicU64,
     id: u64,
@@ -163,7 +182,7 @@ impl Cluster {
                 if let Some(id) = rx.borrow_watched().snapshot.filter(|id| id.index >= target) {
                     return Ok(LogPosition {
                         log_index: id.index,
-                        shard_id: 1,
+                        shard_id: self.shard,
                         term: id.leader_id.term,
                     });
                 }
@@ -283,13 +302,20 @@ impl Engine {
             clients.insert(n.id, endpoint(&n.client_addr, public_tls.clone())?);
             nodes.push(NodeInfo {
                 node_id: n.id,
+                zone: n.zone.clone(),
                 client_addr: n.client_addr.clone(),
                 raft_addr: n.raft_addr.clone(),
                 ..Default::default()
             })
         }
-        if !(1..=128).contains(&ha.cluster_id.len())
-            || !matches!(nodes.len(), 1 | 3)
+        let total = ha.total_shards.unwrap_or(1);
+        if !(1..=128).contains(&total)
+            || !(1..=128).contains(&ha.cluster_id.len())
+            || !(if total == 1 {
+                matches!(nodes.len(), 1 | 3) && !ha.join_only
+            } else {
+                (3..=15).contains(&nodes.len())
+            })
             || !members.contains_key(&id)
             || !members.contains_key(&ha.bootstrap_node)
         {
@@ -299,105 +325,183 @@ impl Engine {
             .await
             .map_err(closed)?;
         let mut server = Server::builder();
+        let peer_tls = tls.as_ref().map(|(_, v)| v.clone());
         if let Some((tls, _)) = tls {
             server = server.tls_config(tls).map_err(invalid)?;
         }
-        let (link, mut rx) = mpsc::unbounded_channel();
-        let root = cfg.data_dir.clone();
-        let receive_root = root.clone();
-        let storage = cfg.storage.clone();
-        let identity = postcard::to_stdvec(&(
-            &ha.cluster_id,
-            id,
-            &ha.members,
-            ha.bootstrap_node,
-            &storage.budget,
-        ))
-        .map_err(invalid)?;
+        let root_dir = cfg.data_dir.clone();
         let governor = takt_governor::Governor::new(cfg.pools.clone())?;
-        let probes = Probes::new(&governor, true);
-        let observer = probes.wal_observer();
-        let (log, sm, mut state) = tokio::task::spawn_blocking(move || {
-            let log = TaktLogStore::open_with_observer(
-                LocalDisk,
-                &root,
-                &identity,
-                storage.segment_bytes,
-                Some(observer),
-            )?;
-            let (sm, state) = TaktStateMachine::open(&root, storage.budget, link)?;
-            Ok::<_, std::io::Error>((log, sm, state))
-        })
-        .await
-        .map_err(closed)?
-        .map_err(closed)?;
-        let logs = ha.snapshot_logs.unwrap_or(10000);
-        let rc = openraft::Config {
-            cluster_name: ha.cluster_id.clone(),
-            heartbeat_interval: 60,
-            election_timeout_min: 220,
-            election_timeout_max: 450,
-            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(logs),
-            replication_lag_threshold: logs.saturating_mul(2),
-            max_in_snapshot_log_to_keep: 0,
-            purge_batch_size: 1,
-            install_snapshot_timeout: 60000,
-            max_payload_entries: 8,
-            enable_pre_vote: Some(true),
-            enable_leader_restore: Some(false),
-            quorum_loss_probe_interval: Some(900),
-            ..Default::default()
-        }
-        .validate()
-        .map_err(invalid)?;
-        let network = network::Network {
-            channels,
-            cid: ha.cluster_id.clone(),
+        let first = u32::from(total == 1);
+        let dir = Arc::new(Directory::new(
+            &ha,
+            nodes.clone(),
+            channels.clone(),
+            peer_tls.clone(),
+            listen,
+            public_tls,
+            cfg.pools.clone(),
+        ));
+        let mut groups = Fleet::new();
+        let mut replicas = BTreeMap::new();
+        let mut initializers = Vec::new();
+        let base = ha
+            .members
+            .iter()
+            .position(|n| n.id == ha.bootstrap_node)
+            .ok_or(Error::Closed)?;
+        let commits = if total > 1 {
+            let root = root_dir.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    takt_storage::raft::CommitLog::open(LocalDisk, &root)
+                })
+                .await
+                .map_err(closed)?
+                .map_err(closed)?,
+            )
+        } else {
+            None
         };
-        let create = Raft::new(id, Arc::new(rc), network, log, sm);
-        tokio::pin!(create);
-        let raft = loop {
-            tokio::select! {
-                r=&mut create=>break r.map_err(closed)?,
-                msg=rx.recv()=>msg.ok_or(Error::Closed)?.apply(&mut state),
+        for shard in first..=total {
+            let commits = commits.clone();
+            let sid = takt_core::ShardId(shard);
+            let (link, mut rx) = mpsc::unbounded_channel();
+            let root = root_dir.clone();
+            let storage = cfg.storage.clone();
+            let identity = if total == 1 {
+                let old = ha
+                    .members
+                    .iter()
+                    .map(|m| (m.id, &m.client_addr, &m.raft_addr))
+                    .collect::<Vec<_>>();
+                postcard::to_stdvec(&(&ha.cluster_id, id, old, ha.bootstrap_node, &storage.budget))
+            } else {
+                postcard::to_stdvec(&(
+                    "multi-v1",
+                    &ha.cluster_id,
+                    id,
+                    total,
+                    shard,
+                    &storage.budget,
+                ))
             }
-        };
-        let top = ClusterTopology {
-            epoch: 0,
-            cluster_id: ha.cluster_id.clone(),
-            total_shards: 1,
-            nodes,
-            shards: vec![ShardRoute {
-                shard_id: 1,
-                voters: members.keys().copied().collect(),
+            .map_err(invalid)?;
+            let probes = Probes::group(&governor, true, shard);
+            let observer = probes.wal_observer();
+            let (log, sm, mut state) = tokio::task::spawn_blocking(move || {
+                let log = TaktLogStore::open_shard(
+                    LocalDisk,
+                    &root,
+                    &identity,
+                    storage.segment_bytes,
+                    Some(observer),
+                    sid,
+                    commits,
+                )?;
+                let (sm, state) = TaktStateMachine::open_shard(&root, sid, storage.budget, link)?;
+                Ok::<_, std::io::Error>((log, sm, state))
+            })
+            .await
+            .map_err(closed)?
+            .map_err(closed)?;
+            let logs = ha.snapshot_logs.unwrap_or(10000);
+            let rc = openraft::Config {
+                cluster_name: ha.cluster_id.clone(),
+                heartbeat_interval: 60,
+                election_timeout_min: 220,
+                election_timeout_max: 450,
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(logs),
+                replication_lag_threshold: logs.saturating_mul(2),
+                max_in_snapshot_log_to_keep: 0,
+                purge_batch_size: 1,
+                install_snapshot_timeout: 60000,
+                max_payload_entries: 8,
+                enable_pre_vote: Some(true),
+                enable_leader_restore: Some(false),
+                quorum_loss_probe_interval: Some(900),
                 ..Default::default()
-            }],
-        };
-        let cluster = Arc::new(Cluster {
-            #[cfg(test)]
-            read_indexes: AtomicU64::new(0),
-            id,
-            raft: raft.clone(),
-            routes: ArcSwap::from_pointee(top),
-            changes: watch::channel(0).0,
-            forwarding: ha.forwarding.unwrap_or(true),
-            clients,
-            serving: AtomicU64::new(0),
-            cancel: CancellationToken::new(),
-        });
-        let consensus = RaftConsensus {
-            shared: cluster.clone(),
-            rx,
-            handle: tokio::runtime::Handle::current(),
-        };
-        let engine = Self::start(cfg, Some((state, consensus)), governor, probes).await?;
-        let installs = Arc::new(AtomicU64::new(0));
-        cluster.observe(engine.probes.clone(), installs.clone());
+            }
+            .validate()
+            .map_err(invalid)?;
+            let network = network::Network {
+                channels: channels.clone(),
+                shard,
+                listen,
+                tls: peer_tls.clone(),
+                cid: ha.cluster_id.clone(),
+            };
+            let create = Raft::new(id, Arc::new(rc), network, log, sm);
+            tokio::pin!(create);
+            let raft = loop {
+                tokio::select! {
+                    r=&mut create=>break r.map_err(closed)?,
+                    msg=rx.recv()=>msg.ok_or(Error::Closed)?.apply(&mut state),
+                }
+            };
+            let top = ClusterTopology {
+                epoch: 0,
+                cluster_id: ha.cluster_id.clone(),
+                total_shards: total,
+                pool_owners: Default::default(),
+                nodes: nodes.clone(),
+                shards: vec![ShardRoute {
+                    shard_id: shard,
+                    voters: members.keys().copied().collect(),
+                    ..Default::default()
+                }],
+            };
+            let cluster = Arc::new(Cluster {
+                #[cfg(test)]
+                read_indexes: AtomicU64::new(0),
+                id,
+                shard,
+                dir: dir.clone(),
+                raft: raft.clone(),
+                routes: ArcSwap::from_pointee(top),
+                changes: watch::channel(0).0,
+                forwarding: ha.forwarding.unwrap_or(true),
+                clients: clients.clone(),
+                serving: AtomicU64::new(0),
+                cancel: CancellationToken::new(),
+            });
+            let consensus = RaftConsensus {
+                shared: cluster.clone(),
+                rx,
+                handle: tokio::runtime::Handle::current(),
+            };
+            let engine = Self::start(
+                cfg.clone(),
+                Some((state, consensus)),
+                governor.clone(),
+                probes,
+            )
+            .await?;
+            let installs = Arc::new(AtomicU64::new(0));
+            cluster.observe(engine.probes.clone(), installs.clone());
+            replicas.insert(
+                shard,
+                network::Replica {
+                    raft: raft.clone(),
+                    installs,
+                },
+            );
+            groups.insert(shard, engine);
+            let primary = ha
+                .members
+                .get((base + shard.saturating_sub(1) as usize) % ha.members.len())
+                .ok_or(Error::Closed)?;
+            if !ha.join_only && id == primary.id && !raft.is_initialized().await.map_err(closed)? {
+                initializers.push(raft);
+            }
+        }
+        let mut engine = groups.get(&1).ok_or(Error::Closed)?.clone();
+        let cluster = engine.cluster.clone().ok_or(Error::Closed)?;
         let service = network::Internal {
-            root: receive_root,
-            raft: raft.clone(),
+            root: root_dir,
+            replicas: Arc::new(replicas),
             cid: ha.cluster_id,
-            installs,
+            governor,
+            dir: dir.clone(),
         };
         let service = raft_internal_service_server::RaftInternalServiceServer::new(service)
             .max_decoding_message_size(network::MAX)
@@ -417,8 +521,26 @@ impl Engine {
                 p.ready(false);
             }
         });
-        if id == ha.bootstrap_node && !raft.is_initialized().await.map_err(closed)? {
-            raft.initialize(members).await.map_err(closed)?;
+        for raft in initializers {
+            raft.initialize(members.clone()).await.map_err(closed)?;
+        }
+        if total > 1 {
+            let groups = Arc::new(groups);
+            let membership = dir.clone();
+            engine.probes = Probes::aggregate(
+                move || {
+                    let t = membership.top.load();
+                    t.epoch > 0
+                        && t.nodes
+                            .iter()
+                            .any(|n| n.node_id == membership.id && !n.draining && !n.unavailable)
+                },
+                &engine.governor,
+                groups.values().map(|g| g.probes.clone()).collect(),
+                cluster.cancel.clone(),
+            );
+            dir.start(groups.clone(), cluster.cancel.clone());
+            engine.fleet = Some(groups);
         }
         Ok(engine)
     }

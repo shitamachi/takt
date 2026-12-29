@@ -70,6 +70,8 @@ pub trait WalObserver: Send + Sync {
     fn flushed(&self, frame_bytes: u64, elapsed: Duration);
 }
 struct Journal<D: WalIo> {
+    shard: ShardId,
+    commits: Option<CommitLog>,
     used: u64,
     observer: Option<Arc<dyn WalObserver>>,
     disk: D,
@@ -81,12 +83,24 @@ struct Journal<D: WalIo> {
     segments: BTreeMap<u64, u64>,
 }
 impl<D: WalIo> Journal<D> {
-    fn open(d: D, root: &Path, identity: &[u8], limit: u64) -> io::Result<Self> {
+    fn open(
+        d: D,
+        root: &Path,
+        identity: &[u8],
+        limit: u64,
+        shard: ShardId,
+        commits: Option<CommitLog>,
+    ) -> io::Result<Self> {
         if !(512..=1 << 30).contains(&limit) {
             return Err(bad());
         }
         d.create_dir(root)?;
-        let mut lock = d.open_or_create(&root.join("node.lock"))?;
+        let name = if shard.0 == 1 {
+            "node.lock".to_owned()
+        } else {
+            format!("node-{}.lock", shard.0)
+        };
+        let mut lock = d.open_or_create(&root.join(name))?;
         lock.try_lock().map_err(disk)?;
         let token = encode(&("takt-ha-v1", identity))?;
         if lock.is_empty()? {
@@ -96,7 +110,7 @@ impl<D: WalIo> Journal<D> {
         } else if read_file(&lock, 65536).map_err(disk)? != token {
             return Err(bad());
         }
-        let dir = root.join("shards/shard-00000001");
+        let dir = super::directory(root, shard);
         for path in [
             root.join("shards"),
             dir.clone(),
@@ -111,7 +125,7 @@ impl<D: WalIo> Journal<D> {
             d.remove(&dir.join("shard.meta.pending"))?;
             d.sync_dir(&dir)?;
         }
-        let hard = match d.open(&dir.join("shard.meta")) {
+        let mut hard = match d.open(&dir.join("shard.meta")) {
             Ok(f) => checked(&read_file(&f, 65536).map_err(disk)?)?,
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
@@ -130,7 +144,12 @@ impl<D: WalIo> Journal<D> {
         if hard.identity != identity {
             return Err(bad());
         }
+        if let Some(id) = commits.as_ref().and_then(|c| c.initial(&identity)) {
+            hard.committed = hard.committed.max(Some(id));
+        }
         let mut j = Self {
+            commits,
+            shard,
             used: 0,
             observer: None,
             disk: d,
@@ -199,7 +218,7 @@ impl<D: WalIo> Journal<D> {
             let b = read_file(&f, 1 << 30).map_err(disk)?;
             if b.get(..32)
                 != Some(
-                    wal::segment(ShardId(1), first, wal::u64_at(&b, 24).map_err(disk)?).as_slice(),
+                    wal::segment(self.shard, first, wal::u64_at(&b, 24).map_err(disk)?).as_slice(),
                 )
             {
                 return Err(bad());
@@ -279,7 +298,7 @@ impl<D: WalIo> Journal<D> {
                         &self.disk,
                         &self.dir.join("wal"),
                         name,
-                        &wal::segment(ShardId(1), id.index, 0),
+                        &wal::segment(self.shard, id.index, 0),
                     )
                     .map_err(disk)?;
                     (id.index, 32)
@@ -394,7 +413,18 @@ impl<D: WalIo> TaktLogStore<D> {
         segment_bytes: u64,
         observer: Option<Arc<dyn WalObserver>>,
     ) -> io::Result<Self> {
-        let mut journal = Journal::open(d, root, identity, segment_bytes)?;
+        Self::open_shard(d, root, identity, segment_bytes, observer, ShardId(1), None)
+    }
+    pub fn open_shard(
+        d: D,
+        root: &Path,
+        identity: &[u8],
+        segment_bytes: u64,
+        observer: Option<Arc<dyn WalObserver>>,
+        shard: ShardId,
+        commits: Option<CommitLog>,
+    ) -> io::Result<Self> {
+        let mut journal = Journal::open(d, root, identity, segment_bytes, shard, commits)?;
         journal.observer = observer;
         journal.report_usage();
         let (tx, rx) = mpsc::channel::<Task<D>>();
@@ -467,7 +497,11 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
                 return Ok(());
             }
             j.hard.committed = c;
-            j.save()
+            if let (Some(commits), Some(id)) = (&j.commits, c) {
+                commits.save(j.hard.identity, id)
+            } else {
+                j.save()
+            }
         })
         .await
     }
@@ -508,7 +542,7 @@ mod tests {
         }
     }
     fn open(d: SimDisk) -> io::Result<Journal<SimDisk>> {
-        Journal::open(d, Path::new("replica"), b"test", 512)
+        Journal::open(d, Path::new("replica"), b"test", 512, ShardId(1), None)
     }
     #[test]
     fn durable_vote_segment_rotation_conflict_and_install_gap() {

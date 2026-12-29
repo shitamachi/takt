@@ -59,7 +59,7 @@ func TestWatchRequiresNewLeader(t *testing.T) {
 			defer client.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			client.routes.watch(ctx, client.conn, cancel)
+			client.routes.watch(ctx, client.conn, cancel, 1)
 			if svc.attempts.Load() != 3 || ctx.Err() == context.DeadlineExceeded {
 				t.Fatal("unexpected watch attempts", svc.attempts.Load(), ctx.Err())
 			}

@@ -149,12 +149,18 @@ impl WorkerSessionHub {
     }
 }
 impl Actor {
+    fn close_lease(&self, key: LeaseKey) {
+        self.gov.close(key);
+        if let Some(r) = &self.port.raft {
+            r.release_peers(key);
+        }
+    }
     pub(crate) fn fence_sessions(&mut self) {
         self.waits.abort_all();
         let mut old = std::mem::take(&mut self.hub);
         self.hub.serial = old.serial;
         for f in old.owners.values() {
-            self.gov.close(f.key);
+            self.close_lease(f.key);
         }
         for (_, b) in old.invalid.drain() {
             self.unblock(b)
@@ -242,7 +248,9 @@ impl Actor {
         out: mpsc::Sender<Output>,
         stop: tokio::sync::oneshot::Sender<()>,
     ) -> Result<u64> {
-        selector(r.shard_id)?;
+        if r.shard_id.max(1) != self.port.state.shard().0 {
+            return Err(Error::CrossShard);
+        }
         if self.quiescing || self.port.raft.as_ref().is_some_and(|r| !r.shared.serving()) {
             return Err(Error::Closed);
         }
@@ -270,7 +278,7 @@ impl Actor {
         };
         s.send(E::Registered(EngineRegistered {
             session_id: format!("{}-{sid}", self.port.term),
-            shard_id: 1,
+            shard_id: self.port.state.shard().0,
             term: self.port.term,
             heartbeat_interval_ms: HEARTBEAT,
         }))?;
@@ -285,7 +293,7 @@ impl Actor {
         Ok(sid)
     }
     fn timeout(&mut self, f: Flight) -> Result<()> {
-        self.gov.close(f.key);
+        self.close_lease(f.key);
         if !f.retired {
             let outcome = c::Outcome::Retryable {
                 until: None,
@@ -322,7 +330,7 @@ impl Actor {
         // Close every resource lease before the first disk barrier.
         for id in s.active {
             if let Some(f) = self.hub.pop(id) {
-                self.gov.close(f.key);
+                self.close_lease(f.key);
                 if !f.retired {
                     self.hub.interrupted.push_back(f);
                 }
@@ -367,7 +375,7 @@ impl Actor {
         };
         if retire {
             self.hub.remove_entity(f);
-            self.gov.close(f.key);
+            self.close_lease(f.key);
             if let Some(slot) = self.hub.owners.get_mut(&id) {
                 slot.retired = true;
             }
@@ -435,7 +443,28 @@ impl Actor {
                     K::CompletionNext(_) => "completion_next",
                     K::PolicyResult(_) => "policy_result",
                     K::EmitBatch(page) => {
+                        if self
+                            .port
+                            .raft
+                            .as_ref()
+                            .is_some_and(|r| r.shared.total() > 1)
+                        {
+                            for id in &page.ack_failure_job_ids {
+                                if self.port.state.job(c::JobId(decode::uuid(id)?)).is_none() {
+                                    return Err(Error::CrossShard);
+                                }
+                            }
+                        }
                         for j in &page.children {
+                            if let Some(raft) = &self.port.raft
+                                && takt_proto::route::shard(
+                                    &j.shard_key,
+                                    &j.id,
+                                    raft.shared.total(),
+                                ) != self.port.state.shard().0
+                            {
+                                return Err(Error::CrossShard);
+                            }
                             self.validate(j.execution.as_ref())?;
                         }
                         "emit_batch"
@@ -455,7 +484,7 @@ impl Actor {
         // Nothing fallible between the durability barrier and retiring the
         // entire batch. A closed output must not strand a committed suffix.
         for &(f, label, replenish) in &commits {
-            self.gov.close(f.key);
+            self.close_lease(f.key);
             self.hub.pop(f.key.id);
             self.credit(sid, replenish.into());
             if let Some(label) = label {
@@ -537,6 +566,14 @@ impl Actor {
             })
             .collect();
         self.gov.validate(&resources)?;
+        if let Some(r) = &self.port.raft
+            && r.shared.total() > 1
+            && resources.len() > 1
+        {
+            r.shared
+                .batch_owner(resources.iter().map(|d| d.resource.as_str()))
+                .map_err(|_| GovError::Invalid)?;
+        }
         Ok(())
     }
     pub(crate) fn dispatch_batch(&mut self, time: Timestamp) -> Result<bool> {
@@ -591,20 +628,39 @@ impl Actor {
         d.deadline_ms = time.0.saturating_add(spec.timeout_ms);
         let id = self.hub.next()?;
         let key = LeaseKey { id, token };
-        let reservation = match self.gov.reserve(key, until, &spec.resources) {
-            Err(GovError::Invalid) => {
-                // Persisted work may refer to a removed or downsized pool.
-                // Editing/removing the head or restarting re-evaluates this group.
-                self.block(b);
-                self.hub.invalid.insert(entity, b);
-                return Ok(true);
-            }
-            other => other?,
-        };
+        let remote = self.port.raft.as_ref().filter(|r| r.shared.distributed());
+        let local = remote.map(|r| r.local_demands(&spec.resources));
+        let reservation =
+            match self
+                .gov
+                .reserve(key, until, local.as_deref().unwrap_or(&spec.resources))
+            {
+                Err(GovError::Invalid) => {
+                    // Persisted work may refer to a removed or downsized pool.
+                    // Editing/removing the head or restarting re-evaluates this group.
+                    self.block(b);
+                    self.hub.invalid.insert(entity, b);
+                    return Ok(true);
+                }
+                other => other?,
+            };
         if let Some(w) = reservation {
             self.block(b);
             let handle = self.waits.spawn(async move {
                 w.wait().await;
+                entity
+            });
+            self.hub.pending.insert(entity, (b, handle));
+            return Ok(true);
+        }
+        if let Some(r) = remote
+            && !r.prepare(key, d.deadline_ms, &spec.resources)
+        {
+            r.release_peers(key);
+            self.gov.close(key);
+            self.block(b);
+            let handle = self.waits.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 entity
             });
             self.hub.pending.insert(entity, (b, handle));
@@ -621,7 +677,8 @@ impl Actor {
             },
             d,
         )];
-        if spec.resources.is_empty()
+        if remote.is_none()
+            && spec.resources.is_empty()
             && let Blocked::Group(k, class) = b
         {
             let free = self.hub.sessions.get(&sid).map_or(0, |s| s.credit);
@@ -643,7 +700,7 @@ impl Actor {
                     // The suffix is already staged. Discard the overlay and
                     // retry with a fresh deadline, never commit an unowned lease.
                     for (f, _) in batch {
-                        self.gov.close(f.key);
+                        self.close_lease(f.key);
                     }
                     return Err(e.into());
                 }
@@ -665,7 +722,7 @@ impl Actor {
         }
         if let Err(e) = self.port.commit(tx.into_delta_batch()) {
             for (f, _) in batch {
-                self.gov.close(f.key);
+                self.close_lease(f.key);
             }
             return Err(e);
         }
@@ -713,9 +770,20 @@ impl Engine {
             return Err(Status::invalid_argument("registration required"));
         };
         let (out, rx) = mpsc::channel((r.max_credits.min(4096) as usize) * 3 + 8);
-        let engine = self.clone();
+        let engine = match &self.fleet {
+            Some(groups) => groups
+                .get(&r.shard_id.max(1))
+                .ok_or_else(crate::cross_shard)?
+                .clone(),
+            None => self.clone(),
+        };
+        if let Some(c) = &engine.cluster
+            && !c.serving()
+        {
+            return Err(c.redirect());
+        }
         let (stop, mut closed) = tokio::sync::oneshot::channel();
-        let sid = self
+        let sid = engine
             .call({
                 let out = out.clone();
                 move |a| a.register(r, out, stop)

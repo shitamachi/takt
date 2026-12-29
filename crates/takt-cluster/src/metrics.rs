@@ -38,6 +38,7 @@ fn series(r: &mut Registry, name: &str) -> Histograms {
     f
 }
 struct Metrics {
+    id: u32,
     ready: AtomicBool,
     joined: AtomicBool,
     cache: arc_swap::ArcSwapOption<String>,
@@ -56,8 +57,10 @@ struct Metrics {
 }
 #[derive(Clone)]
 pub struct Probes(Arc<Metrics>);
-fn shard() -> Labels {
-    vec![("shard", "1".into())]
+impl Probes {
+    fn labels(&self) -> Labels {
+        vec![("shard", self.0.id.to_string())]
+    }
 }
 fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
     labels.push((k, v.into()));
@@ -80,12 +83,15 @@ impl takt_storage::raft::WalObserver for WalMetrics {
 impl Probes {
     pub(crate) fn wal_observer(&self) -> Arc<dyn takt_storage::raft::WalObserver> {
         Arc::new(WalMetrics {
-            used: self.gauge("takt_wal_bytes_used", shard()),
+            used: self.gauge("takt_wal_bytes_used", self.labels()),
             written: self.0.written.clone(),
             fsync: self.0.fsync.clone(),
         })
     }
     pub(crate) fn new(gov: &Governor, ha: bool) -> Self {
+        Self::group(gov, ha, 1)
+    }
+    pub(crate) fn group(gov: &Governor, ha: bool, id: u32) -> Self {
         let mut registry = Registry::default();
         let mut gauges = HashMap::new();
         for name in [
@@ -131,11 +137,12 @@ impl Probes {
         let written = Counter::default();
         let fsync = seconds();
         let batch = Histogram::new(exponential_buckets(1., 2., 9));
-        let r = registry.sub_registry_with_label(("shard".into(), "1".into()));
+        let r = registry.sub_registry_with_label(("shard".into(), id.to_string().into()));
         r.register("takt_wal_written_bytes", "WAL frame bytes", written.clone());
         r.register("takt_wal_fsync_duration_seconds", "WAL sync", fsync.clone());
         r.register("takt_wal_batch_entries", "WAL group size", batch.clone());
         let probes = Self(Arc::new(Metrics {
+            id,
             ready: AtomicBool::new(false),
             joined: AtomicBool::new(!ha),
             cache: Default::default(),
@@ -160,7 +167,11 @@ impl Probes {
             ],
             1,
         );
-        probes.set("takt_shard_role", add(shard(), "role", "standalone"), 1);
+        probes.set(
+            "takt_shard_role",
+            add(probes.labels(), "role", "standalone"),
+            1,
+        );
         probes
     }
     fn set(&self, name: &str, l: Labels, v: u64) {
@@ -240,10 +251,14 @@ impl Probes {
         out
     }
     pub(crate) fn committed(&self, s: &ShardState, store: &Storage<LocalDisk>) {
-        self.set("takt_raft_term", shard(), s.term());
-        self.set("takt_raft_applied_index", shard(), s.index());
-        self.set("takt_raft_commit_index", shard(), store.durable_index());
-        self.set("takt_wal_bytes_used", shard(), store.used_wal_bytes());
+        self.set("takt_raft_term", self.labels(), s.term());
+        self.set("takt_raft_applied_index", self.labels(), s.index());
+        self.set(
+            "takt_raft_commit_index",
+            self.labels(),
+            store.durable_index(),
+        );
+        self.set("takt_wal_bytes_used", self.labels(), store.used_wal_bytes());
         let (ns, n, written) = store.writer_stats();
         if written > self.0.written.get() {
             self.0.written.inc_by(written - self.0.written.get());
@@ -261,13 +276,13 @@ impl Probes {
     pub(crate) fn completed(&self, kind: &str, outcome: &str) {
         self.0
             .completed
-            .get_or_create(&add(add(shard(), "kind", kind), "outcome", outcome))
+            .get_or_create(&add(add(self.labels(), "kind", kind), "outcome", outcome))
             .inc();
     }
     pub(crate) fn snapshot(&self, stage: &str, d: Duration) {
         self.0
             .snapshot
-            .get_or_create(&add(shard(), "stage", stage))
+            .get_or_create(&add(self.labels(), "stage", stage))
             .observe(d.as_secs_f64());
     }
     pub(crate) fn acquire(&self, p: &str, d: Duration, ok: bool) {
@@ -288,7 +303,7 @@ impl Probes {
         start: Instant,
         e: Option<&tonic::Status>,
     ) {
-        let l = vec![
+        let mut l = vec![
             ("service", service.into()),
             ("method", method.into()),
             (
@@ -296,6 +311,9 @@ impl Probes {
                 format!("{:?}", e.map_or(tonic::Code::Ok, tonic::Status::code)),
             ),
         ];
+        if self.0.id != 1 {
+            l.extend(self.labels());
+        }
         self.0.rpc.get_or_create(&l).inc();
         self.0
             .duration
@@ -328,13 +346,13 @@ fn update(g: &Gauge, n: u64) {
 }
 fn credits(p: &Probes, kind: &str) -> [Gauge; 2] {
     ["takt_worker_credits_used", "takt_worker_credits_total"]
-        .map(|name| p.gauge(name, add(shard(), "kind", kind)))
+        .map(|name| p.gauge(name, add(p.labels(), "kind", kind)))
 }
 impl ActorGauges {
     pub(crate) fn new(p: &Probes, s: &ShardState) -> Self {
         use JobPhase::*;
         Self {
-            sessions: p.gauge("takt_worker_sessions_active", shard()),
+            sessions: p.gauge("takt_worker_sessions_active", p.labels()),
             credits: credits(p, "<all>"),
             kinds: HashMap::new(),
             monitors: HashMap::new(),
@@ -346,19 +364,19 @@ impl ActorGauges {
                     phase,
                     p.gauge(
                         "takt_jobs_total",
-                        add(shard(), "phase", format!("{phase:?}").to_lowercase()),
+                        add(p.labels(), "phase", format!("{phase:?}").to_lowercase()),
                     ),
                 )
             }),
             held: ["failure", "terminal"]
-                .map(|h| p.gauge("takt_jobs_held_total", add(shard(), "hold", h))),
+                .map(|h| p.gauge("takt_jobs_held_total", add(p.labels(), "hold", h))),
             budgets: (0..s.budget().groups.len())
                 .map(|i| {
                     [
                         "takt_admission_budget_unfinished",
                         "takt_admission_budget_limit",
                     ]
-                    .map(|name| p.gauge(name, add(shard(), "budget", i.to_string())))
+                    .map(|name| p.gauge(name, add(p.labels(), "budget", i.to_string())))
                 })
                 .collect(),
         }
@@ -381,7 +399,7 @@ impl ActorGauges {
         }
         for (kind, counts, due, old) in s.monitor_totals() {
             if !self.monitors.contains_key(kind) {
-                let l = add(shard(), "kind", kind);
+                let l = add(p.labels(), "kind", kind);
                 self.monitors.insert(
                     kind.to_owned(),
                     MonitorGauges {
@@ -447,31 +465,81 @@ impl Probes {
         for name in ["standalone", "leader", "follower", "candidate", "learner"] {
             self.set(
                 "takt_shard_role",
-                add(shard(), "role", name),
+                add(self.labels(), "role", name),
                 u64::from(name == role),
             );
         }
-        self.set("takt_raft_term", shard(), m.current_term);
+        self.set("takt_raft_term", self.labels(), m.current_term);
         self.set(
             "takt_raft_commit_index",
-            shard(),
+            self.labels(),
             m.local_committed.map_or(0, |i| i.index),
         );
         self.set(
             "takt_raft_applied_index",
-            shard(),
+            self.labels(),
             m.last_applied.map_or(0, |i| i.index),
         );
-        self.set("takt_raft_snapshot_installs", shard(), installs);
+        self.set("takt_raft_snapshot_installs", self.labels(), installs);
         self.set(
             "takt_raft_snapshot_index",
-            shard(),
+            self.labels(),
             m.snapshot.map_or(0, |i| i.index),
         );
         self.set(
             "takt_raft_purged_index",
-            shard(),
+            self.labels(),
             m.purged.map_or(0, |i| i.index),
         );
+    }
+}
+
+impl Probes {
+    pub(crate) fn aggregate(
+        eligible: impl Fn() -> bool + Send + 'static,
+        gov: &Governor,
+        groups: Vec<Probes>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        let output = Self::new(gov, true);
+        let p = output.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut families = std::collections::BTreeMap::<String, String>::new();
+                for group in &groups {
+                    let mut family = String::new();
+                    for line in group.render().lines() {
+                        if line == "# EOF" {
+                            continue;
+                        }
+                        if let Some(help) = line.strip_prefix("# HELP ") {
+                            family = help
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or_default()
+                                .to_owned();
+                        }
+                        if group.0.id != 1 && (line.starts_with('#') || !line.contains("shard=\""))
+                        {
+                            continue;
+                        }
+                        let text = families.entry(family.clone()).or_default();
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
+                let mut text = families.into_values().collect::<String>();
+                text.push_str("# EOF\n");
+                p.0.cache.store(Some(Arc::new(text)));
+                p.0.joined.store(
+                    eligible() && groups.iter().all(|g| g.readiness().is_success()),
+                    Ordering::Release,
+                );
+                p.ready(true);
+                tokio::select! {_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(100))=>()}
+            }
+            p.ready(false)
+        });
+        output
     }
 }

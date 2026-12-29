@@ -1,4 +1,4 @@
-// Package takt implements the single-shard control, worker and resource APIs.
+// Package takt implements the control, worker and resource APIs.
 package takt
 
 import (

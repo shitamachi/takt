@@ -70,7 +70,9 @@ async fn drop_before_start_and_rebuild_at_same_index() {
         second.snapshot.meta.snapshot_id
     );
     assert_eq!(
-        verify(&current.meta, &current.snapshot).unwrap().index(),
+        verify(ShardId(1), &current.meta, &current.snapshot)
+            .unwrap()
+            .index(),
         f.s.index()
     );
 }
@@ -121,11 +123,19 @@ async fn failed_file_creation_and_busy_builder_cannot_strand_or_steal_cut() {
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn installed_snapshot_renames_the_verified_pending_inode() {
+async fn relative_install_snapshot_renames_the_verified_pending_inode() {
     use std::os::unix::fs::MetadataExt;
     let source = Fixture::new().build().await;
     let mut target = Fixture::new();
-    let mut tmp = Image::staging_file(target._dir.path()).unwrap();
+    let relative = tempfile::Builder::new()
+        .prefix("relative-")
+        .tempdir_in(".")
+        .unwrap();
+    let root = Path::new(".").join(relative.path().file_name().unwrap());
+    let (link, events) = mpsc::unbounded_channel();
+    (target.sm, target.s) = TaktStateMachine::open(&root, Default::default(), link).unwrap();
+    target.events = events;
+    let mut tmp = Image::staging_file(&root).unwrap();
     assert_eq!(tmp.path().parent(), Some(target.sm.files.dir.as_path()));
     let path = tmp.path().to_owned();
     let mut file = source.snapshot.file;

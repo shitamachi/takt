@@ -1,4 +1,4 @@
-use crate::{Engine, Error, selector};
+use crate::{Engine, Error};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use takt_governor::{self as g, LeaseKey};
@@ -43,6 +43,7 @@ impl Engine {
             use tonic::service::Interceptor;
             let r = check.call(r)?;
             if let Some(c) = &cluster
+                && c.total() == 1
                 && !c.serving()
             {
                 return Err(c.redirect());
@@ -69,7 +70,9 @@ impl worker_service_server::WorkerService for Engine {
 }
 fn key(id: u64, t: Option<FencingToken>) -> crate::Result<LeaseKey> {
     let token = decode::token(t)?;
-    selector(token.shard.0)?;
+    if token.shard.0 == 0 {
+        return Err(Error::CrossShard);
+    }
     Ok(LeaseKey { id, token })
 }
 #[tonic::async_trait]
@@ -77,6 +80,12 @@ impl governor_service_server::GovernorService for Engine {
     async fn acquire_batch(&self, r: Request<AcquireBatchRequest>) -> Rpc<AcquireBatchResponse> {
         let start = std::time::Instant::now();
         let r = r.into_inner();
+        if let Some(c) = &self.cluster {
+            c.owner(
+                r.fencing_token.as_ref().map_or(1, |t| t.shard_id),
+                r.demands.iter().map(|d| d.pool.as_str()),
+            )?;
+        }
         let mode = r.wait_mode();
         let ds = decode::demands(r.demands);
         let grants = async {
@@ -112,6 +121,12 @@ impl governor_service_server::GovernorService for Engine {
         let start = std::time::Instant::now();
         let result = async {
             let r = r.into_inner();
+            if let Some(c) = &self.cluster {
+                c.owner(
+                    r.fencing_token.as_ref().map_or(1, |t| t.shard_id),
+                    std::iter::once(r.pool.as_str()),
+                )?;
+            }
             let outcome = match r.outcome() {
                 CallOutcome::Healthy => g::CallOutcome::Healthy,
                 CallOutcome::ResourceFailure => g::CallOutcome::ResourceFailure,
@@ -137,6 +152,12 @@ impl governor_service_server::GovernorService for Engine {
         let start = std::time::Instant::now();
         let result = async {
             let r = r.into_inner();
+            if let Some(c) = &self.cluster {
+                c.owner(
+                    r.fencing_token.as_ref().map_or(1, |t| t.shard_id),
+                    std::iter::once(r.pool.as_str()),
+                )?;
+            }
             self.governor
                 .release(key(r.lease_id, r.fencing_token)?, &r.pool)
                 .map_err(Error::from)?;

@@ -168,6 +168,7 @@ impl LocalConsensus {
 type Task = Box<dyn FnOnce(&mut Actor) + Send>;
 #[derive(Clone)]
 pub struct Engine {
+    pub(crate) fleet: Option<Arc<ha::Fleet>>,
     tx: mpsc::Sender<Task>,
     pub governor: Governor,
     pub(crate) cluster: Option<Arc<ha::Cluster>>,
@@ -188,6 +189,7 @@ impl Engine {
         let (tx, rx) = mpsc::channel(1024);
         let (start, ready) = oneshot::channel();
         let engine = Self {
+            fleet: None,
             tx,
             cluster: replica.as_ref().map(|(_, r)| r.shared.clone()),
             governor: governor.clone(),
@@ -264,6 +266,14 @@ impl Engine {
     /// Stop granting leases, allow existing streams to finish, then signal
     /// the caller. The caller sets the grace interval before forced shutdown.
     pub async fn drain(&self) -> Result<()> {
+        if let Some(groups) = &self.fleet {
+            let results =
+                futures_util::future::join_all(groups.values().map(Self::drain_one)).await;
+            return results.into_iter().collect();
+        }
+        self.drain_one().await
+    }
+    async fn drain_one(&self) -> Result<()> {
         let (send, done) = oneshot::channel();
         self.call(move |a| {
             if a.quiescing {
@@ -277,6 +287,14 @@ impl Engine {
         done.await.map_err(|_| Error::Closed)
     }
     pub async fn shutdown(&self) -> Result<()> {
+        if let Some(groups) = &self.fleet {
+            let results =
+                futures_util::future::join_all(groups.values().map(Self::shutdown_one)).await;
+            return results.into_iter().collect();
+        }
+        self.shutdown_one().await
+    }
+    async fn shutdown_one(&self) -> Result<()> {
         if let Some(c) = &self.cluster {
             c.shutdown().await;
         }

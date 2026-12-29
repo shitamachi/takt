@@ -5,9 +5,20 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 impl Cluster {
+    pub(crate) fn total(&self) -> u32 {
+        self.dir.total
+    }
+    fn topology(&self) -> Arc<ClusterTopology> {
+        if self.total() > 1 {
+            self.dir.top.load_full()
+        } else {
+            self.routes.load_full()
+        }
+    }
     fn leader(&self) -> (u64, String, u64) {
         let t = self.routes.load();
         let id = t.shards.first().map_or(0, |s| s.leader_node_id);
+        let t = self.topology();
         let addr = t
             .nodes
             .iter()
@@ -17,10 +28,24 @@ impl Cluster {
         (id, addr, t.epoch)
     }
     pub(crate) fn redirect(&self) -> Status {
-        let (leader_node_id, leader_addr, topology_epoch) = self.leader();
+        self.redirect_to(self.shard, self.leader().0, &self.topology())
+    }
+    pub(super) fn redirect_to(
+        &self,
+        shard_id: u32,
+        leader_node_id: u64,
+        top: &ClusterTopology,
+    ) -> Status {
+        let leader_addr = top
+            .nodes
+            .iter()
+            .find(|n| n.node_id == leader_node_id)
+            .map(|n| n.client_addr.clone())
+            .unwrap_or_default();
+        let topology_epoch = top.epoch;
         let mut status = Status::failed_precondition("not leader");
         let redirect = LeaderRedirect {
-            shard_id: 1,
+            shard_id,
             leader_node_id,
             leader_addr,
             topology_epoch,
@@ -49,12 +74,18 @@ impl Cluster {
             "x-takt-forward-hop",
             tonic::metadata::MetadataValue::from_static("1"),
         );
-        let channel = self.clients.get(&leader).ok_or_else(|| self.redirect())?;
-        Ok(
-            control_service_client::ControlServiceClient::new(channel.clone())
-                .max_encoding_message_size(takt_proto::INPUT)
-                .max_decoding_message_size(takt_proto::OUTPUT),
-        )
+        let channel = self
+            .clients
+            .get(&leader)
+            .cloned()
+            .or_else(|| {
+                let (_, addr, _) = self.leader();
+                endpoint(&addr, self.dir.public_tls.clone()).ok()
+            })
+            .ok_or_else(|| self.redirect())?;
+        Ok(control_service_client::ControlServiceClient::new(channel)
+            .max_encoding_message_size(takt_proto::INPUT)
+            .max_decoding_message_size(takt_proto::OUTPUT))
     }
     pub(crate) async fn read_index(&self) -> Result<(), Status> {
         #[cfg(test)]
@@ -69,11 +100,19 @@ impl Cluster {
         .map_err(|_| self.redirect())?;
         Ok(())
     }
-    async fn transfer(&self, id: u64) -> Result<(), Status> {
+    pub(super) async fn transfer(&self, id: u64) -> Result<(), Status> {
         if !self.serving() {
             return Err(self.redirect());
         }
-        if self.id == id || !self.clients.contains_key(&id) {
+        if self.id == id
+            || !self
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .voter_ids()
+                .any(|v| v == id)
+        {
             return Err(Status::invalid_argument("invalid target"));
         }
         self.raft
@@ -97,6 +136,13 @@ impl Cluster {
 }
 impl Engine {
     pub async fn transfer_before_drain(&self) {
+        if let Some(groups) = &self.fleet {
+            futures_util::future::join_all(groups.values().map(Self::transfer_one)).await;
+        } else {
+            self.transfer_one().await
+        }
+    }
+    async fn transfer_one(&self) {
         if let Some(c) = &self.cluster
             && c.serving()
         {
@@ -105,7 +151,17 @@ impl Engine {
                 let m = metrics.borrow_watched();
                 m.replication.as_ref().and_then(|r| {
                     r.iter()
-                        .filter(|(id, _)| **id != c.id)
+                        .filter(|(id, _)| {
+                            **id != c.id
+                                && m.membership_config.voter_ids().any(|v| v == **id)
+                                && !c
+                                    .dir
+                                    .top
+                                    .load()
+                                    .nodes
+                                    .iter()
+                                    .any(|n| n.node_id == **id && (n.draining || n.unavailable))
+                        })
                         .max_by_key(|(id, v)| (*v, std::cmp::Reverse(**id)))
                         .map(|(id, _)| *id)
                 })
@@ -128,6 +184,7 @@ impl Engine {
             return routes;
         };
         let svc = Discovery {
+            fleet: self.fleet.clone(),
             cluster: c.clone(),
             keys,
         };
@@ -138,7 +195,7 @@ impl Engine {
                 let mut response = next.run(req).await;
                 response
                     .headers_mut()
-                    .insert("x-takt-topology-epoch", cluster.epoch().into());
+                    .insert("x-takt-topology-epoch", cluster.topology().epoch.into());
                 response
             }
         });
@@ -148,6 +205,7 @@ impl Engine {
 }
 #[derive(Clone)]
 struct Discovery {
+    fleet: Option<Arc<Fleet>>,
     cluster: Arc<Cluster>,
     keys: crate::Auth,
 }
@@ -171,7 +229,7 @@ type Rpc<T> = Result<Response<T>, Status>;
 impl cluster_service_server::ClusterService for Discovery {
     async fn get_topology(&self, r: Request<Empty>) -> Rpc<ClusterTopology> {
         self.check(&r, false)?;
-        Ok(Response::new((*self.cluster.routes.load_full()).clone()))
+        Ok(Response::new((*self.cluster.topology()).clone()))
     }
     type WatchTopologyStream = ReceiverStream<Result<ClusterTopology, Status>>;
     async fn watch_topology(
@@ -180,14 +238,18 @@ impl cluster_service_server::ClusterService for Discovery {
     ) -> Rpc<Self::WatchTopologyStream> {
         self.check(&r, false)?;
         let c = self.cluster.clone();
-        let mut changes = c.changes.subscribe();
+        let mut changes = if c.total() > 1 {
+            c.dir.changes.subscribe()
+        } else {
+            c.changes.subscribe()
+        };
         let (tx, rx) = mpsc::channel(4);
         let mut last = r.into_inner().since_epoch;
         tokio::spawn(async move {
             loop {
                 let epoch = *changes.borrow_and_update();
                 if epoch > last {
-                    let top = c.routes.load_full();
+                    let top = c.topology();
                     last = top.epoch;
                     if tx.send(Ok((*top).clone())).await.is_err() {
                         break;
@@ -201,17 +263,52 @@ impl cluster_service_server::ClusterService for Discovery {
     async fn transfer_leadership(&self, r: Request<TransferLeadershipRequest>) -> Rpc<Empty> {
         self.check(&r, true)?;
         let r = r.into_inner();
-        crate::selector(r.shard_id)?;
-        self.cluster.transfer(r.target_node_id).await?;
+        if let Some(groups) = &self.fleet {
+            let c = groups
+                .get(&r.shard_id)
+                .and_then(|e| e.cluster.as_ref())
+                .ok_or_else(crate::cross_shard)?;
+            c.transfer(r.target_node_id).await?;
+        } else {
+            crate::selector(r.shard_id)?;
+            self.cluster.transfer(r.target_node_id).await?;
+        }
         Ok(Response::new(Empty {}))
     }
-    async fn add_node(&self, _: Request<AddNodeRequest>) -> Rpc<ClusterTopology> {
-        Err(Status::unimplemented("static membership"))
+    async fn add_node(&self, r: Request<AddNodeRequest>) -> Rpc<ClusterTopology> {
+        self.check(&r, true)?;
+        let groups = self
+            .fleet
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("static membership"))?;
+        self.cluster
+            .dir
+            .change(groups, directory::Admin::Add(r.into_inner()))
+            .await
+            .map(Response::new)
     }
-    async fn remove_node(&self, _: Request<RemoveNodeRequest>) -> Rpc<ClusterTopology> {
-        Err(Status::unimplemented("static membership"))
+    async fn remove_node(&self, r: Request<RemoveNodeRequest>) -> Rpc<ClusterTopology> {
+        self.check(&r, true)?;
+        let groups = self
+            .fleet
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("static membership"))?;
+        self.cluster
+            .dir
+            .change(groups, directory::Admin::Remove(r.into_inner().node_id))
+            .await
+            .map(Response::new)
     }
-    async fn drain_node(&self, _: Request<DrainNodeRequest>) -> Rpc<ClusterTopology> {
-        Err(Status::unimplemented("static membership"))
+    async fn drain_node(&self, r: Request<DrainNodeRequest>) -> Rpc<ClusterTopology> {
+        self.check(&r, true)?;
+        let groups = self
+            .fleet
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("static membership"))?;
+        self.cluster
+            .dir
+            .change(groups, directory::Admin::Drain(r.into_inner().node_id))
+            .await
+            .map(Response::new)
     }
 }

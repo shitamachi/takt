@@ -888,6 +888,7 @@ message NodeInfo {
   string raft_addr = 3;
   string zone = 4;
   bool draining = 5;
+  bool unavailable = 6;
 }
 
 message ShardRoute {
@@ -904,6 +905,7 @@ message ClusterTopology {
   uint32 total_shards = 3;
   repeated NodeInfo nodes = 4;
   repeated ShardRoute shards = 5;
+  map<string, uint64> pool_owners = 6;
 }
 
 message TransferLeadershipRequest {
@@ -926,6 +928,10 @@ message RemoveNodeRequest {
 
 // Private replication protocol. Never expose this service on the public port.
 service RaftInternalService {
+  rpc Health(RaftEnvelope) returns (RaftEnvelope);
+  rpc Reserve(RaftEnvelope) returns (RaftEnvelope);
+  rpc CloseLease(RaftEnvelope) returns (RaftEnvelope);
+  rpc Reconfigure(RaftEnvelope) returns (RaftEnvelope);
   rpc AppendEntries(RaftEnvelope) returns (RaftEnvelope);
   rpc Vote(RaftEnvelope) returns (RaftEnvelope);
   rpc PreVote(RaftEnvelope) returns (RaftEnvelope);

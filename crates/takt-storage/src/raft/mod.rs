@@ -1,8 +1,10 @@
 //! OpenRaft adapters. The log owner serializes writes, votes and truncation.
 //! All state machine changes run on the same shard owner as transaction planning.
 mod log;
+mod positions;
 pub use log::{TaktLogStore, WalObserver};
 use openraft::alias::*;
+pub use positions::CommitLog;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io, sync::Arc};
 use takt_core::CommittedDelta;
@@ -49,3 +51,7 @@ fn checked<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 }
 mod machine;
 pub use machine::{Checks, Image, ImageMeta, MachineEvent, TaktStateMachine};
+
+fn directory(root: &std::path::Path, shard: takt_core::ShardId) -> std::path::PathBuf {
+    root.join(format!("shards/shard-{:08}", shard.0))
+}

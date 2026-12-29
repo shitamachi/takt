@@ -262,3 +262,19 @@ build future queues generation-checked cleanup on the shard owner. Stale
 capture or abort events must never touch a later cut. A receiver stages
 chunks in a named pending file in the destination snapshot directory and
 publishes that file by rename after verification.
+
+### Multi-Raft storage
+
+Each replica has its own shard directory, segment headers and identity.
+Both snapshot receivers and builders resolve the local shard path with
+`std::path::absolute` before checking the pending file parent.
+
+In Multi-Raft mode the independent per-shard journals share an additional
+node-local commit-position log. Replacing and syncing a separate metadata
+file for every committed index serialized writes on a shared device.
+The node writer now combines pending position records under one durable
+barrier. Each record identifies the shard storage identity, term and index
+and carries CRC32C. Recovery merges the latest position with shard.meta
+before validating the WAL. Vote and purge writes still synchronously
+checkpoint shard.meta. This coalesces flushes only and creates no
+cross-shard transaction or shared volume between nodes.

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Key {
+    Topology,
     Kind(KindId, String),
     Class(ClassId, String),
     Execution(ExecutionSpecId),
@@ -98,6 +99,7 @@ impl ShardState {
         }
         Some(match self.catalog.0.get(s)?.keys.get(i)?.as_ref()? {
             Key::Kind(id, v) => Change::Kind(*id, v.clone()),
+            Key::Topology => Change::Topology(self.topology.clone()?),
             Key::Class(id, v) => Change::Class(*id, v.clone()),
             Key::Execution(id) => Change::Execution(*id, self.specs.get(id.0 as usize)?.clone()),
             Key::Policy(id) => Change::Policy(*id, self.policies.get(id)?.clone()),
@@ -128,6 +130,7 @@ impl ShardState {
     }
     pub(crate) fn track(&mut self, c: &Change) {
         let (s, key) = match c {
+            Change::Topology(_) => (0, Key::Topology),
             Change::Definition(..) | Change::Monitor(_) | Change::Advance(..) => return,
             Change::Kind(id, v) => (0, Key::Kind(*id, v.clone())),
             Change::Class(id, v) => (0, Key::Class(*id, v.clone())),

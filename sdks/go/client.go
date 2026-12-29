@@ -58,7 +58,7 @@ func authorize(ctx context.Context, t string) context.Context {
 }
 func (c *Client) Close() error { return c.routes.close() }
 func (c *Client) Pools() v1.GovernorServiceClient {
-	return v1.NewGovernorServiceClient(c.routes.current())
+	return v1.NewGovernorServiceClient(c.routes)
 }
 func (c *Client) Submit(ctx context.Context, j Job) (*v1.MutationReceipt, error) {
 	return c.SubmitJob(ctx, &v1.SubmitJobRequest{Spec: j.JobSpec})

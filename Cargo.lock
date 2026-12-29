@@ -1720,6 +1720,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "futures-executor",
+ "futures-util",
  "openraft",
  "postcard",
  "prometheus-client",
@@ -1762,6 +1763,7 @@ dependencies = [
  "takt-core",
  "thiserror",
  "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1775,6 +1777,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1818,9 +1821,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "serde",
+ "takt",
  "takt-cluster",
  "takt-governor",
+ "takt-proto",
  "takt-storage",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "toml",
@@ -2332,6 +2338,12 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
 
 [[package]]
 name = "zerocopy"

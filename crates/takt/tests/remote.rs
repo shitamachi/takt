@@ -153,6 +153,7 @@ async fn seeded_worker_rebinds_on_transfer() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raft = TcpListener::bind("127.0.0.1:0").await.unwrap();
         members.push(Member {
+            zone: String::new(),
             id,
             client_addr: tcp.local_addr().unwrap().to_string(),
             raft_addr: raft.local_addr().unwrap().to_string(),
@@ -169,6 +170,8 @@ async fn seeded_worker_rebinds_on_transfer() {
                 ..Default::default()
             },
             ClusterConfig {
+                total_shards: None,
+                join_only: false,
                 node_id: node.id,
                 listen: Some(listen),
                 cluster_id: "test".into(),

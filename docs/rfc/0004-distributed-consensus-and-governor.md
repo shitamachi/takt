@@ -181,3 +181,22 @@ in batches of at most 64. This bound preserves the core transaction limit.
 The internal endpoint multiplexes typed RPC methods by cluster and shard.
 Deny non-loopback plaintext peers. Use a dedicated mutual TLS trust root
 for replication, separate from public client credentials.
+
+### Phase 2b implementation rules
+
+A missing shard count or a count of one preserves static HA. Larger counts
+start a separate metadata group and data groups on the same listener. Only
+the metadata leader proposes topology changes. The committed protobuf bytes
+are an opaque, bounded value in shard zero and participate in snapshot undo.
+The epoch advances per committed change. Leader hints are advisory and may
+lag elections. Bootstrap ownership rotates over sorted voters starting at
+the configured bootstrap node. Membership changes use OpenRaft learners
+and joint consensus. Bootstrap descriptors must be kept for cold starts.
+
+Hash the exact UTF-8 routing key with unseeded XXH3-64. For HRW use the
+node ID as the unsigned 64-bit XXH3 seed and prefer the smaller node ID
+on ties. Publish the pool placement in the topology so SDKs need no
+privileged configuration access. Exclude unavailable and draining nodes.
+Explicitly different affinity groups cannot form one compound request.
+Reservations remain volatile. Private peer RPCs bind owner leases to
+the dispatch token and deadline. Closing or fencing a stream releases them.

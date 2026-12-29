@@ -1,18 +1,27 @@
 use super::*;
 use prost::Message;
+use std::collections::HashMap;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use takt_proto::route::Route;
 use wire::cluster_service_client::ClusterServiceClient;
 
+#[derive(Default)]
+struct Table {
+    epoch: u64,
+    total: u32,
+    leaders: HashMap<u32, usize>,
+    pools: HashMap<String, usize>,
+}
 struct Routes {
     seeds: Vec<(String, Connection)>,
-    leader: Mutex<(u64, usize)>,
+    table: Mutex<Table>,
     fallback: Connection,
 }
 #[derive(Clone)]
-pub struct RemoteClient(Arc<Routes>);
+pub struct RemoteClient(Arc<Routes>, pub(crate) u32);
 pub struct RoutedControl(RemoteClient);
 impl RemoteClient {
     pub async fn connect(addr: impl Into<String>) -> Result<Self> {
@@ -45,11 +54,14 @@ impl RemoteClient {
             };
             seeds.push((addr, InterceptedService::new(channel, auth.clone())));
         }
-        let client = Self(Arc::new(Routes {
-            fallback: seeds.first().ok_or(Error::Invalid)?.1.clone(),
-            seeds,
-            leader: Mutex::new((0, 0)),
-        }));
+        let client = Self(
+            Arc::new(Routes {
+                fallback: seeds.first().ok_or(Error::Invalid)?.1.clone(),
+                seeds,
+                table: Mutex::default(),
+            }),
+            1,
+        );
         if multi {
             client.refresh().await;
         }
@@ -58,16 +70,57 @@ impl RemoteClient {
     pub(crate) fn ha(&self) -> bool {
         self.0.seeds.len() > 1
     }
-    fn selected(&self) -> (u64, usize) {
-        *self.0.leader.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn group(&self, shard: u32) -> Self {
+        Self(self.0.clone(), shard)
+    }
+    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.0.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn total(&self) -> u32 {
+        self.table().total.max(1)
+    }
+    pub(crate) async fn discover(&self) {
+        let mut n = 0u32;
+        while self.ha() && self.table().total == 0 {
+            self.retry(n).await;
+            n = n.saturating_add(1);
+        }
+    }
+    pub(crate) fn redirect_pool(&self, pool: &str, status: &Status) -> bool {
+        let Some(h) = hint(status) else { return false };
+        let Some(idx) = self.0.seeds.iter().position(|(s, _)| s == &h.leader_addr) else {
+            return false;
+        };
+        let mut table = self.table();
+        if h.topology_epoch < table.epoch || h.shard_id != self.1 {
+            return false;
+        }
+        table.pools.insert(pool.to_owned(), idx);
+        true
+    }
+    fn selected(&self) -> usize {
+        self.table()
+            .leaders
+            .get(&self.1)
+            .copied()
+            .unwrap_or_default()
     }
     pub(crate) fn current(&self) -> Connection {
-        let (_, index) = self.selected();
+        self.channel(self.selected())
+    }
+    pub(crate) fn owner(&self, pool: &str) -> Connection {
+        let idx = self.table().pools.get(pool).copied();
+        self.channel(idx.unwrap_or_else(|| self.selected()))
+    }
+    fn channel(&self, index: usize) -> Connection {
         self.0
             .seeds
             .get(index)
             .map(|(_, c)| c.clone())
             .unwrap_or_else(|| self.0.fallback.clone())
+    }
+    pub fn cluster(&self, shard: u32) -> ClusterServiceClient<Connection> {
+        ClusterServiceClient::new(self.group(shard).current())
     }
     /// Raw channel for callers controlling retries themselves.
     pub fn control(&self) -> ControlServiceClient<Connection> {
@@ -82,24 +135,45 @@ impl RemoteClient {
         let Some(id) = self.0.seeds.iter().position(|(s, _)| s == addr) else {
             return false;
         };
-        let mut leader = self.0.leader.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch < leader.0 {
+        let mut table = self.table();
+        if epoch < table.epoch {
             return false;
         }
-        *leader = (epoch, id);
+        table.leaders.insert(self.1, id);
         true
     }
     fn learn(&self, t: wire::ClusterTopology) -> bool {
-        if let Some(s) = t
-            .shards
-            .iter()
-            .find(|s| s.shard_id == 1 && s.leader_node_id != 0)
-            && let Some(n) = t.nodes.iter().find(|n| n.node_id == s.leader_node_id)
-        {
-            self.accept(t.epoch, &n.client_addr)
-        } else {
-            false
+        let mut table = self.table();
+        if t.epoch < table.epoch {
+            return false;
         }
+        table.epoch = t.epoch;
+        table.total = t.total_shards.clamp(1, 128);
+        let nodes = t
+            .nodes
+            .iter()
+            .filter(|n| n.node_id != 0)
+            .filter_map(|n| {
+                self.0
+                    .seeds
+                    .iter()
+                    .position(|(s, _)| s == &n.client_addr)
+                    .map(|i| (n.node_id, i))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut accepted = false;
+        for s in t.shards {
+            if let Some(&i) = nodes.get(&s.leader_node_id) {
+                table.leaders.insert(s.shard_id, i);
+                accepted |= s.shard_id == self.1;
+            }
+        }
+        table.pools = t
+            .pool_owners
+            .into_iter()
+            .filter_map(|(p, id)| nodes.get(&id).map(|&i| (p, i)))
+            .collect();
+        accepted
     }
     async fn refresh(&self) {
         let mut queries = tokio::task::JoinSet::new();
@@ -114,15 +188,29 @@ impl RemoteClient {
             });
         }
         while let Some(r) = queries.join_next().await {
-            if let Ok(Ok(Ok(response))) = r {
-                self.learn(response.into_inner());
+            match r {
+                Ok(Ok(Ok(response))) => {
+                    self.learn(response.into_inner());
+                }
+                Ok(Ok(Err(e)))
+                    if matches!(
+                        e.code(),
+                        tonic::Code::Unimplemented
+                            | tonic::Code::PermissionDenied
+                            | tonic::Code::Unauthenticated
+                    ) =>
+                {
+                    let mut t = self.table();
+                    t.total = t.total.max(1);
+                }
+                _ => {}
             }
         }
     }
     // A false result disables this select branch for the rest of the
     // session. Only an accepted route to another endpoint returns true.
     pub(crate) async fn watch(&self, conn: Connection) -> bool {
-        let (_, index) = self.selected();
+        let index = self.selected();
         let mut client = ClusterServiceClient::new(conn);
         let mut attempt = 0u32;
         loop {
@@ -137,7 +225,7 @@ impl RemoteClient {
                         match stream.message().await {
                             Ok(Some(top)) => {
                                 attempt = 0;
-                                if self.learn(top) && self.selected().1 != index {
+                                if self.learn(top) && self.selected() != index {
                                     return true;
                                 }
                             }
@@ -180,7 +268,7 @@ pub(crate) fn hint(s: &Status) -> Option<wire::LeaderRedirect> {
     }
     let b = s.metadata().get_bin("takt-redirect-bin")?.to_bytes().ok()?;
     let h = wire::LeaderRedirect::decode(b).ok()?;
-    (h.shard_id == 1).then_some(h)
+    Some(h)
 }
 macro_rules! unary{
     ($($method:ident,$input:ident,$output:ident,$safe:literal;)*)=>{impl RoutedControl{$(
@@ -192,9 +280,10 @@ macro_rules! unary{
                 let mut copy=Request::new(req.get_ref().clone());
                 *copy.metadata_mut()=req.metadata().clone();
                 *copy.extensions_mut()=req.extensions().clone();
-                match self.0.control().$method(copy).await{
+                let target=self.0.group(req.get_ref().target(self.0.total()));
+                match target.control().$method(copy).await{
                     Err(s) if attempt<32=>{
-                        match self.0.redirect(&s){
+                        match target.redirect(&s){
                             Some(true) if attempt==0=>{},
                             Some(_)=>self.0.retry(attempt).await,
                             None if $safe && s.code()==tonic::Code::Unavailable=>self.0.retry(attempt).await,

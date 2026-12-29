@@ -92,7 +92,7 @@ pub enum Error {
     #[error("resource unavailable")]
     Deferred(Cause, u64),
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeaseKey {
     pub id: u64,
     pub token: FencingToken,
@@ -227,7 +227,7 @@ struct State {
     timers: Option<tokio::runtime::Handle>,
     pools: Vec<Pool>,
     names: HashMap<String, Id>,
-    leases: HashMap<u64, Lease>,
+    leases: HashMap<LeaseKey, Lease>,
     serial: u64,
     evaluations: u64,
 }
@@ -244,7 +244,7 @@ pub struct Subscription {
     gov: Governor,
     id: u64,
     pool: Id,
-    lease: Option<u64>,
+    lease: Option<LeaseKey>,
     rx: oneshot::Receiver<()>,
     at: Option<Instant>,
     pub reason: Error,
@@ -272,7 +272,7 @@ impl Drop for Subscription {
 impl State {
     fn get(&self, key: LeaseKey, now: Instant) -> Result<&Lease, Error> {
         self.leases
-            .get(&key.id)
+            .get(&key)
             .filter(|l| l.key == key && l.deadline > now)
             .ok_or(Error::Fenced)
     }
@@ -318,7 +318,7 @@ impl State {
         &mut self,
         gov: &Governor,
         ds: &[Debit],
-        lease: Option<u64>,
+        lease: Option<LeaseKey>,
         now: Instant,
         wait: bool,
     ) -> Result<Option<Subscription>, Error> {
@@ -366,7 +366,7 @@ impl State {
         }
         Ok(None)
     }
-    fn charge(&mut self, id: u64, ds: Vec<Debit>, now: Instant) -> Result<Vec<Grant>, Error> {
+    fn charge(&mut self, id: LeaseKey, ds: Vec<Debit>, now: Instant) -> Result<Vec<Grant>, Error> {
         let l = self.leases.get_mut(&id).ok_or(Error::Fenced)?;
         l.next.checked_add(ds.len() as u64).ok_or(Error::Invalid)?;
         let mut grants = Vec::new();
@@ -492,7 +492,7 @@ impl Governor {
     ) -> Result<Option<Subscription>, Error> {
         let mut s = self.lock();
         let now = Instant::now();
-        if deadline <= now || s.leases.contains_key(&key.id) {
+        if deadline <= now || s.leases.contains_key(&key) {
             return Err(Error::Fenced);
         }
         let ds = s.initial(resources)?;
@@ -517,7 +517,7 @@ impl Governor {
                     .abort_handle()
             });
         s.leases.insert(
-            key.id,
+            key,
             Lease {
                 expiry,
                 key,
@@ -528,7 +528,7 @@ impl Governor {
                 waiting: HashMap::new(),
             },
         );
-        s.charge(key.id, ds, now)?;
+        s.charge(key, ds, now)?;
         Ok(None)
     }
     pub async fn acquire_batch(
@@ -556,9 +556,9 @@ impl Governor {
                     }
                     ds.push(debit);
                 }
-                match s.check(self, &ds, Some(key.id), now, wait)? {
+                match s.check(self, &ds, Some(key), now, wait)? {
                     Some(w) => w,
-                    None => return s.charge(key.id, ds, now),
+                    None => return s.charge(key, ds, now),
                 }
             };
             sub.wait().await;
@@ -578,11 +578,7 @@ impl Governor {
         if ticket == 0 || ticket > l.next || l.calls.get(&ticket).is_some_and(|t| t.pool != pool) {
             return Err(Error::Invalid);
         }
-        if let Some(t) = s
-            .leases
-            .get_mut(&key.id)
-            .and_then(|l| l.calls.remove(&ticket))
-        {
+        if let Some(t) = s.leases.get_mut(&key).and_then(|l| l.calls.remove(&ticket)) {
             s.pools
                 .get_mut(pool)
                 .ok_or(Error::Invalid)?
@@ -597,7 +593,7 @@ impl Governor {
         if !l.held.get(&pool).is_some_and(|h| h.early) || l.calls.values().any(|t| t.pool == pool) {
             return Err(Error::Invalid);
         }
-        if let Some(h) = s.leases.get_mut(&key.id).and_then(|l| l.held.remove(&pool)) {
+        if let Some(h) = s.leases.get_mut(&key).and_then(|l| l.held.remove(&pool)) {
             let p = s.pools.get_mut(pool).ok_or(Error::Invalid)?;
             p.used -= h.units;
             p.wake();
@@ -606,10 +602,10 @@ impl Governor {
     }
     pub fn close(&self, key: LeaseKey) {
         let mut s = self.lock();
-        if !s.leases.get(&key.id).is_some_and(|l| l.key == key) {
+        if !s.leases.get(&key).is_some_and(|l| l.key == key) {
             return;
         }
-        if let Some(l) = s.leases.remove(&key.id) {
+        if let Some(l) = s.leases.remove(&key) {
             if let Some(handle) = l.expiry {
                 handle.abort();
             }
@@ -631,4 +627,23 @@ impl Governor {
             }
         }
     }
+}
+
+/// Rendezvous placement uses the node ID as the XXH3 seed.
+pub fn owner(
+    name: &str,
+    policy: &ResourcePoolPolicy,
+    eligible: impl Iterator<Item = u64>,
+) -> Option<u64> {
+    let group = if policy.affinity_group.is_empty() {
+        name
+    } else {
+        &policy.affinity_group
+    };
+    eligible.max_by_key(|id| {
+        (
+            xxhash_rust::xxh3::xxh3_64_with_seed(group.as_bytes(), *id),
+            std::cmp::Reverse(*id),
+        )
+    })
 }

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod http;
 use serde::Deserialize;
 use std::time::Duration;
 use std::{collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf, process::ExitCode};
@@ -132,8 +133,9 @@ async fn run() -> Result<()> {
         grpc.local_addr().map_err(|_| "gRPC address")?,
         http.local_addr().map_err(|_| "HTTP address")?
     );
+    let admin = http::router(&engine, auth.control.clone());
     let routes = engine.routes(auth);
-    let result = serve(server, routes, grpc, http, &engine, signal()).await;
+    let result = serve(server, routes, grpc, http, admin, &engine, signal()).await;
     engine
         .shutdown()
         .await
@@ -145,6 +147,7 @@ async fn serve(
     routes: tonic::service::Routes,
     grpc: TcpListener,
     http: TcpListener,
+    admin: axum::Router,
     engine: &Engine,
     signal: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -152,8 +155,7 @@ async fn serve(
     let grpc = server
         .add_routes(routes)
         .serve_with_incoming_shutdown(TcpListenerStream::new(grpc), stop.clone().cancelled_owned());
-    let http = axum::serve(http, engine.probes.http())
-        .with_graceful_shutdown(stop.clone().cancelled_owned());
+    let http = axum::serve(http, admin).with_graceful_shutdown(stop.clone().cancelled_owned());
     let serving = async {
         tokio::try_join!(async { grpc.await.map_err(|_| "gRPC stopped") }, async {
             http.await.map_err(|_| "HTTP stopped")
@@ -244,6 +246,7 @@ mod tests {
                     routes,
                     grpc,
                     http,
+                    http::router(&engine, None),
                     &engine,
                     signal.cancelled(),
                 )

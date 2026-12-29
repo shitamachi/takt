@@ -1,0 +1,85 @@
+rule_files:
+  - recording-rules.yaml
+  - alerting-rules.yaml
+evaluation_interval: 30s
+group_eval_order: [takt.replica, takt.health]
+tests:
+  - name: replica and pool failures
+    interval: 30s
+    input_series:
+      - series: 'takt_shard_role{shard="1",role="leader"}'
+        values: '0x16'
+      - series: 'takt_shard_role{shard="2",role="standalone"}'
+        values: '1x16'
+      - series: 'takt_monitors_due{shard="2",kind="sync"}'
+        values: '0+50x16'
+      - series: 'takt_worker_sessions_active{shard="2"}'
+        values: '3 3 0x14'
+      - series: 'takt_governor_circuit_state{state="open",pool="io"}'
+        values: '1x16'
+      - series: 'takt_raft_commit_index{instance="a"}'
+        values: '2000x16'
+      - series: 'takt_raft_applied_index{instance="a"}'
+        values: '999x16'
+      - series: 'takt_wal_bytes_used{shard="1"}'
+        values: '76x16'
+      - series: 'takt_wal_bytes_used{shard="2"}'
+        values: '75x16'
+      - series: 'takt_wal_bytes_limit{shard="1"}'
+        values: '100x16'
+      - series: 'takt_wal_bytes_limit{shard="2"}'
+        values: '100x16'
+      - series: 'takt_snapshot_in_progress{shard="2"}'
+        values: '1x16'
+      - series: 'takt_snapshot_failures{shard="2"}'
+        values: '0 1x15'
+      - series: 'takt_wal_fsync_duration_seconds_bucket{le="0.2"}'
+        values: '0+100x16'
+      - series: 'takt_wal_fsync_duration_seconds_bucket{le="+Inf"}'
+        values: '0+100x16'
+    alert_rule_test:
+      - alertname: TaktNoLeader
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: critical, shard: "1"}
+            exp_annotations: {summary: "No serving role on shard 1. Check voter connectivity and quorum."}
+      - alertname: TaktApplyLag
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations: {summary: "Apply lag exceeds 1000 entries. Check disk latency on a."}
+      - alertname: TaktWalReserve
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning, shard: "1"}
+            exp_annotations: {summary: "WAL exceeds 75% on shard 1. Check snapshots and free space."}
+      - alertname: TaktOverdueGrowing
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning, shard: "2"}
+            exp_annotations: {summary: "Due backlog is growing. Check dispatch and worker credits."}
+      - alertname: TaktWorkerSessionsLost
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: critical, shard: "2"}
+            exp_annotations: {summary: "All worker sessions disappeared on shard 2."}
+      - alertname: TaktCircuitOpen
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning, pool: io, state: open}
+            exp_annotations: {summary: "Pool io has stayed open for five minutes."}
+      - alertname: TaktSlowWalSync
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "WAL sync p99 exceeds 100 ms. Check volume latency."}
+      - alertname: TaktSnapshotFailed
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: critical, shard: "2"}
+            exp_annotations: {summary: "A snapshot failed. Inspect disk space and permissions."}
+      - alertname: TaktSnapshotStalled
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {severity: warning, shard: "2"}
+            exp_annotations: {summary: "Snapshot still running after five minutes."}

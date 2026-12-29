@@ -1,6 +1,7 @@
 //! The local shard is owned by one OS thread. No async executor worker waits
 //! for disk and no state lock is shared with RPC, metrics or readiness readers.
 #![forbid(unsafe_code)]
+mod admin;
 mod control;
 pub mod ha;
 mod hub;

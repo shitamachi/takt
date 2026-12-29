@@ -928,6 +928,7 @@ message RemoveNodeRequest {
 
 // Private replication protocol. Never expose this service on the public port.
 service RaftInternalService {
+  rpc Observe(RaftEnvelope) returns (RaftEnvelope);
   rpc Health(RaftEnvelope) returns (RaftEnvelope);
   rpc Reserve(RaftEnvelope) returns (RaftEnvelope);
   rpc CloseLease(RaftEnvelope) returns (RaftEnvelope);

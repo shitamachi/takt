@@ -67,6 +67,7 @@ struct Slot {
 /// Called on the WAL owner thread. Byte counts exclude hard state.
 pub trait WalObserver: Send + Sync {
     fn usage(&self, bytes: u64);
+    fn batch_size(&self, _entries: usize) {}
     fn flushed(&self, frame_bytes: u64, elapsed: Duration);
 }
 struct Journal<D: WalIo> {
@@ -172,11 +173,12 @@ impl<D: WalIo> Journal<D> {
             o.usage(self.used);
         }
     }
-    fn flush(&self, file: &mut D::File, written: u64) -> io::Result<()> {
+    fn flush(&self, file: &mut D::File, written: u64, entries: usize) -> io::Result<()> {
         let start = Instant::now();
         file.sync_data()?;
         if let Some(o) = &self.observer {
             o.flushed(written, start.elapsed());
+            o.batch_size(entries);
             o.usage(self.used);
         }
         Ok(())
@@ -276,6 +278,7 @@ impl<D: WalIo> Journal<D> {
     fn append(&mut self, entries: Vec<Entry>) -> io::Result<()> {
         let mut active: Option<D::File> = None;
         let mut written = 0;
+        let mut count = 0;
         for e in entries {
             let id = e.log_id;
             if id.index != self.next() {
@@ -289,7 +292,8 @@ impl<D: WalIo> Journal<D> {
                 }
                 _ => {
                     if let Some(mut f) = active.take() {
-                        self.flush(&mut f, written)?;
+                        self.flush(&mut f, written, count)?;
+                        count = 0;
                         written = 0;
                     }
                     let path = self.path(id.index);
@@ -309,6 +313,7 @@ impl<D: WalIo> Journal<D> {
             }
             let f = active.as_mut().ok_or_else(bad)?;
             f.write_vectored_all(&[IoSlice::new(&b)])?;
+            count += 1;
             written += size as u64;
             self.resize(first, offset + size as u64);
             self.slots.insert(
@@ -322,7 +327,7 @@ impl<D: WalIo> Journal<D> {
             );
         }
         if let Some(mut f) = active {
-            self.flush(&mut f, written)?;
+            self.flush(&mut f, written, count)?;
         }
         Ok(())
     }

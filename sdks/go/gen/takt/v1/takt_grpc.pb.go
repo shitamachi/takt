@@ -1575,6 +1575,7 @@ var ClusterService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	RaftInternalService_Observe_FullMethodName         = "/takt.v1.RaftInternalService/Observe"
 	RaftInternalService_Health_FullMethodName          = "/takt.v1.RaftInternalService/Health"
 	RaftInternalService_Reserve_FullMethodName         = "/takt.v1.RaftInternalService/Reserve"
 	RaftInternalService_CloseLease_FullMethodName      = "/takt.v1.RaftInternalService/CloseLease"
@@ -1592,6 +1593,7 @@ const (
 //
 // Private replication protocol. Never expose this service on the public port.
 type RaftInternalServiceClient interface {
+	Observe(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	Health(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	Reserve(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
 	CloseLease(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error)
@@ -1609,6 +1611,16 @@ type raftInternalServiceClient struct {
 
 func NewRaftInternalServiceClient(cc grpc.ClientConnInterface) RaftInternalServiceClient {
 	return &raftInternalServiceClient{cc}
+}
+
+func (c *raftInternalServiceClient) Observe(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftEnvelope)
+	err := c.cc.Invoke(ctx, RaftInternalService_Observe_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *raftInternalServiceClient) Health(ctx context.Context, in *RaftEnvelope, opts ...grpc.CallOption) (*RaftEnvelope, error) {
@@ -1710,6 +1722,7 @@ type RaftInternalService_InstallSnapshotClient = grpc.ClientStreamingClient[Raft
 //
 // Private replication protocol. Never expose this service on the public port.
 type RaftInternalServiceServer interface {
+	Observe(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	Health(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	Reserve(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
 	CloseLease(context.Context, *RaftEnvelope) (*RaftEnvelope, error)
@@ -1729,6 +1742,9 @@ type RaftInternalServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedRaftInternalServiceServer struct{}
 
+func (UnimplementedRaftInternalServiceServer) Observe(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
+	return nil, status.Error(codes.Unimplemented, "method Observe not implemented")
+}
 func (UnimplementedRaftInternalServiceServer) Health(context.Context, *RaftEnvelope) (*RaftEnvelope, error) {
 	return nil, status.Error(codes.Unimplemented, "method Health not implemented")
 }
@@ -1775,6 +1791,24 @@ func RegisterRaftInternalServiceServer(s grpc.ServiceRegistrar, srv RaftInternal
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&RaftInternalService_ServiceDesc, srv)
+}
+
+func _RaftInternalService_Observe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftEnvelope)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftInternalServiceServer).Observe(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftInternalService_Observe_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftInternalServiceServer).Observe(ctx, req.(*RaftEnvelope))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _RaftInternalService_Health_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -1935,6 +1969,10 @@ var RaftInternalService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "takt.v1.RaftInternalService",
 	HandlerType: (*RaftInternalServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Observe",
+			Handler:    _RaftInternalService_Observe_Handler,
+		},
 		{
 			MethodName: "Health",
 			Handler:    _RaftInternalService_Health_Handler,

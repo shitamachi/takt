@@ -68,6 +68,9 @@ func (d *deployment) close() {
 	}
 }
 func deploy(t *testing.T, total int, policies string) *deployment {
+	return deployWithControl(t, total, policies, "", nil)
+}
+func deployWithControl(t *testing.T, total int, policies, key string, prepare func([]string)) *deployment {
 	d := &deployment{t: t, bin: daemon(t), procs: make([]*exec.Cmd, 3)}
 	t.Cleanup(d.close)
 	a := endpoints(t, 9)
@@ -94,11 +97,19 @@ members=[%s]
 %s
 %s
 `, a[i], a[6+i], total, i+1, a[3+i], members, tls, policies)
+		if key != "" {
+			cfg = fmt.Sprintf("control_token=%q\n", key) + cfg
+		}
 		must(t, os.WriteFile(filepath.Join(dir, "node.toml"), []byte(cfg), 0600))
+	}
+	if prepare != nil {
+		prepare(d.dirs)
+	}
+	for i := range 3 {
 		d.boot(i)
 	}
 	var err error
-	d.cli, err = NewClient(Config{Seeds: a[:3]})
+	d.cli, err = NewClient(Config{Seeds: a[:3], ControlToken: key})
 	must(t, err)
 	var balance map[uint64]int
 	eventually(t, func() bool {
@@ -131,7 +142,7 @@ members=[%s]
 		if total == 1 {
 			return balance[1] == 1
 		}
-		return len(top.Shards) == total+1 && len(balance) == 3
+		return len(top.Shards) == total+1 && (prepare != nil || len(balance) == 3)
 	})
 	t.Log("initial leaders", balance)
 	return d

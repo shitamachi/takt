@@ -193,6 +193,7 @@ pub const METRIC_KINDS: u16 = 64;
 #[derive(Default)]
 struct MonitorCounts {
     counts: [usize; 16],
+    visible: [usize; 18],
     deadlines: Deadlines,
 }
 pub struct ShardState {
@@ -458,12 +459,28 @@ impl ShardState {
             )
         })
     }
+    pub fn monitor_distribution(&self) -> impl Iterator<Item = (&str, [usize; 18])> {
+        self.monitor_counts
+            .iter()
+            .map(|(k, b)| (self.metric_kind(*k), b.visible))
+    }
+    pub fn quota_count(&self) -> usize {
+        self.quotas.len()
+    }
     fn monitor_stats(&mut self, i: usize, m: &Monitor, n: isize) {
         let bucket = self
             .monitor_counts
             .entry(KindId(m.kind.0.min(METRIC_KINDS)))
             .or_default();
         if let Some(count) = bucket.counts.get_mut(m.condition as usize) {
+            *count = count.saturating_add_signed(n);
+        }
+        let visible = match m.status {
+            MonitorStatus::Enabled => m.condition as usize,
+            MonitorStatus::Paused => 16,
+            MonitorStatus::Deleted => 17,
+        };
+        if let Some(count) = bucket.visible.get_mut(visible) {
             *count = count.saturating_add_signed(n);
         }
         adjust(&mut self.counters.monitors_by_status, m.status, n);

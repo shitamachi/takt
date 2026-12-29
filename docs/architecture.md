@@ -1,0 +1,20 @@
+# How Takt commits work
+
+A Monitor owns recurring state and its next window. A Job represents a one-off invocation with independent retention. Workers pull by advertising kinds and credits. The engine chooses eligible work, commits its lease, then dispatches it. An attempt may be delivered again after failure. Use idempotency or an external fence for side effects.
+
+| Boundary | Responsibility |
+| --- | --- |
+| [Core](rfc/0002-core-state-machine.md) | Deterministic clock inputs, cadence transitions, retention, receipts, quotas and admission. A transaction validates against a sparse overlay and produces a delta. Wheels, fair queues and the active lease index avoid whole-state scheduling scans. |
+| [Durability](rfc/0003-storage-wal-snapshot.md) | Local group commit syncs CRC32C-framed segments. A cut preserves pre-change values while compressed snapshots stream to disk. Recovery verifies the snapshot and replays the durable suffix. |
+| [Replication](rfc/0004-distributed-consensus-and-governor.md) | A dedicated owner applies committed state for each group. Raft persists votes and logs per voter. A new leader applies its initial marker, recovers the indexed active set and fences obsolete attempts before dispatch. |
+| [Clients](rfc/0005-protocol-sdks-ui-observability.md) | Local Rust handlers use channels. Remote workers maintain direct bidirectional sessions. Control reads use ReadIndex by default or local eventual state on request. |
+
+## Placement and consistency
+
+Standalone and static HA use data shard 1. Multi-Raft hosts metadata group 0 and groups 1 through N on each voter. Placement hashes the UTF-8 shard key or canonical ID with XXH3. Fix the group count at creation. Use a common key for atomic fan-out, exclusive admission and related quota state. The metadata leader publishes membership and assigns pools by rendezvous hashing. A compound resource request needs a common affinity group and owner. Permits and circuit state are transient. Durable charges and job state live in the data shard.
+
+## Management plane
+
+The [HTTP layer](../crates/takt-cluster/src/admin.rs) projects metadata on the owner thread. Summary work is bounded by 65 kind buckets, 18 display states and at most 64 quota windows and admission groups. A cursor visits at most 2,048 slots and returns at most 200 rows. Cluster-wide worker and pool queries gather projected state from peers with a 60 ms timeout. Missing observations are explicit. A dashboard refresh is an observation across replicas, without a distributed transaction.
+
+The health handler needs no scheduler state. Readiness reads atomics. Static metric families reuse handles and Multi-Raft publishes a merged cache off the scrape path. Worker IDs, entity IDs, request fields, checkpoints and failure details are excluded from metric labels. See the [design overview](rfc/0001-takt-architecture.md), [wire contract](../proto/takt/v1/takt.proto) and [verification plan](rfc/0006-dst-verification-and-migration.md).

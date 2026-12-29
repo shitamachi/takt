@@ -487,3 +487,139 @@ async fn metadata_join_promote_transfer_drain_remove() {
         e.shutdown().await.unwrap();
     }
 }
+
+// Only the opt-in console benchmark invokes this fixture. Populate the same
+// three independent stores through normal Raft proposals (56 rows per log).
+// The actual BFF measurements run after a cold boot into release daemons.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "launched by the Go console benchmark with fresh voter directories"]
+async fn phase3_fixture() {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        cluster: ClusterConfig,
+        pools: std::collections::BTreeMap<String, takt_governor::ResourcePoolPolicy>,
+    }
+    let dirs = std::env::var_os("TAKT_FIXTURE_DIRS").unwrap();
+    let mut nodes = Vec::new();
+    for dir in std::env::split_paths(&dirs) {
+        let input = std::fs::read_to_string(dir.join("node.toml")).unwrap();
+        let config: Fixture = toml::from_str(&input)
+            .map_err(|_| "invalid fixture")
+            .unwrap();
+        let data_dir = dir.join("replica");
+        assert!(!data_dir.exists());
+        nodes.push(
+            Engine::open_ha(
+                Config {
+                    data_dir,
+                    pools: config.pools,
+                    dispatch: false,
+                    ..Default::default()
+                },
+                config.cluster,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(nodes.len(), 3);
+    wait(|| nodes.iter().all(|e| e.probes.readiness().is_success())).await;
+    let total = nodes[0].total();
+    let now = crate::runtime::now();
+    let mut ids = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for i in 1..=333_672 {
+        let id = Uuid::from_u128(i);
+        ids.entry(takt_proto::route::shard("", &id.to_string(), total))
+            .or_default()
+            .push(id);
+    }
+    futures_util::future::join_all(ids.into_iter().map(|(shard, rows)| {
+        let nodes = &nodes;
+        async move {
+            let groups: Vec<_> = nodes
+                .iter()
+                .map(|e| &e.fleet.as_ref().unwrap()[&shard])
+                .collect();
+            wait(|| groups.iter().any(|e| e.cluster.as_ref().unwrap().serving())).await;
+            let leader = groups
+                .iter()
+                .find(|e| e.cluster.as_ref().unwrap().serving())
+                .unwrap();
+            let mut target = 0;
+            for (batch, chunk) in rows.chunks(56).enumerate() {
+                let chunk = chunk.to_owned();
+                target = leader
+                    .call(move |a| {
+                        a.port.transact(|tx| {
+                            if batch == 0 {
+                                for kind in ["refresh", "inspect", "sync"] {
+                                    tx.stage(Command::InternKind(kind.into()))?;
+                                }
+                                tx.stage(Command::InternExecution(ExecutionSpec {
+                                    timeout_ms: 15000,
+                                    max_failures: 2,
+                                    retry_delay_ms: 0,
+                                    retry_backoff: RetryBackoff::Fixed,
+                                    resources: Default::default(),
+                                }))?;
+                                tx.stage(Command::PutPolicy(SchedulePolicy {
+                                    name: "periodic".into(),
+                                    default_cadence_ms: NonZeroU64::new(60000).unwrap(),
+                                    rules: vec![],
+                                }))?;
+                            }
+                            for id in chunk {
+                                tx.define(
+                                    MonitorSpec {
+                                        id: MonitorId(id),
+                                        enabled: true,
+                                        initial_due: now,
+                                        reset_first_window: None,
+                                        cadence: Cadence::PolicyDriven {
+                                            policy: PolicyId(0),
+                                            phase_seed: id.as_u128() as u32,
+                                            healthy_class: ClassId(0),
+                                        },
+                                        work: Work {
+                                            kind: KindId((id.as_u128() % 3) as u16),
+                                            class: ClassId(0),
+                                            exec_spec: ExecutionSpecId(0),
+                                            payload_version: 1,
+                                            payload: Bytes::from_static(b"private-body"),
+                                        },
+                                    },
+                                    Revision(0),
+                                    UpdateMode::ApplyWhenIdle,
+                                    String::new(),
+                                )?;
+                            }
+                            Ok(StageResult::Applied)
+                        })
+                    })
+                    .await
+                    .unwrap()
+                    .position
+                    .unwrap()
+                    .log_index;
+            }
+            wait(|| {
+                groups.iter().all(|g| {
+                    g.cluster
+                        .as_ref()
+                        .unwrap()
+                        .raft
+                        .metrics()
+                        .borrow_watched()
+                        .last_applied
+                        .is_some_and(|log| log.index >= target)
+                })
+            })
+            .await;
+        }
+    }))
+    .await;
+    for result in futures_util::future::join_all(nodes.iter().map(Engine::shutdown)).await {
+        result.unwrap();
+    }
+}

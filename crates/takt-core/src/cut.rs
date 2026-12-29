@@ -230,3 +230,39 @@ impl Restore {
         self.0
     }
 }
+
+// Iterate slots including holes. A caller can bound the work of a selective
+// query even when almost every entry has been reclaimed. No cut is opened.
+impl ShardState {
+    pub fn monitor_slots(&self, start: usize) -> impl ExactSizeIterator<Item = &Monitor> {
+        self.monitors.get(start..).unwrap_or_default().iter()
+    }
+    fn slots(&self, section: usize, start: usize) -> &[Option<Key>] {
+        self.catalog
+            .0
+            .get(section)
+            .and_then(|s| s.keys.get(start..))
+            .unwrap_or_default()
+    }
+    pub fn job_slots(&self, start: usize) -> impl ExactSizeIterator<Item = Option<&Job>> {
+        self.slots(4, start).iter().map(|key| match key {
+            Some(Key::Job(id)) => self.job(*id),
+            _ => None,
+        })
+    }
+    pub fn receipt_slots(
+        &self,
+        start: usize,
+    ) -> impl ExactSizeIterator<Item = Option<(JobId, &RequestReceipt)>> {
+        self.slots(5, start).iter().map(|key| match key {
+            Some(Key::Receipt(id)) => Some((*id, self.receipt(*id)?)),
+            _ => None,
+        })
+    }
+    pub fn quota_windows(&self) -> impl Iterator<Item = (&str, &QuotaWindow)> {
+        self.slots(2, 0).iter().filter_map(|key| match key {
+            Some(Key::Quota(name)) => self.quota(name).map(|q| (name.as_str(), q)),
+            _ => None,
+        })
+    }
+}

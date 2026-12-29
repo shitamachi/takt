@@ -8,14 +8,14 @@ impl Cluster {
     pub(crate) fn total(&self) -> u32 {
         self.dir.total
     }
-    fn topology(&self) -> Arc<ClusterTopology> {
+    pub(crate) fn topology(&self) -> Arc<ClusterTopology> {
         if self.total() > 1 {
             self.dir.top.load_full()
         } else {
             self.routes.load_full()
         }
     }
-    fn leader(&self) -> (u64, String, u64) {
+    pub(crate) fn leader(&self) -> (u64, String, u64) {
         let t = self.routes.load();
         let id = t.shards.first().map_or(0, |s| s.leader_node_id);
         let t = self.topology();

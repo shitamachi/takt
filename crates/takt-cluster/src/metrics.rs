@@ -61,6 +61,8 @@ struct Metrics {
     gauges: HashMap<&'static str, Gauges>,
     gov: Governor,
     pools: HashSet<String>,
+    pub(crate) requested: AtomicBool,
+    completions: std::sync::atomic::AtomicU64,
     written: Counter,
     fsync: Histogram,
     batch: Histogram,
@@ -87,11 +89,15 @@ fn add(mut labels: Labels, k: &'static str, v: impl Into<String>) -> Labels {
     labels
 }
 struct WalMetrics {
+    batch: Histogram,
     used: Gauge,
     written: Counter,
     fsync: Histogram,
 }
 impl takt_storage::raft::WalObserver for WalMetrics {
+    fn batch_size(&self, n: usize) {
+        self.batch.observe(n as f64);
+    }
     fn usage(&self, bytes: u64) {
         self.used.set(bytes.min(i64::MAX as u64) as i64);
     }
@@ -101,8 +107,41 @@ impl takt_storage::raft::WalObserver for WalMetrics {
     }
 }
 impl Probes {
+    pub(crate) fn configure(&self, limit: u64) {
+        self.set("takt_wal_bytes_limit", self.labels(), limit);
+        for name in [
+            "takt_wal_bytes_used",
+            "takt_snapshot_in_progress",
+            "takt_snapshot_failures",
+            "takt_raft_snapshot_index",
+        ] {
+            self.set(name, self.labels(), 0);
+        }
+        drop(
+            self.0
+                .snapshot
+                .get_or_create(&add(self.labels(), "stage", "total")),
+        );
+        self.set("takt_shard_role", add(self.labels(), "role", "leader"), 0);
+    }
+    pub(crate) fn value(&self, name: &str) -> u64 {
+        self.gauge(name, self.labels()).get().max(0) as u64
+    }
+    pub(crate) fn completions(&self) -> u64 {
+        self.0.completions.load(Ordering::Relaxed)
+    }
+    pub(crate) fn pending(&self) -> &AtomicBool {
+        &self.0.requested
+    }
+    pub(crate) fn snapshot_running(&self, on: bool) {
+        self.set("takt_snapshot_in_progress", self.labels(), u64::from(on));
+    }
+    pub(crate) fn snapshot_error(&self) {
+        self.gauge("takt_snapshot_failures", self.labels()).inc();
+    }
     pub(crate) fn wal_observer(&self) -> Arc<dyn takt_storage::raft::WalObserver> {
         Arc::new(WalMetrics {
+            batch: self.0.batch.clone(),
             used: self.gauge("takt_wal_bytes_used", self.labels()),
             written: self.0.written.clone(),
             fsync: self.0.fsync.clone(),
@@ -127,6 +166,10 @@ impl Probes {
             "takt_raft_commit_index",
             "takt_raft_applied_index",
             "takt_wal_bytes_used",
+            "takt_wal_bytes_limit",
+            "takt_process_resident_memory_bytes",
+            "takt_snapshot_in_progress",
+            "takt_snapshot_failures",
             "takt_monitors_total",
             "takt_monitors_due",
             "takt_monitors_oldest_overdue_seconds",
@@ -142,7 +185,10 @@ impl Probes {
             "takt_governor_waiters",
             "takt_governor_circuit_state",
         ] {
-            let node = name == "takt_build_info" || name.starts_with("takt_governor_");
+            let node = matches!(
+                name,
+                "takt_build_info" | "takt_process_resident_memory_bytes"
+            ) || name.starts_with("takt_governor_");
             if scope != Scope::Single && node != (scope == Scope::Node) {
                 continue;
             }
@@ -179,6 +225,8 @@ impl Probes {
             gauges,
             gov: gov.clone(),
             pools: gov.policies().into_iter().map(|(k, _)| k).collect(),
+            requested: AtomicBool::new(false),
+            completions: Default::default(),
             written,
             fsync,
             batch,
@@ -253,6 +301,13 @@ impl Probes {
     }
     fn collect_metrics(&self) -> String {
         if !matches!(self.0.scope, Scope::Shard(_)) {
+            if let Some(mem) = memory_stats::memory_stats() {
+                self.set(
+                    "takt_process_resident_memory_bytes",
+                    vec![],
+                    mem.physical_mem as u64,
+                );
+            }
             for u in self.0.gov.usage() {
                 let l = vec![("pool", u.name)];
                 self.set("takt_governor_pool_used", l.clone(), u.used.into());
@@ -282,6 +337,11 @@ impl Probes {
         out
     }
     pub(crate) fn committed(&self, s: &ShardState, store: &Storage<LocalDisk>) {
+        self.set(
+            "takt_raft_snapshot_index",
+            self.labels(),
+            store.snapshot_index(),
+        );
         self.set("takt_raft_term", self.labels(), s.term());
         self.set("takt_raft_applied_index", self.labels(), s.index());
         self.set(
@@ -305,6 +365,7 @@ impl Probes {
             .unwrap_or_default()
     }
     pub(crate) fn completed(&self, kind: &str, outcome: &str) {
+        self.0.completions.fetch_add(1, Ordering::Relaxed);
         self.0
             .completed
             .get_or_create(&add(add(self.labels(), "kind", kind), "outcome", outcome))
@@ -401,7 +462,8 @@ impl ActorGauges {
             }),
             held: ["failure", "terminal"]
                 .map(|h| p.gauge("takt_jobs_held_total", add(p.labels(), "hold", h))),
-            budgets: (0..s.budget().groups.len())
+            budgets: std::iter::once("all".to_owned())
+                .chain((0..s.budget().groups.len()).map(|n| n.to_string()))
                 .map(|i| {
                     [
                         "takt_admission_budget_unfinished",
@@ -466,9 +528,14 @@ impl ActorGauges {
         let [failures, terminals] = &self.held;
         update(failures, m.held_failures as u64);
         update(terminals, m.held_terminals as u64);
+        if let Some([used, limit]) = self.budgets.first() {
+            update(used, m.unfinished as u64);
+            update(limit, s.budget().capacity as u64);
+        }
         for (([used, limit], g), n) in self
             .budgets
             .iter()
+            .skip(1)
             .zip(&s.budget().groups)
             .zip(m.budget_occupancy)
         {

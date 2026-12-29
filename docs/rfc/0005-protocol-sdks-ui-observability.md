@@ -171,6 +171,12 @@ A modern, purpose-built, fast operations console embedded directly into `taktd` 
   - `GET /api/v1/workers` — active connected worker sessions, advertised kinds, live credit utilization (`active / max_credits`), heartbeat age.
   - Token-gated mutations: `POST /api/v1/shards/{id}/dispatch`, `POST /api/v1/shards/{id}/snapshot`, `POST /api/v1/shards/{id}/jobs/{job_id}/cancel`.
 
+#### Admin read and routing semantics
+
+The console shows local applied shard state. Worker sessions and pool use live on different owners, so an internal read-only `Observe` RPC returns only projected metadata over the existing peer transport. Bound fan-out time and mark missing nodes explicitly. Never relay browser credentials. Multiplexed clusters drain through the metadata leader. Static clusters drain the addressed process locally. Shard mutations require the serving leader and return HTTP 409 with routing information on followers.
+
+Use exclusive slot cursors over the existing snapshot catalog, scoped to the selected replica and filter. This is live traversal, so restart after replica changes or reclamation to see newly reused slots. Return a continuation even on empty pages when the scan budget is exhausted. Keep the bounded kind buckets used for metrics and distinguish paused and deleted monitors from enabled policy conditions.
+
 ### Console Views (5 Focused Screens)
 1. **Cluster Overview**: Node health, Raft leader distribution across shards, replication lag, WAL/snapshot budget bars, total throughput.
 2. **Monitors & Cadences**: High-density monitor breakdown by `kind` × `condition` (`Active/Cooling/Backoff/Parked/Paused`), due backlog, oldest overdue age, searchable table.

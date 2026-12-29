@@ -1,0 +1,57 @@
+groups:
+  - name: takt.health
+    interval: 30s
+    rules:
+      - alert: TaktNoLeader
+        expr: max by (namespace, job, shard) (takt_shard_role{role=~"leader|standalone"}) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: 'No serving role on shard {{ $labels.shard }}. Check voter connectivity and quorum.'
+      - alert: TaktApplyLag
+        expr: takt:apply_lag:entries > 1000
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Apply lag exceeds 1000 entries. Check disk latency on {{ $labels.instance }}.'
+      - alert: TaktWalReserve
+        expr: takt:wal_utilization:ratio > 0.75
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'WAL exceeds 75% on shard {{ $labels.shard }}. Check snapshots and free space.'
+      - alert: TaktOverdueGrowing
+        expr: delta(takt:shard:due[5m]) > 100
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Due backlog is growing. Check dispatch and worker credits.'
+      - alert: TaktWorkerSessionsLost
+        expr: takt:shard:sessions == 0 and max_over_time(takt:shard:sessions[1h]) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'All worker sessions disappeared on shard {{ $labels.shard }}.'
+      - alert: TaktCircuitOpen
+        expr: takt_governor_circuit_state{state="open"} == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Pool {{ $labels.pool }} has stayed open for five minutes.'
+      - alert: TaktSlowWalSync
+        expr: takt:wal_sync:p99_seconds > 0.1
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: 'WAL sync p99 exceeds 100 ms. Check volume latency.'
+      - alert: TaktSnapshotFailed
+        expr: increase(takt_snapshot_failures[10m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: 'A snapshot failed. Inspect disk space and permissions.'
+      - alert: TaktSnapshotStalled
+        expr: takt_snapshot_in_progress == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Snapshot still running after five minutes.'

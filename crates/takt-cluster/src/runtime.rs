@@ -186,6 +186,9 @@ impl Engine {
         governor: Governor,
         probes: Probes,
     ) -> Result<Self> {
+        if replica.is_none() {
+            probes.configure(cfg.storage.max_wal_bytes);
+        }
         let (tx, rx) = mpsc::channel(1024);
         let (start, ready) = oneshot::channel();
         let engine = Self {
@@ -324,6 +327,7 @@ impl Engine {
                 }
                 store.start_snapshot(&mut a.port.state)?;
                 a.snap_start = Some(Instant::now());
+                a.port.probes.snapshot_running(true);
             }
             a.snapshot = Some(send);
             Ok(())
@@ -352,10 +356,12 @@ impl Actor {
         let store = self.port.store.as_mut()?;
         if self.snap_start.is_none() && store.snapshot_due() {
             self.snap_start = Some(Instant::now());
+            self.port.probes.snapshot_running(true);
         }
         match store.pump(&mut self.port.state) {
             Ok(SnapshotProgress::Idle) => return None,
             Ok(SnapshotProgress::Published(index)) => {
+                self.port.probes.snapshot_running(false);
                 if let Some(start) = self.snap_start.take() {
                     self.port.probes.snapshot("total", start.elapsed());
                     for (stage, time) in ["capture", "compress", "publish"]
@@ -376,6 +382,8 @@ impl Actor {
             Ok(SnapshotProgress::Capturing) => return Some(Instant::now()),
             Ok(_) => return Some(Instant::now() + Duration::from_millis(1)),
             Err(e) => {
+                self.port.probes.snapshot_running(false);
+                self.port.probes.snapshot_error();
                 self.snap_start = None;
                 if let Some(tx) = self.snapshot.take() {
                     let _ = tx.send(Err(e.into()));

@@ -1,0 +1,14 @@
+groups:
+  - name: takt.replica
+    interval: 30s
+    rules:
+      - record: takt:wal_utilization:ratio
+        expr: takt_wal_bytes_used / (takt_wal_bytes_limit > 0)
+      - record: takt:apply_lag:entries
+        expr: clamp_min(takt_raft_commit_index - takt_raft_applied_index, 0)
+      - record: takt:wal_sync:p99_seconds
+        expr: histogram_quantile(0.99, rate(takt_wal_fsync_duration_seconds_bucket[5m]))
+      - record: takt:shard:due
+        expr: sum by (namespace, job, shard) (takt_monitors_due * on(namespace, job, instance, shard) group_left sum by(namespace, job, instance, shard) (takt_shard_role{role=~"leader|standalone"}))
+      - record: takt:shard:sessions
+        expr: sum by (namespace, job, shard) (takt_worker_sessions_active{shard!="0"})

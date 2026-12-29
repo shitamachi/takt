@@ -210,7 +210,11 @@ impl Cluster {
                 {
                     let m = rx.borrow_and_update();
                     if m.running_state.is_err() {
-                        p.ready(false);
+                        // During an intentional stop the actor still needs to
+                        // acknowledge shutdown after Raft has closed its log.
+                        if !cluster.cancel.is_cancelled() {
+                            p.ready(false);
+                        }
                         break;
                     }
                     let leader = m.current_leader.unwrap_or_default();
@@ -392,8 +396,9 @@ impl Engine {
             } else {
                 Probes::group(&governor, shard)
             };
+            probes.configure(storage.max_wal_bytes);
             let observer = probes.wal_observer();
-            let (log, sm, mut state) = tokio::task::spawn_blocking(move || {
+            let (log, mut sm, mut state) = tokio::task::spawn_blocking(move || {
                 let log = TaktLogStore::open_shard(
                     LocalDisk,
                     &root,
@@ -409,6 +414,16 @@ impl Engine {
             .await
             .map_err(closed)?
             .map_err(closed)?;
+            let metrics = probes.clone();
+            sm.observe_snapshots(move |result| {
+                metrics.snapshot_running(result.is_none());
+                if let Some((duration, ok)) = result {
+                    metrics.snapshot("total", duration);
+                    if !ok {
+                        metrics.snapshot_error();
+                    }
+                }
+            });
             let logs = ha.snapshot_logs.unwrap_or(10000);
             let rc = openraft::Config {
                 cluster_name: ha.cluster_id.clone(),
@@ -502,7 +517,9 @@ impl Engine {
         }
         let mut engine = groups.get(&1).ok_or(Error::Closed)?.clone();
         let cluster = engine.cluster.clone().ok_or(Error::Closed)?;
+        let groups = Arc::new(groups);
         let service = network::Internal {
+            groups: groups.clone(),
             root: root_dir,
             replicas: Arc::new(replicas),
             cid: ha.cluster_id,
@@ -531,7 +548,6 @@ impl Engine {
             raft.initialize(members.clone()).await.map_err(closed)?;
         }
         if total > 1 {
-            let groups = Arc::new(groups);
             let membership = dir.clone();
             engine.probes = Probes::aggregate(
                 move || {

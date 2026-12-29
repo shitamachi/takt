@@ -1,42 +1,36 @@
 # Takt
 
-**High-density durable Rust scheduler and resource-governed distributed dispatch engine.**
+[简体中文](README.zh-CN.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
 
-Takt is a pure-Rust scheduling engine built for workloads that combine:
+Takt is a durable Rust scheduler for large sets of recurring monitors and transactional jobs. Run it inside a Tokio application, as one daemon, or as a replicated cluster. Workers advertise execution kinds and credits over a bidirectional stream. The scheduler commits a lease before dispatch and fences late completions after leadership changes.
 
-- **High-density stateful periodic monitors** (100k–10M+ targets with phase-aligned cadences, completion-driven loops, and declarative outcome-driven state machines — without generating tombstone runs on every tick),
-- **Transactional one-off and fan-out jobs** (atomic page expansion, idempotent request receipts, windowed hierarchical quotas, exclusive admission keys, and bounded checkpoints),
-- **Leader-local resource governance** (event-driven concurrency pools, token-bucket rate limiters, circuit breakers, and atomic multi-resource invocation grants),
-- **Single-shard high availability** with a segmented binary WAL, streaming Zstd snapshots and three OpenRaft voters on independent disks.
+## Try it
 
-## Engine surfaces
+```sh
+cargo run --locked -p takt --example embedded
+make release
+cargo build --release --locked -p takt-cli
+target/release/taktd
+```
 
-- **Embedded Rust API** (`crates/takt`): Run Takt directly inside any Tokio Rust service with zero network overhead.
-- **Standalone & Distributed Daemon** (`apps/taktd` + `apps/takt-cli`): Run standalone or with a static Raft voter set.
-- **Official Go SDK** (`sdks/go`): Topology-aware control client, governor client, and credit-based bidirectional gRPC stream worker.
-- **Observability** exposes readiness and OpenMetrics. The operator console and dashboards are planned for Phase 3.
+Open [the local console](http://127.0.0.1:7234) and run `target/release/takt-cli inspect` in another terminal. The UI build uses Node 24 and pnpm 12. The release binary includes the compiled assets. For a headless daemon use `cargo run --locked -p taktd`. The Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml).
 
-## Engineering RFC Suite
+## Choose a deployment
 
-All implementation phases strictly follow the engineering specifications in [`docs/rfc/`](docs/rfc/):
+| Mode | State and routing | Start here |
+| --- | --- | --- |
+| Embedded Rust | In-process channels, one local directory, explicit shutdown | [Rust guide](docs/embedded-rust.md) |
+| Standalone | Segmented binary WAL, CRC32C, group commit and streaming Zstd snapshots | [Quickstart](docs/quickstart.md) |
+| Three-voter HA | One OpenRaft data group, independent disks, active-lease recovery | [HA evidence](docs/phase2a.md) |
+| Multi-Raft | Metadata group 0, data groups 1 through N, distributed pool ownership | [Deployment](deploy/kubernetes/README.md) and [scaling](docs/phase2b.md) |
 
-| Document | Scope |
-| --- | --- |
-| [RFC-0001](docs/rfc/0001-takt-architecture.md) | Master architecture, 10 iron invariants, crate dependency DAG, ADRs (Tokio vs compio, WAL vs RocksDB, Multi-Raft, Governor) |
-| [RFC-0002](docs/rfc/0002-core-state-machine.md) | Core domain model (`Monitor`, `Job`, `PolicyTable`, `QuotaLedger`, `AdmissionBudget`), arena memory layout, `TxOverlay` + infallible `Delta` |
-| [RFC-0003](docs/rfc/0003-storage-wal-snapshot.md) | Pure-Rust segmented binary WAL, CRC32C framing, adaptive pipelined group commit, async Zstd snapshots, `openraft` storage adapter |
-| [RFC-0004](docs/rfc/0004-distributed-consensus-and-governor.md) | Multi-Raft topology (Shard 0 metadata + Data Shards `1..N`), fencing tokens, off-WAL distributed `ResourceGovernor`, K8s StatefulSet operations |
-| [RFC-0005](docs/rfc/0005-protocol-sdks-ui-observability.md) | Strongly-typed gRPC v1 wire protocol, bi-di Worker Stream, embedded Rust API, Go SDK, Web Console UI, Prometheus & Grafana |
-| [RFC-0006](docs/rfc/0006-dst-verification-and-migration.md) | Deterministic Simulation Testing (DST), strict Rust review rubric, phased milestones & quantitative acceptance gates |
+- Monitors support fixed intervals, completion-driven loops and outcome policies. Checkpoints, class transitions and retry state travel with each monitor.
+- Jobs support idempotency, exclusive admission, retained receipts, failure acknowledgement, quotas and atomic same-shard fan-out.
+- [Rust](crates/takt) and [Go](docs/go-sdk.md) clients follow routing changes. Resource grants combine concurrency, rate and circuit constraints under a common owner.
+- The console presents placement, replication, schedules, jobs, receipts, pools and workers. Operator writes require a configured control credential. Restrict access to the HTTP port. [Prometheus rules and Grafana dashboards](observability/README.md) use the same exporter.
 
-Authoritative wire contract: [`proto/takt/v1/takt.proto`](proto/takt/v1/takt.proto).
+## Measurements
 
-## Status
+On a local Apple silicon host, 333,673 policy-driven monitors used 117.98 MiB live RSS in the storage benchmark. Recovery with 10,000 tail frames took 0.204 s. The three-process, 16-data-shard console test measured 0.652 ms for a 200-row monitor page. These are measurements for specific fixtures. See [method and limits](docs/benchmarks.md) and the [Phase 3 review report](docs/phase3.md).
 
-**Phase 2a is ready for review.** The [HA report](docs/phase2a.md) covers static membership, direct Worker sessions, automatic failover and reproduction. See the [Phase 1 report](docs/phase1.md) for standalone and embedded operation and the [Phase 0 report](docs/phase0.md) for core and storage. Horizontal sharding and distributed pool ownership remain in Phase 2b.
-
-Run the embedded example with `cargo run --locked -p takt --example embedded`. Start a standalone loopback daemon with `cargo run --locked -p taktd` and inspect it from another terminal with `cargo run --locked -p takt-cli -- inspect`.
-
-## License
-
-Dual-licensed under either [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
+The [RFCs](docs/rfc) describe the invariants, [Protobuf](proto/takt/v1/takt.proto) defines the wire contract, and [AGENTS.md](AGENTS.md) lists the contribution gates. Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

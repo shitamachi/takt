@@ -169,6 +169,7 @@ impl RaftNetworkV2<Types> for Peer {
 }
 #[derive(Clone)]
 pub struct Internal {
+    pub(super) groups: Arc<Fleet>,
     pub root: PathBuf,
     pub(super) replicas: Arc<BTreeMap<u32, Replica>>,
     pub(super) dir: Arc<Directory>,
@@ -184,6 +185,13 @@ fn failed<T>(_: T) -> Status {
 }
 #[tonic::async_trait]
 impl RaftInternalService for Internal {
+    async fn observe(&self, r: Request<Frame>) -> Reply {
+        let query = decode(&self.cid, 0, r.get_ref())?;
+        let data = crate::admin::observe(self.groups.values(), &self.governor, query)
+            .await
+            .map_err(failed)?;
+        Ok(Response::new(encode(&self.cid, 0, &data)?))
+    }
     async fn health(&self, r: Request<Frame>) -> Reply {
         let _: () = decode(&self.cid, 0, r.get_ref())?;
         Ok(Response::new(encode(&self.cid, 0, &self.dir.id)?))
@@ -307,5 +315,31 @@ impl RaftInternalService for Internal {
             .map_err(failed)?;
         group.installs.fetch_add(1, Ordering::Release);
         Ok(Response::new(encode(&self.cid, shard, &resp)?))
+    }
+}
+
+impl Cluster {
+    pub(crate) fn node_id(&self) -> u64 {
+        self.id
+    }
+    pub(crate) async fn observations(
+        &self,
+        node: &NodeInfo,
+        q: crate::admin::QueryKind,
+    ) -> Result<crate::admin::Observation, Status> {
+        let t = self.topology();
+        let frame = self
+            .dir
+            .peer(node)?
+            .observe(encode(&t.cluster_id, 0, &q)?)
+            .await?
+            .into_inner();
+        decode(&t.cluster_id, 0, &frame)
+    }
+    pub(crate) async fn drain_member(&self, groups: &Fleet, id: u64) -> Result<(), Status> {
+        self.dir
+            .change(groups, directory::Admin::Drain(id))
+            .await
+            .map(|_| ())
     }
 }

@@ -1,0 +1,191 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: takt-peer
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: takt}
+  ports:
+    - {name: raft, port: 7420, targetPort: raft}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: takt-client
+spec:
+  selector: {app: takt}
+  ports:
+    - {name: grpc, port: 7233, targetPort: grpc}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: takt-admin
+  labels: {app: takt, component: admin}
+spec:
+  selector: {app: takt}
+  sessionAffinity: ClientIP
+  ports:
+    - {name: admin, port: 7234, targetPort: admin}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: takt
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: takt}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: takt
+data:
+  template.toml: |
+    data_dir = "/data/replica"
+    grpc_addr = "0.0.0.0:7233"
+    http_addr = "0.0.0.0:7234"
+    tls_cert = "/identity/public/tls.crt"
+    tls_key = "/identity/public/tls.key"
+    tls_ca = "/identity/public/ca.crt"
+    [cluster]
+    cluster_id = "takt"
+    total_shards = 16
+    node_id = NODE_ID
+    bootstrap_node = 1
+    listen = "0.0.0.0:7420"
+    tls_cert = "/identity/peer/tls.crt"
+    tls_key = "/identity/peer/tls.key"
+    tls_ca = "/identity/peer/ca.crt"
+    members = [
+      { id = 1, client_addr = "takt-0.takt-peer:7233", raft_addr = "takt-0.takt-peer:7420" },
+      { id = 2, client_addr = "takt-1.takt-peer:7233", raft_addr = "takt-1.takt-peer:7420" },
+      { id = 3, client_addr = "takt-2.takt-peer:7233", raft_addr = "takt-2.takt-peer:7420" }
+    ]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: takt
+spec:
+  serviceName: takt-peer
+  replicas: 3
+  podManagementPolicy: Parallel
+  minReadySeconds: 15
+  selector:
+    matchLabels: {app: takt}
+  template:
+    metadata:
+      labels: {app: takt}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {app: takt}
+      initContainers:
+        - name: configure
+          image: busybox:1.37
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              ordinal="${HOSTNAME##*-}"
+              sed "s/NODE_ID/$((ordinal+1))/" /config/template.toml > /run/takt/node.toml
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: template, mountPath: /config, readOnly: true}
+            - {name: runtime, mountPath: /run/takt}
+      containers:
+        - name: taktd
+          image: takt:0.1.0
+          args: ["--config", "/run/takt/node.toml", "--allow-insecure-bind"]
+          env:
+            - name: TAKT_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef: {name: takt-access, key: control}
+            - name: TAKT_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: takt-access, key: worker}
+          ports:
+            - {name: grpc, containerPort: 7233}
+            - {name: admin, containerPort: 7234}
+            - {name: raft, containerPort: 7420}
+          startupProbe:
+            httpGet: {port: admin, path: /healthz}
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {port: admin, path: /readyz}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {port: admin, path: /healthz}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {memory: 4Gi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: runtime, mountPath: /run/takt, readOnly: true}
+            - {name: public, mountPath: /identity/public, readOnly: true}
+            - {name: peer, mountPath: /identity/peer, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: template
+          configMap: {name: takt}
+        - name: runtime
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: public
+          secret: {secretName: takt-public, defaultMode: 288}
+        - name: peer
+          secret: {secretName: takt-peer, defaultMode: 288}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: {storage: 64Gi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: takt-ingress
+spec:
+  podSelector:
+    matchLabels: {app: takt}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: takt}
+      ports: [{protocol: TCP, port: 7420}, {protocol: TCP, port: 7233}]
+    - from:
+        - podSelector:
+            matchLabels: {takt-client: "true"}
+      ports: [{protocol: TCP, port: 7233}]
+    - from:
+        - namespaceSelector:
+            matchLabels: {takt-monitoring: "true"}
+          podSelector:
+            matchLabels: {takt-scraper: "true"}
+      ports: [{protocol: TCP, port: 7234}]

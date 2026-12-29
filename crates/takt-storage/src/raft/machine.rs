@@ -196,7 +196,9 @@ impl Files {
     }
 }
 
+type Observer = Arc<dyn Fn(Option<(std::time::Duration, bool)>) + Send + Sync>;
 pub struct TaktStateMachine {
+    observer: Option<Observer>,
     link: Link,
     files: Files,
     applied: Meta,
@@ -204,6 +206,12 @@ pub struct TaktStateMachine {
     sequence: u64,
 }
 impl TaktStateMachine {
+    pub fn observe_snapshots(
+        &mut self,
+        f: impl Fn(Option<(std::time::Duration, bool)>) + Send + Sync + 'static,
+    ) {
+        self.observer = Some(Arc::new(f));
+    }
     pub fn open(root: &Path, budget: BudgetConfig, link: Link) -> io::Result<(Self, ShardState)> {
         Self::open_shard(root, ShardId(1), budget, link)
     }
@@ -246,6 +254,7 @@ impl TaktStateMachine {
                 files,
                 applied,
                 active: Default::default(),
+                observer: None,
                 sequence: 0,
             },
             state,
@@ -298,12 +307,26 @@ struct Build {
     start: oneshot::Receiver<io::Result<(CutHeader, Meta)>>,
 }
 pub struct Builder {
+    observer: Option<Observer>,
     files: Files,
     build: Option<Build>,
 }
 impl RaftSnapshotBuilder<Types> for Builder {
     type SnapshotData = Image;
     async fn build_snapshot(&mut self) -> io::Result<Snap> {
+        let started = std::time::Instant::now();
+        if let Some(f) = &self.observer {
+            f(None);
+        }
+        let result = self.produce().await;
+        if let Some(f) = &self.observer {
+            f(Some((started.elapsed(), result.is_ok())));
+        }
+        result
+    }
+}
+impl Builder {
+    async fn produce(&mut self) -> io::Result<Snap> {
         let Build { guard, start } = self.build.take().ok_or_else(bad)?;
         let (h, meta) = start.await.map_err(|_| bad())??;
         let files = self.files.clone();
@@ -386,6 +409,7 @@ impl RaftStateMachine<Types> for TaktStateMachine {
             Ok((h, meta))
         });
         Builder {
+            observer: self.observer.clone(),
             files: self.files.clone(),
             build: start.ok().map(|start| Build {
                 start,

@@ -842,3 +842,27 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+impl WorkerSessionHub {
+    pub(crate) fn roster(&self, shard: u32) -> Vec<crate::admin::Worker> {
+        let now = Instant::now();
+        self.sessions
+            .values()
+            .filter(|s| s.until > now)
+            .map(|s| {
+                let mut kinds: Vec<_> = s.kinds.iter().cloned().collect();
+                kinds.sort();
+                crate::admin::Worker {
+                    shard,
+                    id: s.worker.clone(),
+                    kinds,
+                    active: s.active.len(),
+                    max_credits: s.max,
+                    draining: s.draining,
+                    heartbeat_ms: (3 * HEARTBEAT)
+                        .saturating_sub(s.until.saturating_duration_since(now).as_millis() as u64),
+                }
+            })
+            .collect()
+    }
+}

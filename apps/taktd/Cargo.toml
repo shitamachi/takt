@@ -8,7 +8,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+ui = ["dep:rust-embed"]
+
 [dependencies]
+rust-embed = {version="8",optional=true,features=["debug-embed"]}
 takt-cluster.workspace = true
 takt-governor.workspace = true
 takt-storage.workspace = true

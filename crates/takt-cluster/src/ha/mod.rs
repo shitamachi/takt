@@ -489,23 +489,20 @@ impl Engine {
             let (link, mut rx) = mpsc::unbounded_channel();
             let root = root_dir.clone();
             let storage = cfg.storage.clone();
-            let identity = if total == 1 {
-                let old = ha
-                    .members
-                    .iter()
-                    .map(|m| (m.id, &m.client_addr, &m.raft_addr))
-                    .collect::<Vec<_>>();
-                postcard::to_stdvec(&(&ha.cluster_id, id, old, ha.bootstrap_node, &storage.budget))
-            } else {
-                postcard::to_stdvec(&(
-                    "multi-v1",
-                    &ha.cluster_id,
-                    id,
-                    total,
-                    shard,
-                    &storage.budget,
-                ))
-            }
+            let member_refs = ha
+                .members
+                .iter()
+                .map(|m| (m.id, m.client_addr.as_str(), m.raft_addr.as_str()))
+                .collect::<Vec<_>>();
+            let identity = takt_storage::raft::ha_identity(
+                &ha.cluster_id,
+                id,
+                total,
+                shard,
+                ha.bootstrap_node,
+                &member_refs,
+                &storage.budget,
+            )
             .map_err(invalid)?;
             let probes = if total == 1 {
                 Probes::new(&governor, true)

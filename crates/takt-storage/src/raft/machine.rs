@@ -498,3 +498,73 @@ impl RaftStateMachine<Types> for TaktStateMachine {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn seed_raft_snapshot(
+    root: &Path,
+    shard: ShardId,
+    state: &mut ShardState,
+    meta: Meta,
+) -> io::Result<()> {
+    let dir = snapshot_dir(root, shard)?;
+    if !dir.is_dir() {
+        LocalDisk.create_dir(&dir)?;
+    }
+    let files = Files {
+        shard,
+        dir,
+        publication: Default::default(),
+        _volume: None,
+    };
+    if files.current()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "snapshot already exists",
+        ));
+    }
+    let mut header = state.begin_cut().map_err(|_| bad())?;
+    header.now = state.committed_now();
+    let tmp = pending(&files.dir)?;
+    let suffix = tmp
+        .path()
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(bad)?;
+    let snapshot_id = format!("{}-{suffix}", position(&meta)?);
+    let membership = binding(&meta, &snapshot_id)?;
+    let compressed = snapshot::compress(
+        tmp.reopen()?,
+        &header,
+        || Ok(state.capture(128).map_or(Part::End, Part::Chunk)),
+        &membership,
+    )
+    .map_err(disk);
+    state.abort_cut();
+    let (sink, plain) = compressed?;
+    let checks = (sink.len, sink.hash.finalize().into(), plain);
+    files.publish(
+        tmp,
+        meta,
+        ImageMeta {
+            checks,
+            snapshot_id,
+        },
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_raft_snapshot(root: &Path, shard: ShardId) -> io::Result<Option<ShardState>> {
+    let dir = snapshot_dir(root, shard)?;
+    if !dir.join("manifest.bin").is_file() {
+        return Ok(None);
+    }
+    let files = Files {
+        shard,
+        dir,
+        publication: Default::default(),
+        _volume: None,
+    };
+    let Some(snap) = files.current()? else {
+        return Ok(None);
+    };
+    verify(shard, &snap.meta, &snap.snapshot).map(Some)
+}

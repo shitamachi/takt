@@ -43,7 +43,7 @@ impl Scratch<'_, '_> {
         {
             return Err(CoreError::RevisionConflict);
         }
-        if old.is_some_and(|monitor| monitor.in_flight.is_some())
+        if old.is_some_and(|monitor| monitor.blocks_idle_update(&spec))
             && mode == UpdateMode::ApplyWhenIdle
         {
             return Err(CoreError::NotReady);
@@ -184,27 +184,44 @@ impl Scratch<'_, '_> {
                 self.tx
                     .policy(policy)?
                     .advance(&mut monitor, now, outcome_tag, variant)?;
+                monitor.checkpoint = None;
+                monitor.next_window = monitor.next_window.saturating_add(1);
             }
-            Outcome::Completed | Outcome::Skipped => match monitor.cadence {
-                Cadence::FixedInterval {
-                    overlap: OverlapPolicy::Parallel,
-                    ..
-                } => (),
-                Cadence::FixedInterval { .. } => monitor.fixed_next(now),
-                Cadence::CompletionDriven {
-                    min_spacing_ms,
-                    carry_progress,
-                } => {
-                    monitor.next_due = Some(now.after(min_spacing_ms.get())?);
-                    if !carry_progress && matches!(outcome, Outcome::Completed) {
+            Outcome::Completed | Outcome::Skipped => {
+                let skipped = matches!(outcome, Outcome::Skipped);
+                match monitor.cadence {
+                    Cadence::FixedInterval {
+                        overlap: OverlapPolicy::Parallel,
+                        ..
+                    } => (),
+                    Cadence::FixedInterval { .. } => {
+                        valid(!skipped || !monitor.has_protected_checkpoint())?;
                         monitor.checkpoint = None;
+                        monitor.current_class = monitor.initial_class;
+                        monitor.fixed_next(now);
+                    }
+                    Cadence::CompletionDriven {
+                        min_spacing_ms,
+                        carry_progress,
+                    } => {
+                        if !carry_progress {
+                            valid(!skipped || !monitor.has_protected_checkpoint())?;
+                        }
+                        monitor.next_due = Some(now.after(min_spacing_ms.get())?);
+                        if !carry_progress {
+                            monitor.checkpoint = None;
+                        }
+                        monitor.next_window = monitor.next_window.saturating_add(1);
+                    }
+                    Cadence::PolicyDriven { policy, .. } => {
+                        valid(!skipped || !monitor.has_protected_checkpoint())?;
+                        monitor.next_due =
+                            Some(now.after(self.tx.policy(policy)?.default_cadence_ms.get())?);
+                        monitor.checkpoint = None;
+                        monitor.next_window = monitor.next_window.saturating_add(1);
                     }
                 }
-                Cadence::PolicyDriven { policy, .. } => {
-                    monitor.next_due =
-                        Some(now.after(self.tx.policy(policy)?.default_cadence_ms.get())?)
-                }
-            },
+            }
             Outcome::Deferred(t) => {
                 monitor.failures = previous;
                 if !parallel_window {
@@ -269,6 +286,7 @@ impl Scratch<'_, '_> {
                     monitor.checkpoint = None;
                 }
                 monitor.next_due = Some(next_due.max(now.after(min_spacing_ms.get())?));
+                monitor.next_window = monitor.next_window.saturating_add(1);
             }
             Outcome::EmitBatch {
                 next_due,
@@ -287,6 +305,7 @@ impl Scratch<'_, '_> {
                     checkpoint,
                 )?));
                 monitor.next_due = Some(next_due);
+                monitor.next_window = monitor.next_window.saturating_add(1);
                 emit = Some((children, ack_failures));
             }
         }

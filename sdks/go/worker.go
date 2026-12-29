@@ -242,6 +242,15 @@ func callHandler(ctx context.Context, handler Handler, inv Invocation) (out Outc
 }
 
 func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatch) *v1.WorkerFrame {
+	var token FencingToken
+	if ft := d.GetFencingToken(); ft != nil {
+		token = FencingToken{
+			ShardID:  ft.ShardId,
+			Term:     ft.Term,
+			LogIndex: ft.LogIndex,
+			Attempt:  ft.Attempt,
+		}
+	}
 	inv := Invocation{
 		ID:             d.EntityId,
 		Kind:           d.Kind,
@@ -251,6 +260,7 @@ func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatc
 		Revision:       d.MonitorRevision,
 		LeaseID:        d.LeaseId,
 		DeadlineMS:     d.DeadlineMs,
+		Token:          token,
 		PayloadVersion: d.PayloadVersion,
 		Payload:        d.Payload,
 		Checkpoint:     d.Checkpoint,

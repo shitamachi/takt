@@ -146,7 +146,25 @@ fn result(n: &Node, entity: Entity, child: u128, rng: &mut StdRng) -> Outcome {
             until: None,
             reason: "retry".into(),
         },
-        3 => Outcome::Skipped,
+        3 => match entity {
+            Entity::Monitor(id) => {
+                let m = n.s.monitor(id).unwrap();
+                if m.has_protected_checkpoint()
+                    && !matches!(
+                        m.cadence,
+                        Cadence::CompletionDriven {
+                            carry_progress: true,
+                            ..
+                        }
+                    )
+                {
+                    Outcome::Deferred(due)
+                } else {
+                    Outcome::Skipped
+                }
+            }
+            Entity::Job(_) => Outcome::Skipped,
+        },
         4 if matches!(entity, Entity::Job(_)) => Outcome::PermanentFailure {
             reason: "failed".into(),
         },
@@ -260,12 +278,13 @@ fn update(
     }] += 1;
     let mut spec = spec(id, m.cadence, n.clock.now());
     spec.work.payload_version = rng.random_range(1..10);
+    let blocked = m.blocks_idle_update(&spec);
     let cmd = Command::UpsertMonitor {
         spec,
         expected: m.revision,
         mode,
     };
-    if m.leases() > 0 && mode == UpdateMode::ApplyWhenIdle {
+    if blocked && mode == UpdateMode::ApplyWhenIdle {
         n.rejected(cmd, CoreError::NotReady);
     } else {
         n.stage([cmd]);
@@ -315,10 +334,15 @@ fn heal(n: &mut Node, workers: Vec<SimWorker>) {
                 assert!(m.failures >= n.s.execution(m.exec_spec).unwrap().max_failures);
                 let mut reset = spec(id, m.cadence, n.clock.now());
                 reset.reset_first_window = Some(m.next_window);
+                let mode = if m.blocks_idle_update(&reset) {
+                    UpdateMode::ImmediateCancelInFlight
+                } else {
+                    UpdateMode::ApplyWhenIdle
+                };
                 n.stage([Command::UpsertMonitor {
                     spec: reset,
                     expected: m.revision,
-                    mode: UpdateMode::ApplyWhenIdle,
+                    mode,
                 }]);
             }
         }

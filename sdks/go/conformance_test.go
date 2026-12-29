@@ -59,10 +59,14 @@ func launch(t *testing.T) (*Client, string, string) {
 }
 func launchWith(t *testing.T, settings string) (*Client, string, string) {
 	t.Helper()
+	return launchConfig(t, settings, "")
+}
+func launchConfig(t *testing.T, topLevel, tables string) (*Client, string, string) {
+	t.Helper()
 	binary := daemon(t)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.toml")
-	must(t, os.WriteFile(cfg, []byte(settings+`grpc_addr="127.0.0.1:0"
+	must(t, os.WriteFile(cfg, []byte(topLevel+`grpc_addr="127.0.0.1:0"
 http_addr="127.0.0.1:0"
 [pools.a]
 concurrency=2
@@ -70,7 +74,7 @@ acquire_on_charge=true
 [pools.b]
 concurrency=1
 acquire_on_charge=true
-`), 0600))
+`+tables), 0600))
 	ctx, stop := context.WithTimeout(context.Background(), 60*time.Second)
 	cmd := exec.CommandContext(ctx, binary, "--config", cfg)
 	cmd.Dir = dir
@@ -484,5 +488,115 @@ func TestHandlerFailuresStayOnOneAttempt(t *testing.T) {
 	waitJob(t, ctl, 83, v1.JobPhase_JOB_PHASE_SUCCEEDED)
 	if oversize.Load() != 1 || panics.Load() != 1 || healthy.Load() != 1 {
 		t.Fatalf("handler calls oversized=%d panic=%d healthy=%d", oversize.Load(), panics.Load(), healthy.Load())
+	}
+}
+
+func TestMonitorRoundLifecycleIdleProtectionAndZeroCostCheck(t *testing.T) {
+	c, _, _ := launchConfig(t, "", "[pools.held]\nconcurrency=2\nacquire_on_charge=false\n")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	_, err := c.Put(ctx, Policy{&v1.SchedulePolicy{
+		Name:             "round-policy",
+		DefaultCadenceMs: 50,
+		Rules: []*v1.OutcomeRule{{
+			OutcomeTag:      1,
+			NextSchedule:    &v1.OutcomeRule_FixedDelay{FixedDelay: &v1.FixedDelayAction{DelayMs: 25}},
+			CounterOp:       &v1.CounterOp{Kind: v1.CounterOpKind_COUNTER_OP_KIND_RESET_ALL},
+			ClassTransition: &v1.ClassTransition{Kind: v1.ClassTransitionKind_CLASS_TRANSITION_KIND_TO_HEALTHY},
+		}},
+	}})
+	must(t, err)
+
+	spec := &v1.MonitorSpec{
+		Id:      id(90),
+		Enabled: true,
+		Work:    &v1.WorkPayload{Kind: "two-step", PayloadVersion: 1},
+		Execution: &v1.ExecutionSpec{
+			TimeoutMs:   5000,
+			MaxFailures: 2,
+			Backoff:     &v1.ExecutionSpec_Fixed{Fixed: &v1.FixedBackoff{}},
+			Resources:   []*v1.ResourceDemand{{Resource: "held", Units: 1, ReleaseEarly: true}},
+		},
+		InitialClass:     "initial",
+		CursorMode:       v1.CursorUpdateMode_CURSOR_UPDATE_MODE_RESET,
+		ResetFirstWindow: 7,
+		Cadence: &v1.MonitorSpec_PolicyDriven{PolicyDriven: &v1.PolicyDrivenCadence{
+			PolicyName:   "round-policy",
+			HealthyClass: "healthy",
+			InitialDueMs: 1,
+		}},
+	}
+	_, err = c.Upsert(ctx, Monitor{spec}, 0, UpdateApplyWhenIdle)
+	must(t, err)
+
+	type step struct {
+		window uint64
+		hasCP  bool
+		token  FencingToken
+	}
+	steps := make(chan step, 4)
+	resume := make(chan struct{})
+	var stepCount atomic.Int32
+	start(t, Worker{Client: c, ID: "lifecycle", Credits: 1, Handlers: map[string]Handler{
+		"two-step": func(ctx context.Context, inv Invocation) (Outcome, error) {
+			grants, err := inv.Governor.TryAcquire(ctx, []Demand{Declared("held", 0)})
+			if err != nil {
+				return Failed("reservation check failed"), err
+			}
+			if len(grants) != 0 {
+				return Failed("unexpected grant for zero-token check"), errors.New("unexpected grant")
+			}
+			if err := inv.Governor.Release(ctx, "held"); err != nil {
+				return Failed("early release blocked"), err
+			}
+			if _, err := inv.Governor.TryAcquire(ctx, []Demand{Declared("held", 0)}); err == nil {
+				return Failed("released reservation still accepted"), errors.New("expected error")
+			}
+
+			n := stepCount.Add(1)
+			steps <- step{window: inv.Window, hasCP: len(inv.Checkpoint) > 0, token: inv.Token}
+			switch n {
+			case 1:
+				return Yield(uint64(time.Now().Add(40*time.Millisecond).UnixMilli()), []byte("sample-1"), false), nil
+			case 2:
+				<-resume
+				return PolicyResult(1, 0), nil
+			case 3:
+				return Yield(uint64(time.Now().Add(10*time.Millisecond).UnixMilli()), []byte("sample-2"), false), nil
+			default:
+				return PolicyResult(1, 0), nil
+			}
+		},
+	}})
+
+	s1 := <-steps
+	if s1.window != 7 || s1.hasCP || s1.token.ShardID != 1 || s1.token.Term == 0 || s1.token.LogIndex == 0 || s1.token.Attempt != 1 {
+		t.Fatalf("unexpected step 1: %+v", s1)
+	}
+	// Wait until step 1's protected Yield commits and the monitor is no longer in-flight.
+	eventually(t, func() bool {
+		v, e := c.GetMonitor(ctx, &v1.GetMonitorRequest{Id: spec.Id})
+		return e == nil && !v.Summary.InFlight && v.Summary.NextDueMs != nil
+	})
+	// ApplyWhenIdle must refuse a reset while the protected checkpoint is still pending delivery.
+	reset := proto.Clone(spec).(*v1.MonitorSpec)
+	reset.ResetFirstWindow = 99
+	if _, err := c.Upsert(ctx, Monitor{reset}, 1, UpdateApplyWhenIdle); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for idle reset over protected checkpoint, got %v", err)
+	}
+	close(resume)
+
+	s2 := <-steps
+	if s2.window != 7 || !s2.hasCP || s2.token.Attempt != 2 {
+		t.Fatalf("unexpected step 2: %+v", s2)
+	}
+	s3 := <-steps
+	if s3.window != 8 || s3.hasCP || s3.token.Attempt != 3 {
+		t.Fatalf("unexpected step 3 (checkpoint not cleared or window not advanced): %+v", s3)
+	}
+	s4 := <-steps
+	if s4.window != 8 || !s4.hasCP || s4.token.Attempt != 4 {
+		t.Fatalf("unexpected step 4: %+v", s4)
 	}
 }

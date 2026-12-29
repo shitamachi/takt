@@ -25,6 +25,7 @@ type Demand struct {
 func Scoped(name string, tokens uint32) Demand { return Demand{name, tokens, 1, true} }
 
 // Declared charges rate tokens against a concurrency slot already reserved at dispatch time.
+// Passing tokens == 0 verifies that the live lease holds the reservation without charging rate tokens or issuing a ticket.
 func Declared(name string, tokens uint32) Demand { return Demand{name, tokens, 0, false} }
 
 // Grant represents an acquired resource call ticket that must be reported via ReportAll.

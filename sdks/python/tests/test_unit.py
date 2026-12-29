@@ -227,9 +227,11 @@ def test_demand_uses_typed_factories_and_validated_constructor() -> None:
     assert takt.Demand.scoped("q").is_scoped is True
     assert takt.Demand.scoped_call("q") == takt.Demand("q", 1, 1, True)
     assert takt.Demand.declared("q") == takt.Demand("q", 1, 0, False)
+    assert takt.Demand.declared("q", 0) == takt.Demand("q", 0, 0, False)
     for args in (
         ("", 1, 0, False),
         ("q", 0, 1, True),
+        ("q", -1, 0, False),
         ("q", 1, 1, False),
         ("q", 1, 0, True),
         ("q", 1, -1, False),

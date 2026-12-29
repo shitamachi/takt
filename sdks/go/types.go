@@ -32,11 +32,20 @@ type Policy struct{ *v1.SchedulePolicy }
 // QuotaGuard aliases the protobuf quota charge specification.
 type QuotaGuard = v1.QuotaGuard
 
+// FencingToken identifies one monotonic fenced execution attempt on a shard.
+type FencingToken struct {
+	ShardID  uint32
+	Term     uint64
+	LogIndex uint64
+	Attempt  uint64
+}
+
 // Invocation holds the metadata, payload, checkpoint, and lease-scoped GovernorClient for one attempt.
 type Invocation struct {
 	ID, Kind, Namespace                   string
 	EntityKind                            v1.EntityKind
 	LeaseID, Window, Revision, DeadlineMS uint64
+	Token                                 FencingToken
 	PayloadVersion                        uint32
 	Payload, Checkpoint                   []byte
 	Governor                              *GovernorClient

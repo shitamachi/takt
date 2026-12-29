@@ -50,8 +50,10 @@ class Demand:
     def __post_init__(self) -> None:
         if not 1 <= len(self.pool.encode()) <= 64:
             raise InvalidConfigError("pool must be 1..=64 bytes")
-        if type(self.tokens) is not int or not 0 < self.tokens < 2**32:
-            raise InvalidConfigError("tokens must be a positive uint32")
+        if type(self.tokens) is not int or not 0 <= self.tokens < 2**32:
+            raise InvalidConfigError("tokens must be a uint32")
+        if self.is_scoped and self.tokens == 0:
+            raise InvalidConfigError("scoped demands require positive tokens")
         if type(self.units) is not int or not 0 <= self.units < 2**32:
             raise InvalidConfigError("units must be a uint32")
         if self.is_scoped is not (self.units > 0):
@@ -64,7 +66,11 @@ class Demand:
 
     @classmethod
     def declared(cls, pool: str, tokens: int = 1) -> Demand:
-        """Charge rate tokens against a concurrency slot reserved at dispatch time."""
+        """Charge rate tokens against a concurrency slot reserved at dispatch time.
+
+        Passing ``tokens=0`` verifies that the live lease holds the reservation
+        without consuming rate tokens or issuing a call ticket.
+        """
         return cls(pool=pool, tokens=tokens, units=0, is_scoped=False)
 
     scoped_call = scoped
@@ -210,6 +216,16 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class FencingToken:
+    """Monotonic execution coordinates for a single fenced attempt."""
+
+    shard_id: int = 0
+    term: int = 0
+    log_index: int = 0
+    attempt: int = 0
+
+
+@dataclass(frozen=True)
 class Invocation:
     """Attempt-local dispatch metadata, payload, checkpoint, and governor client."""
 
@@ -225,6 +241,7 @@ class Invocation:
     payload: bytes
     checkpoint: bytes
     governor: GovernorClient
+    fencing_token: FencingToken = FencingToken()
 
     def __repr__(self) -> str:
         return "takt.Invocation([redacted])"

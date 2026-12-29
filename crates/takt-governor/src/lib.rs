@@ -98,6 +98,9 @@ impl AcquireDemand {
         }
     }
 
+    /// Charge rate tokens against a concurrency slot reserved at dispatch time.
+    /// Passing `tokens == 0` verifies that the live lease still holds the
+    /// declared reservation without consuming tokens or issuing a call ticket.
     pub fn declared(pool: impl Into<String>, tokens: u32) -> Self {
         Self {
             pool: pool.into(),
@@ -233,7 +236,10 @@ impl Pool {
     }
 
     fn blocks(&self, now: Instant, d: &Debit) -> Option<(Cause, Option<Instant>)> {
-        if d.call
+        if d.kind == DebitKind::Verify {
+            return None;
+        }
+        if d.kind == DebitKind::Call
             && let Some(at) = self.open
         {
             if self.probing {
@@ -377,13 +383,19 @@ impl Inner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebitKind {
+    Reserve { early: bool },
+    Call,
+    Verify,
+}
+
 #[derive(Clone, Copy)]
 struct Debit {
     pool: Id,
     tokens: u32,
     units: u32,
-    call: bool,
-    early: bool,
+    kind: DebitKind,
 }
 
 enum Acquisition {
@@ -458,16 +470,10 @@ impl State {
             .ok_or(Error::Fenced)
     }
 
-    fn debit(
-        &self,
-        name: &str,
-        tokens: u32,
-        units: u32,
-        call: bool,
-        early: bool,
-    ) -> Result<Debit, Error> {
+    fn debit(&self, name: &str, tokens: u32, units: u32, kind: DebitKind) -> Result<Debit, Error> {
         let pool = *self.names.get(name).ok_or(Error::Invalid)?;
         let p = &self.pools.get(pool).ok_or(Error::Invalid)?.policy;
+        let call = kind == DebitKind::Call;
         if units > p.concurrency
             || (p.per_second > 0 && tokens > p.burst)
             || (units > 0 && p.acquire_on_charge != call)
@@ -478,8 +484,7 @@ impl State {
             pool,
             tokens,
             units,
-            call,
-            early,
+            kind,
         })
     }
 
@@ -493,7 +498,14 @@ impl State {
                 if r.units == 0 {
                     return Err(Error::Invalid);
                 }
-                self.debit(&r.resource, r.tokens, r.units, false, r.release_early)
+                self.debit(
+                    &r.resource,
+                    r.tokens,
+                    r.units,
+                    DebitKind::Reserve {
+                        early: r.release_early,
+                    },
+                )
             })
             .collect()
     }
@@ -570,10 +582,15 @@ impl State {
         let lease = self.get(key, now)?;
         let mut debits = Vec::with_capacity(demands.len());
         for demand in demands {
-            if demand.tokens == 0 || demand.scoped != (demand.units > 0) {
+            if (demand.scoped && demand.tokens == 0) || demand.scoped != (demand.units > 0) {
                 return Err(Error::Invalid);
             }
-            let debit = self.debit(&demand.pool, demand.tokens, demand.units, true, false)?;
+            let kind = if !demand.scoped && demand.tokens == 0 {
+                DebitKind::Verify
+            } else {
+                DebitKind::Call
+            };
+            let debit = self.debit(&demand.pool, demand.tokens, demand.units, kind)?;
             if !demand.scoped && !lease.held.contains_key(&debit.pool) {
                 return Err(Error::Invalid);
             }
@@ -587,15 +604,29 @@ impl State {
 
     fn charge(&mut self, id: LeaseKey, ds: Vec<Debit>, now: Instant) -> Result<Vec<Grant>, Error> {
         let l = self.leases.get_mut(&id).ok_or(Error::Fenced)?;
-        l.next.checked_add(ds.len() as u64).ok_or(Error::Invalid)?;
+        let calls = ds.iter().filter(|d| d.kind == DebitKind::Call).count() as u64;
+        l.next.checked_add(calls).ok_or(Error::Invalid)?;
         let mut grants = Vec::new();
         for d in ds {
+            let early = match d.kind {
+                DebitKind::Verify => continue,
+                DebitKind::Call => None,
+                DebitKind::Reserve { early } => Some(early),
+            };
             let p = self.pools.get_mut(d.pool).ok_or(Error::Invalid)?;
             p.milli = p.available(now).saturating_sub(u64::from(d.tokens) * 1000);
             p.refill +=
                 Duration::from_millis(now.saturating_duration_since(p.refill).as_millis() as u64);
             p.used += d.units;
-            if d.call {
+            if let Some(early) = early {
+                l.held.insert(
+                    d.pool,
+                    Reservation {
+                        units: d.units,
+                        early,
+                    },
+                );
+            } else {
                 let probe = p.open.is_some();
                 p.probing = probe;
                 l.next += 1;
@@ -611,14 +642,6 @@ impl State {
                     pool: p.name.clone(),
                     ticket: l.next,
                 });
-            } else {
-                l.held.insert(
-                    d.pool,
-                    Reservation {
-                        units: d.units,
-                        early: d.early,
-                    },
-                );
             }
             p.wake();
         }

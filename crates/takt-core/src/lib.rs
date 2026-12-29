@@ -8,6 +8,7 @@ mod guards;
 mod indexes;
 mod model;
 mod overflow;
+mod seed;
 mod state;
 mod tx;
 
@@ -29,6 +30,7 @@ pub use model::{
     TerminalOutcome, Timestamp, UpdateMode, Uuid, Work,
 };
 use model::{PARKED, symbol, valid};
+pub use seed::SeedBuilder;
 use state::{Advance, Change};
 pub use state::{
     CommittedBatch, CommittedDelta, Conditions, Definition, METRIC_KINDS, MetricsReader,

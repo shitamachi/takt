@@ -155,6 +155,82 @@ async fn deadline_wakes_capacity_and_declared_release_is_guarded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn declared_zero_token_verifies_reservation_without_charging_or_blocking_release() {
+    let mut base = ResourcePoolPolicy::rate_limited(1, 1, 1);
+    base.circuit = Some(CircuitPolicy::new(1, 50, 100));
+    let g = Governor::new([("base".into(), base), ("p".into(), pool())].into()).unwrap();
+    let initial = takt_core::ResourceDemand {
+        resource: "base".into(),
+        units: 1,
+        tokens: 1,
+        release_early: true,
+    };
+    let end = Instant::now() + Duration::from_millis(200);
+    g.reserve(key(1), end, &[initial]).unwrap();
+    add(&g, 2);
+
+    // Rate bucket is empty (1/1 spent at dispatch), yet 0-token declared check succeeds with no ticket.
+    let grants = g
+        .acquire_batch(key(1), &[AcquireDemand::declared("base", 0)], false)
+        .await
+        .unwrap();
+    assert!(grants.is_empty());
+
+    // Scoped 0-token demand and unreserved declared demand remain invalid.
+    assert_eq!(
+        g.acquire_batch(key(1), &[AcquireDemand::scoped("p", 0)], false)
+            .await
+            .unwrap_err(),
+        Error::Invalid
+    );
+    assert_eq!(
+        g.acquire_batch(key(2), &[AcquireDemand::declared("base", 0)], false)
+            .await
+            .unwrap_err(),
+        Error::Invalid
+    );
+    assert_eq!(
+        g.acquire_batch(key(1), &[AcquireDemand::declared("p", 0)], false)
+            .await
+            .unwrap_err(),
+        Error::Invalid
+    );
+
+    // Mixed batch verifies declared reservation and only issues a ticket for the positive call.
+    let mixed = g
+        .acquire_batch(
+            key(1),
+            &[AcquireDemand::declared("base", 0), call("p")],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].pool, "p");
+    g.report(key(1), "p", mixed[0].ticket, CallOutcome::Healthy)
+        .unwrap();
+
+    // Early release is not blocked by any synthetic call ticket from 0-token checks.
+    g.release(key(1), "base").unwrap();
+    assert_eq!(
+        g.acquire_batch(key(1), &[AcquireDemand::declared("base", 0)], false)
+            .await
+            .unwrap_err(),
+        Error::Invalid
+    );
+
+    // Closed lease is fenced.
+    g.close(key(1));
+    assert_eq!(
+        g.acquire_batch(key(1), &[AcquireDemand::declared("base", 0)], false)
+            .await
+            .unwrap_err(),
+        Error::Fenced
+    );
+    g.close(key(2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_slot_wakes_one_waiter_in_order() {
     let gov = Governor::new([("p".into(), pool())].into()).unwrap();
     add(&gov, 1);

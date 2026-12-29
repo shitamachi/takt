@@ -688,6 +688,61 @@ impl<D: WalIo> RaftLogStorage<Types> for TaktLogStore<D> {
     }
 }
 
+pub(crate) fn seed_raft_log(
+    root: &Path,
+    identity: &[u8],
+    shard: ShardId,
+    log_id: Id,
+    bootstrap_node: u64,
+) -> io::Result<()> {
+    let d = crate::LocalDisk;
+    d.create_dir(root)?;
+    let name = if shard.0 == 1 {
+        "node.lock".to_owned()
+    } else {
+        format!("node-{}.lock", shard.0)
+    };
+    let mut lock = d.open_or_create(&root.join(name))?;
+    WalFile::try_lock(&mut lock).map_err(disk)?;
+    let token = encode(&("takt-ha-v1", identity))?;
+    if lock.is_empty()? {
+        lock.write_vectored_all(&[IoSlice::new(&token)])?;
+        lock.sync_data()?;
+        d.sync_dir(root)?;
+    } else if read_file(&lock, 65536).map_err(disk)? != token {
+        return Err(bad());
+    }
+    let dir = super::directory(root, shard);
+    let wal_dir = dir.join("wal");
+    let snap_dir = dir.join("snapshots");
+    for path in [
+        root.join("shards"),
+        dir.clone(),
+        wal_dir.clone(),
+        snap_dir.clone(),
+    ] {
+        d.create_dir(&path)?;
+    }
+    if d.open(&dir.join("shard.meta")).is_ok()
+        || !d.list_dir(&wal_dir)?.is_empty()
+        || !d.list_dir(&snap_dir)?.is_empty()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "target shard already initialized",
+        ));
+    }
+    use sha2::Digest;
+    let state = HardState {
+        identity: sha2::Sha256::digest(&token).into(),
+        vote: Some(Vote::new_committed(log_id.leader_id.term, bootstrap_node)),
+        committed: Some(log_id),
+        purged: Some(log_id),
+    };
+    atomic(&d, &dir, "shard.meta", &encode(&state)?).map_err(disk)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

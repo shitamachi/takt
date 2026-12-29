@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 use clap::{Parser, Subcommand};
-use std::{env, num::NonZeroU64, process::ExitCode};
+use serde::Deserialize;
+use std::{env, num::NonZeroU64, path::PathBuf, process::ExitCode};
+use takt_core::{BudgetConfig, ShardId};
 use takt_proto::v1::{
     AddNodeRequest, ClusterTopology, DrainNodeRequest, GetAdmissionBudgetsRequest, NodeInfo,
     RemoveNodeRequest, TransferLeadershipRequest, TriggerSnapshotRequest,
 };
 use takt_sdk::RemoteClient;
+use takt_storage::import::{
+    ImportReport, ImportTarget, RaftMember, SeedDocument, import_seed, verify_snapshot,
+};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 async fn endpoint(addr: &str) -> Result<Endpoint, &'static str> {
@@ -96,8 +101,45 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         shard: u32,
     },
-    /// Request a durable snapshot.
+    /// Trigger a live snapshot, import a portable JSON seed offline, or verify a snapshot.
     Snapshot {
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        shard: u32,
+        #[command(subcommand)]
+        action: Option<SnapshotCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCommand {
+    /// Request a live durable snapshot from the cluster.
+    Trigger {
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        shard: u32,
+    },
+    /// Import a portable JSON v1 seed file into an empty shard data directory offline.
+    Import {
+        /// Path to the JSON v1 seed document.
+        #[arg(long)]
+        input: PathBuf,
+        /// Target data directory (overrides data_dir from --config if both are set).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Optional taktd.toml config file (required to seed a Raft HA replica).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override shard ID (must match the seed document if both are specified).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        shard: Option<u32>,
+        /// Override admission job capacity budget (defaults to --config or 100000).
+        #[arg(long)]
+        job_capacity: Option<usize>,
+    },
+    /// Verify an on-disk standalone or Raft snapshot and print its canonical state digest.
+    Verify {
+        /// Data directory containing shards/.
+        #[arg(long)]
+        data_dir: PathBuf,
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         shard: u32,
     },
@@ -139,7 +181,125 @@ enum NodeCommand {
     },
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DaemonFile {
+    data_dir: Option<PathBuf>,
+    job_capacity: Option<usize>,
+    cluster: Option<ClusterFile>,
+}
+
+#[derive(Deserialize)]
+struct ClusterFile {
+    total_shards: Option<u32>,
+    node_id: u64,
+    cluster_id: String,
+    bootstrap_node: u64,
+    members: Vec<MemberFile>,
+}
+
+#[derive(Deserialize)]
+struct MemberFile {
+    id: u64,
+    client_addr: String,
+    raft_addr: String,
+}
+
+fn show_report(verb: &str, r: &ImportReport) {
+    println!(
+        "{verb} shard={} term={} index={} policies={} monitors={} jobs={} quotas={} receipts={} sha256={}",
+        r.shard, r.term, r.index, r.policies, r.monitors, r.jobs, r.quotas, r.receipts, r.sha256
+    );
+}
+
+fn run_offline_import(
+    input: PathBuf,
+    data_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    shard_override: Option<u32>,
+    job_capacity: Option<usize>,
+) -> Result<(), &'static str> {
+    let raw = std::fs::read_to_string(&input).map_err(|_| "cannot read seed file")?;
+    let mut seed: SeedDocument = serde_json::from_str(&raw).map_err(|_| "invalid seed JSON")?;
+    if let Some(shard) = shard_override {
+        if seed.shard_id != shard {
+            return Err("seed shard_id does not match --shard");
+        }
+        seed.shard_id = shard;
+    }
+    let daemon = if let Some(path) = config {
+        let text = std::fs::read_to_string(path).map_err(|_| "cannot read config file")?;
+        toml::from_str::<DaemonFile>(&text).map_err(|_| "invalid config TOML")?
+    } else {
+        DaemonFile::default()
+    };
+    let root = data_dir
+        .or(daemon.data_dir)
+        .ok_or("either --data-dir or --config with data_dir is required")?;
+    let mut budget = BudgetConfig::default();
+    if let Some(cap) = job_capacity.or(daemon.job_capacity) {
+        budget.capacity = cap;
+    }
+    let target = if let Some(cluster) = daemon.cluster {
+        ImportTarget::Raft {
+            root,
+            total_shards: cluster.total_shards.unwrap_or(1),
+            cluster_id: cluster.cluster_id,
+            node_id: cluster.node_id,
+            bootstrap_node: cluster.bootstrap_node,
+            members: cluster
+                .members
+                .into_iter()
+                .map(|m| RaftMember {
+                    id: m.id,
+                    client_addr: m.client_addr,
+                    raft_addr: m.raft_addr,
+                })
+                .collect(),
+            budget,
+        }
+    } else {
+        ImportTarget::Standalone {
+            root,
+            node_id: [1; 16],
+            budget,
+        }
+    };
+    let report = import_seed(seed, target).map_err(|e| match e {
+        takt_storage::StorageError::Busy => "target shard directory is not empty",
+        takt_storage::StorageError::Identity => "target directory identity mismatch",
+        takt_storage::StorageError::Corrupted => "snapshot verification failed",
+        _ => "snapshot import failed",
+    })?;
+    show_report("imported", &report);
+    Ok(())
+}
+
 async fn run(command: Command) -> Result<(), &'static str> {
+    if let Command::Snapshot {
+        action:
+            Some(SnapshotCommand::Import {
+                input,
+                data_dir,
+                config,
+                shard,
+                job_capacity,
+            }),
+        ..
+    } = command
+    {
+        return run_offline_import(input, data_dir, config, shard, job_capacity);
+    }
+    if let Command::Snapshot {
+        action: Some(SnapshotCommand::Verify { data_dir, shard }),
+        ..
+    } = command
+    {
+        let report = verify_snapshot(&data_dir, ShardId(shard))
+            .map_err(|_| "snapshot verification failed")?;
+        show_report("verified", &report);
+        return Ok(());
+    }
     let addr = env::var("TAKT_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:7233".into());
     let mut endpoints = Vec::new();
     for seed in addr.split(',') {
@@ -230,7 +390,14 @@ async fn run(command: Command) -> Result<(), &'static str> {
                 budgets.reserved_unfilled
             );
         }
-        Command::Snapshot { shard: id } => {
+        Command::Snapshot { shard, action } => {
+            let id = match action {
+                Some(SnapshotCommand::Trigger { shard }) => shard,
+                None => shard,
+                Some(SnapshotCommand::Import { .. } | SnapshotCommand::Verify { .. }) => {
+                    return Ok(());
+                }
+            };
             let position = client
                 .trigger_snapshot(TriggerSnapshotRequest { shard_id: id })
                 .await
@@ -277,6 +444,23 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["takt-cli", "shard", "status", "--shard", "0"]).is_ok());
         assert!(Cli::try_parse_from(["takt-cli", "snapshot", "--shard", "0"]).is_err());
+        assert!(Cli::try_parse_from(["takt-cli", "snapshot", "--shard", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["takt-cli", "snapshot", "trigger", "--shard", "1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "takt-cli",
+                "snapshot",
+                "import",
+                "--input",
+                "seed.json",
+                "--data-dir",
+                ".data",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["takt-cli", "snapshot", "verify", "--data-dir", ".data"]).is_ok()
+        );
         assert!(Cli::try_parse_from(["takt-cli", "node", "join", "--node", "1"]).is_err());
         assert!(Cli::try_parse_from(["takt-cli", "node", "drain", "--node", "0"]).is_err());
     }

@@ -241,6 +241,7 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(v)
 }
 
+pub mod import;
 pub mod raft;
 
 fn observe_sync(elapsed: std::time::Duration, entries: usize) {

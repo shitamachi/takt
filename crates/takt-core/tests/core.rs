@@ -1056,3 +1056,156 @@ fn job_cannot_downgrade_protected_progress_on_yield() {
     assert!(s.job(jid(1)).unwrap().checkpoint == Some(cp(false)));
     run(&mut s, 0, complete(entity, second, Outcome::Completed)).unwrap();
 }
+
+#[test]
+fn policy_and_fixed_rounds_retire_checkpoint_advance_window_and_guard_idle_updates() {
+    let mut s = setup();
+    let e = Entity::Monitor(mid(1));
+    let mut spec = monitor(1);
+    spec.reset_first_window = Some(7);
+    run(&mut s, 0, create(spec.clone())).unwrap();
+
+    // Round 7 step 1: yield protected checkpoint and switch class mid-round.
+    let first = dispatch(&mut s, e);
+    assert_eq!(s.monitor(mid(1)).unwrap().next_window, 7);
+    run(
+        &mut s,
+        10,
+        complete(
+            e,
+            first,
+            Outcome::Yield {
+                until: Timestamp(20),
+                checkpoint: cp(false),
+                class: Some(ClassId(1)),
+            },
+        ),
+    )
+    .unwrap();
+    let yielded = s.monitor(mid(1)).unwrap();
+    assert!(yielded.in_flight.is_none());
+    assert!(yielded.has_protected_checkpoint());
+    assert_eq!(yielded.next_window, 7);
+
+    // ApplyWhenIdle must refuse updates while a protected single-round checkpoint is pending.
+    let mut changed = spec.clone();
+    changed.reset_first_window = Some(9);
+    assert_eq!(
+        run(&mut s, 15, edit(changed.clone(), 1)),
+        Err(CoreError::NotReady)
+    );
+    let mut metadata_only = spec.clone();
+    metadata_only.reset_first_window = None;
+    metadata_only.work.payload_version = 2;
+    assert_eq!(
+        run(&mut s, 15, edit(metadata_only, 1)),
+        Err(CoreError::NotReady)
+    );
+
+    // Round 7 step 2: Skipped cannot drop a protected checkpoint; PolicyResult retires it and advances window.
+    s.advance_clock(Timestamp(20));
+    let second = dispatch(&mut s, e);
+    assert_eq!(
+        run(&mut s, 20, complete(e, second, Outcome::Skipped)),
+        Err(CoreError::Invalid)
+    );
+    assert!(s.monitor(mid(1)).unwrap().has_protected_checkpoint());
+    run(&mut s, 20, complete(e, second, policy(0))).unwrap();
+    let after = s.monitor(mid(1)).unwrap();
+    assert!(after.checkpoint.is_none());
+    assert_eq!(after.next_window, 8);
+    assert_eq!(after.current_class, ClassId(1));
+
+    // Once the round finishes, ApplyWhenIdle succeeds cleanly.
+    run(&mut s, 25, edit(changed, 1)).unwrap();
+    assert_eq!(s.monitor(mid(1)).unwrap().next_window, 9);
+
+    // FixedInterval serial monitor also protects yielded checkpoints and retires them on Completed.
+    let fixed_id = mid(2);
+    let fixed_entity = Entity::Monitor(fixed_id);
+    let mut fixed = monitor(2);
+    fixed.cadence = Cadence::FixedInterval {
+        anchor: Timestamp(100),
+        interval_ms: nz(50),
+        missed: MissedPolicy::Coalesce,
+        overlap: OverlapPolicy::Serial,
+    };
+    fixed.reset_first_window = Some(0);
+    run(&mut s, 100, create(fixed.clone())).unwrap();
+    let f1 = dispatch(&mut s, fixed_entity);
+    run(
+        &mut s,
+        105,
+        complete(
+            fixed_entity,
+            f1,
+            Outcome::Yield {
+                until: Timestamp(110),
+                checkpoint: cp(false),
+                class: Some(ClassId(1)),
+            },
+        ),
+    )
+    .unwrap();
+    let mut retuned = fixed.clone();
+    retuned.cadence = Cadence::FixedInterval {
+        anchor: Timestamp(100),
+        interval_ms: nz(100),
+        missed: MissedPolicy::Coalesce,
+        overlap: OverlapPolicy::Serial,
+    };
+    assert_eq!(
+        run(&mut s, 106, edit(retuned.clone(), 1)),
+        Err(CoreError::NotReady)
+    );
+    s.advance_clock(Timestamp(110));
+    let f2 = dispatch(&mut s, fixed_entity);
+    assert_eq!(
+        run(&mut s, 110, complete(fixed_entity, f2, Outcome::Skipped)),
+        Err(CoreError::Invalid)
+    );
+    run(&mut s, 110, complete(fixed_entity, f2, Outcome::Completed)).unwrap();
+    let done = s.monitor(fixed_id).unwrap();
+    assert!(done.checkpoint.is_none());
+    assert_eq!(done.current_class, ClassId(0));
+    assert_eq!(done.next_window, 1);
+    run(&mut s, 111, edit(retuned, 1)).unwrap();
+
+    // CompletionDriven with carry_progress still allows pause/resume without reset,
+    // but refuses ApplyWhenIdle reset while holding protected progress.
+    let comp_id = mid(3);
+    let comp_entity = Entity::Monitor(comp_id);
+    let mut comp = monitor(3);
+    comp.cadence = Cadence::CompletionDriven {
+        min_spacing_ms: nz(10),
+        carry_progress: true,
+    };
+    run(&mut s, 120, create(comp.clone())).unwrap();
+    let c1 = dispatch(&mut s, comp_entity);
+    run(
+        &mut s,
+        120,
+        complete(
+            comp_entity,
+            c1,
+            Outcome::CompletionNext {
+                next_due: Timestamp(130),
+                skipped: false,
+                progress: Some(cp(false)),
+                class: None,
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(s.monitor(comp_id).unwrap().next_window, 1);
+    let mut reset_comp = comp.clone();
+    reset_comp.reset_first_window = Some(0);
+    assert_eq!(
+        run(&mut s, 121, edit(reset_comp, 1)),
+        Err(CoreError::NotReady)
+    );
+    comp.enabled = false;
+    run(&mut s, 121, edit(comp, 1)).unwrap();
+    assert!(s.monitor(comp_id).unwrap().has_protected_checkpoint());
+    audit(&s);
+}

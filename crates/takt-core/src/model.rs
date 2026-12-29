@@ -662,6 +662,40 @@ impl Monitor {
     pub fn leases(&self) -> usize {
         self.in_flight.as_ref().map_or(0, |f| 1 + f.parallel.len())
     }
+
+    /// True when the monitor currently holds a non-rebuildable checkpoint.
+    pub fn has_protected_checkpoint(&self) -> bool {
+        self.checkpoint.as_ref().is_some_and(|cp| !cp.rebuildable)
+    }
+
+    /// True when `UpdateMode::ApplyWhenIdle` must refuse `spec` because an
+    /// attempt is active or protected progress would be discarded or disrupted
+    /// mid-round.
+    pub fn blocks_idle_update(&self, spec: &MonitorSpec) -> bool {
+        if self.in_flight.is_some() {
+            return true;
+        }
+        if !self.has_protected_checkpoint() {
+            return false;
+        }
+        if spec.reset_first_window.is_some() {
+            return true;
+        }
+        !matches!(
+            (self.cadence, spec.cadence),
+            (
+                Cadence::CompletionDriven {
+                    carry_progress: true,
+                    ..
+                },
+                Cadence::CompletionDriven {
+                    carry_progress: true,
+                    ..
+                },
+            )
+        )
+    }
+
     pub(crate) fn fixed_next(&mut self, now: Timestamp) {
         let Cadence::FixedInterval {
             anchor,

@@ -403,3 +403,99 @@ pub(crate) fn compress<F: WalFile>(
     enc.write_all(&plain)?;
     Ok((enc.finish()?, plain.into()))
 }
+
+pub(crate) fn seed_standalone(
+    root: &Path,
+    node_id: [u8; 16],
+    shard: ShardId,
+    state: &mut ShardState,
+) -> Result<()> {
+    if state.shard() != shard || state.term() == 0 || state.index() == 0 {
+        return Err(Invalid);
+    }
+    let disk = LocalDisk;
+    disk.create_dir(root)?;
+    let mut lock = disk.open_or_create(&root.join("node.lock"))?;
+    WalFile::try_lock(&mut lock)?;
+    if lock.is_empty()? {
+        lock.write_vectored_all(&[IoSlice::new(&node_id)])?;
+        lock.sync_data()?;
+        disk.sync_dir(root)?;
+    } else if read_file(&lock, 16)? != node_id {
+        return Err(Identity);
+    }
+    let shards = root.join("shards");
+    let dir = shards.join(format!("shard-{:08x}", shard.0));
+    let wal_dir = dir.join("wal");
+    let snap_dir = dir.join("snapshots");
+    for p in [&shards, &dir, &wal_dir, &snap_dir] {
+        disk.create_dir(p)?;
+    }
+    if disk.open(&dir.join("shard.meta")).is_ok()
+        || !disk.list_dir(&wal_dir)?.is_empty()
+        || !disk.list_dir(&snap_dir)?.is_empty()
+    {
+        return Err(Busy);
+    }
+    let mut meta = b"TKMT\x01\x00".to_vec();
+    meta.extend(node_id);
+    meta.extend(shard.0.to_le_bytes());
+    meta.extend(crc32c::crc32c(&meta).to_le_bytes());
+    atomic(&disk, &dir, "shard.meta", &meta)?;
+
+    let header = state.begin_cut().map_err(|_| Busy)?;
+    let path = snap_dir.join(name(header.term, header.index));
+    let tmp = path.with_extension("pending");
+    let mut file = disk.open_or_create(&tmp)?;
+    file.truncate(0)?;
+    let compressed = compress(
+        file,
+        &header,
+        || Ok(state.capture(128).map_or(Part::End, Part::Chunk)),
+        &[],
+    );
+    state.abort_cut();
+    let (sink, plain) = compressed?;
+    sink.file.sync_data()?;
+    disk.rename(&tmp, &path)?;
+    disk.sync_dir(&snap_dir)?;
+    let mut manifest = b"TKMF\x01\x00".to_vec();
+    manifest.extend(header.term.to_le_bytes());
+    manifest.extend(header.index.to_le_bytes());
+    manifest.extend(sink.len.to_le_bytes());
+    manifest.extend(sink.hash.finalize());
+    manifest.extend(plain);
+    manifest.extend(crc32c::crc32c(&manifest).to_le_bytes());
+    atomic(&disk, &snap_dir, "manifest.bin", &manifest)?;
+    Ok(())
+}
+
+pub(crate) fn verify_standalone(root: &Path, shard: ShardId) -> Result<Option<ShardState>> {
+    let dir = root
+        .join("shards")
+        .join(format!("shard-{:08x}", shard.0))
+        .join("snapshots");
+    let disk = LocalDisk;
+    let mf = match disk.open(&dir.join("manifest.bin")) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let data = read_file(&mf, 98)?;
+    let mut m = data.as_slice();
+    if take::<6>(&mut m)? != *b"TKMF\x01\x00" {
+        return Err(Corrupted);
+    }
+    let term = u64::from_le_bytes(take(&mut m)?);
+    let index = u64::from_le_bytes(take(&mut m)?);
+    let len = u64::from_le_bytes(take(&mut m)?);
+    let compressed = take::<32>(&mut m)?;
+    let plain = take::<32>(&mut m)?;
+    if crc32c::crc32c(data.get(..94).ok_or(Corrupted)?) != u32::from_le_bytes(take(&mut m)?) {
+        return Err(Corrupted);
+    }
+    let file = disk
+        .open(&dir.join(name(term, index)))
+        .map_err(|_| Corrupted)?;
+    restore(&file, shard, term, index, (len, compressed, plain), &[]).map(Some)
+}

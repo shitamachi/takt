@@ -184,6 +184,11 @@ impl ExecutionContext {
         &self.governor
     }
 
+    /// Borrow the monotonic fencing token for this attempt.
+    pub fn fencing_token(&self) -> Option<&wire::FencingToken> {
+        self.dispatch.fencing_token.as_ref()
+    }
+
     /// Observe cancellation, lease retirement and session loss.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancel

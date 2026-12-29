@@ -704,3 +704,184 @@ async fn node_drain_ends_an_idle_topology_watch_before_shutdown() {
     server.await.unwrap().unwrap();
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn three_node_raft_boots_cleanly_from_imported_snapshot() {
+    use takt_core::{BudgetConfig, JobId, MonitorId, Uuid};
+    use takt_storage::import::{ImportTarget, RaftMember, SeedDocument, import_seed, state_digest};
+
+    let monitor_id = Uuid::from_u128(501);
+    let job_id = Uuid::from_u128(502);
+    let seed: SeedDocument = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "shard_id": 1,
+        "now_ms": 1_700_000_000_000u64,
+        "policies": [{
+            "name": "sample",
+            "default_cadence_ms": 5000,
+            "rules": [{
+                "outcome_tag": 1,
+                "variant": 0,
+                "next_schedule": { "kind": "fixed_delay", "delay_ms": 1000 },
+                "counter_op": { "kind": "reset_all" },
+                "set_class": { "kind": "to_healthy" },
+                "set_condition": 0
+            }]
+        }],
+        "quotas": [{
+            "pool": "api",
+            "window": 7,
+            "total": 3,
+            "lanes": { "default": 3 }
+        }],
+        "monitors": [{
+            "id": monitor_id.to_string(),
+            "revision": 2,
+            "status": "enabled",
+            "kind": "poll",
+            "initial_class": "risky",
+            "current_class": "delivery",
+            "execution": {
+                "timeout_ms": 5000,
+                "retry_delay_ms": 100,
+                "retry_backoff": { "kind": "fixed" },
+                "max_failures": 2,
+                "resources": []
+            },
+            "payload_version": 1,
+            "payload_base64": "cGF5bG9hZA==",
+            "cadence": {
+                "kind": "policy_driven",
+                "policy_name": "sample",
+                "phase_seed": 11,
+                "healthy_class": "healthy"
+            },
+            "initial_due_ms": 1_700_000_000_000u64,
+            "next_window": 4,
+            "next_due_ms": 1_700_000_005_000u64,
+            "condition": 1,
+            "streak_counters": [1, 0],
+            "failures": 0,
+            "last_attempt": 5,
+            "checkpoint": { "data_base64": "Y3A=", "rebuildable": false }
+        }],
+        "jobs": [{
+            "id": job_id.to_string(),
+            "namespace": "cutover",
+            "idempotency_key": "j1",
+            "kind": "fetch",
+            "class": "",
+            "execution": {
+                "timeout_ms": 5000,
+                "retry_delay_ms": 100,
+                "retry_backoff": { "kind": "fixed" },
+                "max_failures": 2,
+                "resources": []
+            },
+            "payload_version": 1,
+            "payload_base64": "",
+            "retention_hold": "until_failure_ack",
+            "exclusive_key": "held-slot",
+            "state": {
+                "kind": "terminal",
+                "outcome": { "kind": "failed", "reason": "failed before cutover" },
+                "hold": "until_failure_ack"
+            },
+            "last_attempt": 2,
+            "failures": 2,
+            "accepted_at_index": 1,
+            "accepted_term": 1
+        }],
+        "receipts": []
+    }))
+    .unwrap();
+
+    let cfgs = configs();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    for (dir, ha) in dirs.iter().zip(&cfgs) {
+        let members = ha
+            .members
+            .iter()
+            .map(|m| RaftMember {
+                id: m.id,
+                client_addr: m.client_addr.clone(),
+                raft_addr: m.raft_addr.clone(),
+            })
+            .collect();
+        import_seed(
+            seed.clone(),
+            ImportTarget::Raft {
+                root: dir.path().to_path_buf(),
+                total_shards: 1,
+                cluster_id: ha.cluster_id.clone(),
+                node_id: ha.node_id,
+                bootstrap_node: ha.bootstrap_node,
+                members,
+                budget: BudgetConfig::default(),
+            },
+        )
+        .unwrap();
+    }
+
+    let mut nodes = Vec::new();
+    for (dir, ha) in dirs.iter().zip(cfgs) {
+        let mut cfg = Config::new(dir.path());
+        cfg.dispatch = false;
+        nodes.push(Engine::open_ha(cfg, ha, None).await.unwrap());
+    }
+    wait(|| nodes.iter().any(|n| n.cluster.as_ref().unwrap().serving())).await;
+    let leader = nodes
+        .iter()
+        .find(|n| n.cluster.as_ref().unwrap().serving())
+        .unwrap();
+
+    // Commit one live write on top of the imported snapshot to prove full Raft progression.
+    let receipt = leader
+        .mutate(move |actor| {
+            Box::pin(async move {
+                actor
+                    .port
+                    .command(takt_core::Command::AcknowledgeFailure(JobId(job_id)))
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    let target = receipt.position.unwrap().log_index;
+    wait(|| {
+        nodes.iter().all(|n| {
+            n.cluster
+                .as_ref()
+                .unwrap()
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .is_some_and(|log| log.index >= target)
+        })
+    })
+    .await;
+
+    let mut digests = Vec::new();
+    for node in &nodes {
+        let digest = node
+            .call(move |actor| {
+                let s = &actor.port.state;
+                let m = s.monitor(MonitorId(monitor_id)).unwrap();
+                assert_eq!(m.next_window, 4);
+                assert!(m.has_protected_checkpoint());
+                assert_eq!(s.quota("api").unwrap().total, 3);
+                assert!(s.owner("held-slot").is_none());
+                Ok(state_digest(s).unwrap())
+            })
+            .await
+            .unwrap();
+        digests.push(digest);
+    }
+    assert_eq!(digests[0], digests[1]);
+    assert_eq!(digests[1], digests[2]);
+
+    for result in futures_util::future::join_all(nodes.iter().map(Engine::shutdown)).await {
+        result.unwrap();
+    }
+}

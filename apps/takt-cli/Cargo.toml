@@ -16,7 +16,12 @@ workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json = "1"
+toml.workspace = true
+takt-core.workspace = true
 takt-sdk.workspace = true
+takt-storage.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 takt-proto.workspace = true

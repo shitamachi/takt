@@ -1971,9 +1971,14 @@ name = "takt-cli"
 version = "0.1.1"
 dependencies = [
  "clap",
+ "serde",
+ "serde_json",
+ "takt-core",
  "takt-proto",
  "takt-sdk",
+ "takt-storage",
  "tokio",
+ "toml",
  "tonic",
 ]
 
@@ -2089,12 +2094,14 @@ dependencies = [
 name = "takt-storage"
 version = "0.1.1"
 dependencies = [
+ "base64",
  "crc32c",
  "futures-util",
  "openraft",
  "postcard",
  "proptest",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "takt-core",
  "tempfile",

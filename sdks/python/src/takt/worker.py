@@ -26,7 +26,7 @@ from takt.errors import (
 )
 from takt.governor import GovernorClient
 from takt.routes import MAX_WORKER_FRAME_BYTES, Routes
-from takt.types import Handler, Invocation, Outcome
+from takt.types import FencingToken, Handler, Invocation, Outcome
 from takt.v1 import takt_pb2 as v1
 from takt.v1 import takt_pb2_grpc as rpc
 
@@ -171,6 +171,7 @@ class Worker:
             await routes.refresh_until_stopped(stop)
 
     async def _invoke(self, dispatch: v1.EngineDispatch) -> Outcome:
+        ft = dispatch.fencing_token
         inv = Invocation(
             id=dispatch.entity_id,
             kind=dispatch.kind,
@@ -184,6 +185,12 @@ class Worker:
             payload=dispatch.payload,
             checkpoint=dispatch.checkpoint,
             governor=GovernorClient(self._client.routes, dispatch.lease_id, dispatch.fencing_token),
+            fencing_token=FencingToken(
+                shard_id=ft.shard_id,
+                term=ft.term,
+                log_index=ft.log_index,
+                attempt=ft.attempt,
+            ),
         )
         try:
             result = await self._handlers[dispatch.kind](inv)

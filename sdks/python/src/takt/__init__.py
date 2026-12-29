@@ -28,6 +28,7 @@ from takt.sharding import data_shard
 from takt.types import (
     CallOutcome,
     Demand,
+    FencingToken,
     Grant,
     Handler,
     Invocation,
@@ -52,6 +53,7 @@ __all__ = [
     "DrainTimeoutError",
     "Demand",
     "FencedError",
+    "FencingToken",
     "GovernorClient",
     "Grant",
     "Handler",

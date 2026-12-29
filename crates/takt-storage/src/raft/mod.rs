@@ -50,7 +50,26 @@ fn checked<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     crate::decode(b).map_err(disk)
 }
 mod machine;
+pub(crate) use log::seed_raft_log;
 pub use machine::{Checks, Image, ImageMeta, MachineEvent, TaktStateMachine};
+pub(crate) use machine::{seed_raft_snapshot, verify_raft_snapshot};
+
+/// Compute the persisted cluster identity blob shared by Raft nodes and offline snapshot import.
+pub fn ha_identity(
+    cluster_id: &str,
+    node_id: u64,
+    total_shards: u32,
+    shard: u32,
+    bootstrap_node: u64,
+    members: &[(u64, &str, &str)],
+    budget: &takt_core::BudgetConfig,
+) -> io::Result<Vec<u8>> {
+    if total_shards == 1 {
+        pack(&(cluster_id, node_id, members, bootstrap_node, budget))
+    } else {
+        pack(&("multi-v1", cluster_id, node_id, total_shards, shard, budget))
+    }
+}
 
 fn directory(root: &std::path::Path, shard: takt_core::ShardId) -> std::path::PathBuf {
     root.join(format!("shards/shard-{:08}", shard.0))

@@ -664,3 +664,43 @@ async fn drop_and_partial_startup_release_listener_and_all_volume_locks() {
     restarted.shutdown().await.unwrap();
     open().await.unwrap().shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn node_drain_ends_an_idle_topology_watch_before_shutdown() {
+    use takt_proto::v1::{WatchTopologyRequest, cluster_service_client::ClusterServiceClient};
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut ha = configs().remove(0);
+    ha.members.truncate(1);
+    let engine = Engine::open_ha(Config::new(root.path()), ha, None)
+        .await
+        .unwrap();
+    wait(|| engine.cluster.as_ref().unwrap().serving()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_routes(engine.routes(crate::Auth::default()))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown.await;
+            }),
+    );
+    let mut client = ClusterServiceClient::connect(address).await.unwrap();
+    let mut watch = client
+        .watch_topology(WatchTopologyRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(watch.message().await.unwrap().is_some());
+    engine.drain().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while watch.message().await.unwrap().is_some() {}
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    engine.shutdown().await.unwrap();
+}

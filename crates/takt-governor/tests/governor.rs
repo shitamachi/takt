@@ -211,3 +211,71 @@ async fn freed_capacity_rechecks_rate_deadline() {
     advance(Duration::from_secs(1)).await;
     assert!(next.await.unwrap().is_ok());
 }
+
+async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
+    assert!(poll.is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn compound_waiter_moving_to_another_pool_passes_on_capacity() {
+    let governor = Governor::new([("a".into(), pool()), ("b".into(), pool())].into()).unwrap();
+    for id in 1..=3 {
+        add(&governor, id);
+    }
+    let taken = governor
+        .acquire_batch(key(1), &[call("a"), call("b")], false)
+        .await
+        .unwrap();
+    let both = [call("a"), call("b")];
+    let only_a = [call("a")];
+    let mut first = std::pin::pin!(governor.acquire_batch(key(2), &both, true));
+    let mut second = std::pin::pin!(governor.acquire_batch(key(3), &only_a, true));
+    assert_pending(first.as_mut()).await;
+    assert_pending(second.as_mut()).await;
+    governor
+        .report(key(1), "a", taken[0].ticket, CallOutcome::Healthy)
+        .unwrap();
+    assert_pending(first.as_mut()).await;
+    assert_eq!(governor.usage()[1].waiting, [1, 0, 0]);
+    tokio::time::timeout(Duration::from_millis(10), second)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_half_open_probe_rearms_existing_circuit_waiter() {
+    let mut policy = pool();
+    policy.circuit = Some(CircuitPolicy::new(1, 10, 100));
+    let governor = Governor::new([("p".into(), policy)].into()).unwrap();
+    add(&governor, 1);
+    add(&governor, 2);
+    let demand = [call("p")];
+    let fail = |ticket| {
+        governor
+            .report(key(1), "p", ticket, CallOutcome::ResourceFailure)
+            .unwrap()
+    };
+    fail(
+        governor
+            .acquire_batch(key(1), &demand, false)
+            .await
+            .unwrap()[0]
+            .ticket,
+    );
+    advance(Duration::from_millis(10)).await;
+    let probe = governor
+        .acquire_batch(key(1), &demand, false)
+        .await
+        .unwrap();
+    let mut waiting = std::pin::pin!(governor.acquire_batch(key(2), &demand, true));
+    assert_pending(waiting.as_mut()).await;
+    fail(probe[0].ticket);
+    let at = Instant::now();
+    tokio::time::timeout(Duration::from_millis(50), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(at.elapsed(), Duration::from_millis(20));
+}

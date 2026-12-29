@@ -17,6 +17,7 @@ use takt_proto::{decode, view};
 use tokio::{sync::mpsc, time::Instant};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use worker_frame::Payload as W;
+
 fn simple(w: &WorkerComplete) -> bool {
     use outcome::Kind as K;
     matches!(
@@ -184,6 +185,20 @@ impl Actor {
         }
         for b in old.budget.drain() {
             self.unblock(b)
+        }
+    }
+
+    pub(crate) fn resume_waiter(&mut self, id: tokio::task::Id, entity: Entity) {
+        // A queued result can outlive its subscription and an entirely new
+        // wait for the same entity. Only its own generation may resume work.
+        if self
+            .hub
+            .pending
+            .get(&entity)
+            .is_some_and(|(_, handle)| handle.id() == id)
+            && let Some((blocked, _)) = self.hub.pending.remove(&entity)
+        {
+            self.unblock(blocked);
         }
     }
 

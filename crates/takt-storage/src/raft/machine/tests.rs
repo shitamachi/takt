@@ -188,3 +188,30 @@ fn legacy_manifest_reopens_with_original_binding() {
         id
     );
 }
+
+#[tokio::test]
+async fn snapshot_file_owner_holds_volume_until_publication_exits() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || TaktLogStore::open(LocalDisk, root.path(), b"test", 1024);
+    let mut log = open().unwrap();
+    let writer = log.take_worker().unwrap();
+    let (link, _events) = mpsc::unbounded_channel();
+    let (mut machine, _) =
+        TaktStateMachine::open_replica(&log, BudgetConfig::default(), link).unwrap();
+    let builder = machine.get_snapshot_builder().await;
+    let publishing = builder.files.clone();
+    drop((builder, machine, log));
+    let mut join = std::pin::pin!(writer.join());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut join)
+            .await
+            .is_err()
+    );
+    assert!(open().is_err());
+    drop(publishing);
+    join.await.unwrap();
+    let mut reopened = open().unwrap();
+    let writer = reopened.take_worker().unwrap();
+    drop(reopened);
+    writer.join().await.unwrap();
+}

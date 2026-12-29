@@ -262,7 +262,7 @@ impl Cluster {
     }
 
     pub(crate) async fn shutdown(&self) -> crate::Result<()> {
-        self.raft.shutdown().await.map_err(closed)
+        self.raft.try_shutdown().await.map_err(closed)
     }
 
     pub(crate) async fn snapshot(&self) -> crate::Result<LogPosition> {
@@ -528,7 +528,7 @@ impl Engine {
                 if let Some(worker) = log.take_worker() {
                     supervisor.supervise(worker);
                 }
-                let (sm, state) = TaktStateMachine::open_shard(&root, sid, storage.budget, link)?;
+                let (sm, state) = TaktStateMachine::open_replica(&log, storage.budget, link)?;
                 Ok::<_, std::io::Error>((log, sm, state))
             })
             .await

@@ -188,6 +188,7 @@ struct Lease {
 
 struct Waiter {
     cause: Cause,
+    timed: bool,
     debit: Debit,
     wake: oneshot::Sender<()>,
 }
@@ -265,10 +266,11 @@ impl Pool {
     // A successful charge passes the wake along if there is still room.
     fn wake(&mut self) {
         while let Some((&id, waiter)) = self.waiters.first_key_value() {
-            // If the blocking cause changed, recheck so the waiter can
-            // install its new deadline (for example capacity -> rate).
-            if let Some((cause, _)) = self.blocks(Instant::now(), &waiter.debit)
+            // Even the same cause can change from an event to a deadline.
+            // A failed half-open probe starts a new circuit backoff.
+            if let Some((cause, deadline)) = self.blocks(Instant::now(), &waiter.debit)
                 && cause == waiter.cause
+                && (deadline.is_none() || waiter.timed)
             {
                 break;
             }
@@ -384,6 +386,12 @@ struct Debit {
     early: bool,
 }
 
+enum Acquisition {
+    Granted(Vec<Grant>),
+    Waiting(Subscription),
+}
+
+#[must_use = "dropping a subscription cancels its wait"]
 pub struct Subscription {
     gov: Governor,
     id: u64,
@@ -527,6 +535,7 @@ impl State {
                     id,
                     Waiter {
                         cause,
+                        timed: at.is_some(),
                         debit: *d,
                         wake,
                     },
@@ -548,6 +557,32 @@ impl State {
             }
         }
         Ok(None)
+    }
+
+    fn acquire(
+        &mut self,
+        governor: &Governor,
+        key: LeaseKey,
+        demands: &[AcquireDemand],
+        wait: bool,
+    ) -> Result<Acquisition, Error> {
+        let now = Instant::now();
+        let lease = self.get(key, now)?;
+        let mut debits = Vec::with_capacity(demands.len());
+        for demand in demands {
+            if demand.tokens == 0 || demand.scoped != (demand.units > 0) {
+                return Err(Error::Invalid);
+            }
+            let debit = self.debit(&demand.pool, demand.tokens, demand.units, true, false)?;
+            if !demand.scoped && !lease.held.contains_key(&debit.pool) {
+                return Err(Error::Invalid);
+            }
+            debits.push(debit);
+        }
+        match self.check(governor, &debits, Some(key), now, wait)? {
+            Some(subscription) => Ok(Acquisition::Waiting(subscription)),
+            None => self.charge(key, debits, now).map(Acquisition::Granted),
+        }
     }
 
     fn charge(&mut self, id: LeaseKey, ds: Vec<Debit>, now: Instant) -> Result<Vec<Grant>, Error> {
@@ -756,27 +791,24 @@ impl Governor {
         if !(1..=16).contains(&demands.len()) {
             return Err(Error::Invalid);
         }
+        // A notification authorizes one recheck of the entire batch. If
+        // another pool now blocks it, pass the unused wake to the next waiter.
+        let mut notified_pool: Option<Id> = None;
         loop {
             let sub = {
-                let mut s = self.lock();
-                let now = Instant::now();
-                let l = s.get(key, now)?;
-                let mut ds = Vec::with_capacity(demands.len());
-                for d in demands {
-                    if d.tokens == 0 || d.scoped != (d.units > 0) {
-                        return Err(Error::Invalid);
-                    }
-                    let debit = s.debit(&d.pool, d.tokens, d.units, true, false)?;
-                    if !d.scoped && !l.held.contains_key(&debit.pool) {
-                        return Err(Error::Invalid);
-                    }
-                    ds.push(debit);
+                let mut state = self.lock();
+                let attempt = state.acquire(self, key, demands, wait);
+                if !matches!(attempt, Ok(Acquisition::Granted(_)))
+                    && let Some(pool) = notified_pool.and_then(|id| state.pools.get_mut(id))
+                {
+                    pool.wake();
                 }
-                match s.check(self, &ds, Some(key), now, wait)? {
-                    Some(w) => w,
-                    None => return s.charge(key, ds, now),
+                match attempt? {
+                    Acquisition::Waiting(subscription) => subscription,
+                    Acquisition::Granted(grants) => return Ok(grants),
                 }
             };
+            notified_pool = Some(sub.pool);
             sub.wait().await;
         }
     }

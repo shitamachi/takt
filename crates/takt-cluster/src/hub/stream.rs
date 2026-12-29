@@ -150,12 +150,13 @@ impl Engine {
         &self,
         mut input: impl Stream<Item = std::result::Result<WorkerFrame, Status>> + Send + Unpin + 'static,
     ) -> std::result::Result<ReceiverStream<Output>, Status> {
-        let Some(W::Register(r)) = input
-            .next()
-            .await
-            .transpose()?
-            .and_then(|frame| frame.payload)
-        else {
+        let first = tokio::select! {
+            biased;
+            _ = self.scope.draining.cancelled() => return Err(Error::Closed.into()),
+            _ = self.scope.cancel.cancelled() => return Err(Error::Closed.into()),
+            frame = input.next() => frame.transpose()?,
+        };
+        let Some(W::Register(r)) = first.and_then(|frame| frame.payload) else {
             return Err(Status::invalid_argument("registration required"));
         };
         let (out, rx) = mpsc::channel((r.max_credits.min(4096) as usize) * 3 + 8);
@@ -171,17 +172,28 @@ impl Engine {
         {
             return Err(c.redirect());
         }
-        let (stop, mut closed) = tokio::sync::oneshot::channel();
-        let session_id = engine
-            .request(|reply| ActorCmd::Register {
-                registration: r,
-                output: out.clone(),
-                stop,
-                reply,
-            })
-            .await?;
+        // The pump owns registration and cleanup as a single task. The RPC
+        // can disappear after acceptance but before receiving the session ID.
+        let (registered, ready) = tokio::sync::oneshot::channel();
         self.scope.background(async move {
-            loop {
+            let (stop, mut closed) = tokio::sync::oneshot::channel();
+            let result = engine
+                .request(|reply| ActorCmd::Register {
+                    registration: r,
+                    output: out.clone(),
+                    stop,
+                    reply,
+                })
+                .await;
+            let session_id = match result {
+                Ok(id) => id,
+                Err(error) => {
+                    let _ = registered.send(Err(error));
+                    return;
+                }
+            };
+            let _ = registered.send(Ok(()));
+            while !out.is_closed() {
                 let frame = tokio::select! {
                     _ = &mut closed => break,
                     _ = out.closed() => break,
@@ -213,17 +225,19 @@ impl Engine {
                     .request(|reply| ActorCmd::Frames { session_id, frames, reply })
                     .await
                 {
-                    Ok(true) if eof => break,
-                    Ok(true) => (),
-                    Ok(false) => break,
+                    Ok(true) if !eof => {}
+                    Ok(_) => break,
                     Err(e) => {
                         let _ = out.try_send(Err(e.into()));
                         break;
                     }
                 }
             }
-            let _ = engine.request(|reply| ActorCmd::Disconnect { session_id, reply }).await;
+            let _ = engine
+                .request(|reply| ActorCmd::Disconnect { session_id, reply })
+                .await;
         });
+        ready.await.map_err(|_| Error::Closed)??;
         Ok(ReceiverStream::new(rx))
     }
 }

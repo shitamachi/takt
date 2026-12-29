@@ -30,7 +30,7 @@ async fn main() -> takt::Result<()> {
 
 Use one owner per durable directory. Opening recovers storage before handlers receive work. Declare pools with `resource_pool` and acquire grants through the invocation's governor. Report the call outcome and honor cancellation in each wait. The example exercises a running cancellation and verifies the terminal state after reopening.
 
-Stop producers first. Await `shutdown()` while the runtime is alive. It signals the local worker, awaits the task and closes the engine. Dropping the engine signals cancellation and aborts the task without awaiting the drain. Keep a stable directory across restarts. Use the job identity or monitor window as a deduplication key at external boundaries.
+Stop producers first. Await `shutdown()` while the runtime is alive. It signals the local worker, awaits the task and closes the engine. Dropping the engine or cancelling its shutdown future aborts any remaining local worker task. Only a completed shutdown guarantees that the directory can be reopened immediately. Keep a stable directory across restarts. Use the job identity or monitor window as a deduplication key at external boundaries.
 
 ## Migrating an existing Rust client
 
@@ -44,7 +44,7 @@ Use `EmbeddedConfig::new(data_dir)` or `Default` and assign optional settings. U
 
 Keep the key used in the submitted specification. An explicit empty key requests hashing by ID. The three single-shard helpers return `Error::RoutingRequired` on a known multi-shard topology. Use the same deployment's configured seed URLs for redirects. Raw control and administration clients now expose an opaque `RpcChannel`. Use `RemoteClient::with_endpoints` to supply TLS and authentication. Low-level consensus adapters must implement the asynchronous `ConsensusPort::commit` contract.
 
-A remote worker shares one topology watch across its shard sessions. A route update interrupts a session only when its endpoint changes. Each session continues processing incoming cancellation and completion acknowledgements while outbound flow control is blocked. A fatal session error requests sibling drain. The first failure is returned once the sessions finish.
+A remote worker shares one topology watch across its shard sessions. Each shard and pool remembers the epoch of its last redirect so a delayed discovery response cannot overwrite a newer route. A route update interrupts a session only when its endpoint changes. Each session continues processing incoming cancellation and completion acknowledgements while outbound flow control is blocked. A fatal session error requests sibling drain. The first failure is returned once the sessions finish. During drain, a stream with no send or receive progress in either direction for three heartbeat intervals returns `Error::Interrupted`. A handler can continue for longer while its session remains responsive. Reconcile unacknowledged work using its idempotency key.
 
 ## Diagnostics
 

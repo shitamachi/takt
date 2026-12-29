@@ -66,7 +66,7 @@ impl Outcome {
 /// Application callback invoked once per dispatch. Execution is at least once.
 /// Use an idempotency key for external effects and observe cancellation.
 pub trait Handler: Send + Sync + 'static {
-    /// Application error. Only its static type is recorded by default.
+    /// Application error. Only its static type and discriminant are recorded.
     type Error: Send;
     /// Handle a payload and return its completion or a retryable error.
     fn execute(
@@ -254,8 +254,9 @@ impl Default for Worker {
     }
 }
 
-#[derive(Default)]
 /// Configuration for an embedded engine and optional worker.
+#[derive(Default)]
+#[must_use = "call build to start the engine"]
 #[non_exhaustive]
 pub struct Builder {
     config: EmbeddedConfig,
@@ -305,6 +306,7 @@ impl Builder {
 }
 
 /// A remote worker with a shared session pool and registered handlers.
+#[must_use = "call run to start the worker"]
 #[non_exhaustive]
 pub struct RemoteWorker {
     worker: Worker,
@@ -356,12 +358,17 @@ impl RemoteWorker {
     }
 
     /// Run shard sessions until cancellation, draining siblings on fatal errors.
+    /// A draining stream that stalls for three heartbeat intervals is interrupted.
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
-        let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
-        tokio::select! {
+        let routes = tokio::select! {
+            biased;
             _ = stop.cancelled() => return Ok(()),
-            _ = routes.discover() => {}
-        }
+            result = async {
+                let routes = RemoteClient::with_endpoints(self.endpoint?, self.token).await?;
+                routes.discover().await;
+                Ok::<_, Error>(routes)
+            } => result?,
+        };
         let child_stop = stop.child_token();
         let mut sessions = tokio::task::JoinSet::new();
         let _cancel = child_stop.clone().drop_guard();
@@ -394,9 +401,11 @@ impl RemoteWorker {
         let mut attempt = 0;
         loop {
             let (connection, moved) = routes.session_target();
+            tokio::pin!(moved);
             let transport = Transport::Remote(connection, routes.clone());
             let registration = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
+                _ = &mut moved => continue,
                 result = worker.clone().start(transport, stop.clone()) => result,
             };
             let result = match registration {
@@ -412,7 +421,7 @@ impl RemoteWorker {
             if let Err(error) = &result {
                 tracing::warn!(shard = routes.1, attempt, error = %error, "worker session disconnected");
             }
-            if !routes.ha() {
+            if !routes.ha() || stop.is_cancelled() {
                 return result;
             }
             match result {
@@ -493,6 +502,14 @@ macro_rules! registration {
 
 registration!(Builder);
 registration!(RemoteWorker);
+
+#[derive(PartialEq, Eq)]
+enum Drain {
+    Running,
+    Requested,
+    Sent,
+}
+
 type Frames = Pin<Box<dyn Stream<Item = std::result::Result<wire::EngineFrame, Status>> + Send>>;
 impl Worker {
     async fn start(
@@ -551,23 +568,44 @@ impl Worker {
         let mut tasks = tokio::task::JoinSet::new();
         // Drop order matters: signal handlers before JoinSet aborts them.
         let _guard = root.clone().drop_guard();
-        let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(1)));
+        let heartbeat = Duration::from_millis(heartbeat_ms.max(1));
+        let mut tick = tokio::time::interval(heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Keep only one unsent frame. Backpressure stops polling new
         // completions, never incoming cancellation or acknowledgements.
         let mut pending = None;
-        let mut draining = false;
+        let mut drain = Drain::Running;
+        let silence = heartbeat.saturating_mul(3);
+        // Track each direction independently. A healthy handler can take
+        // longer than three heartbeats, but a stalled peer cannot hold up
+        // shutdown by only reading or only writing.
+        let read_timeout = tokio::time::sleep(silence);
+        let write_timeout = tokio::time::sleep(silence);
+        tokio::pin!(read_timeout, write_timeout);
         loop {
+            if drain == Drain::Requested && pending.is_none() {
+                pending = Some(W::Drain(wire::WorkerDrain::default()));
+            }
             let send = tokio::select! {
+                _ = stop.cancelled(), if drain == Drain::Running => {
+                    drain = Drain::Requested;
+                    read_timeout.set(tokio::time::sleep(silence));
+                    write_timeout.set(tokio::time::sleep(silence));
+                    continue;
+                }
+                _ = &mut read_timeout, if drain != Drain::Running => return Err(Error::Interrupted),
+                _ = &mut write_timeout, if drain != Drain::Running => return Err(Error::Interrupted),
                 permit = tx.reserve(), if pending.is_some() => {
+                    if drain != Drain::Running {
+                        write_timeout.set(tokio::time::sleep(silence));
+                    }
+                    if matches!(pending, Some(W::Drain(_))) {
+                        drain = Drain::Sent;
+                    }
                     permit.map_err(|_| Error::Interrupted)?.send(wire::WorkerFrame {
                         payload: pending.take(),
                     });
                     continue;
-                }
-                _ = stop.cancelled(), if !draining && pending.is_none() => {
-                    draining = true;
-                    W::Drain(wire::WorkerDrain::default())
                 }
                 _ = tick.tick(), if pending.is_none() => W::Heartbeat(wire::WorkerHeartbeat {
                     inflight_lease_ids: active.keys().copied().collect(),
@@ -577,8 +615,15 @@ impl Worker {
                 }
                 frame = frames.next() => {
                     let Some(p) = frame.transpose()?.and_then(|f| f.payload) else {
-                        return if draining && active.is_empty() { Ok(()) } else { Err(Error::Interrupted) };
+                        return if drain == Drain::Sent && active.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(Error::Interrupted)
+                        };
                     };
+                    if drain != Drain::Running {
+                        read_timeout.set(tokio::time::sleep(silence));
+                    }
                     match p {
                         E::Cancel(c) => {
                             if let Some(token) = active.get(&c.lease_id) {

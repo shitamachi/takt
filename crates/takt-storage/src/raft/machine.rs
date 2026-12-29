@@ -10,11 +10,13 @@ use openraft::{
     storage::{EntryResponder, RaftStateMachine},
 };
 use sha2::Digest;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use takt_core::{BudgetConfig, CutHeader, ShardId, ShardState};
 use tempfile::{NamedTempFile, TempPath};
@@ -100,6 +102,10 @@ struct Files {
     shard: ShardId,
     dir: PathBuf,
     publication: Arc<Mutex<()>>,
+    // OpenRaft spawns builders independently. A blocking publication may
+    // outlive even its builder future. Retain a reader until the last file
+    // operation exits so neither the WAL owner nor the volume lock retires.
+    _volume: Option<TaktLogStore<LocalDisk>>,
 }
 fn position(meta: &Meta) -> io::Result<String> {
     let id = meta.last_log_id.ok_or_else(bad)?;
@@ -216,17 +222,48 @@ impl TaktStateMachine {
     pub fn open(root: &Path, budget: BudgetConfig, link: Link) -> io::Result<(Self, ShardState)> {
         Self::open_shard(root, ShardId(1), budget, link)
     }
+
+    /// Open a local replica with the same lifetime as its WAL. Shutdown of
+    /// the WAL owner also waits for outstanding snapshot file operations.
+    pub fn open_replica(
+        log: &TaktLogStore<LocalDisk>,
+        budget: BudgetConfig,
+        link: Link,
+    ) -> io::Result<(Self, ShardState)> {
+        let (shard, dir) = log.snapshot_location()?;
+        Self::recover(
+            Files {
+                shard,
+                dir,
+                publication: Default::default(),
+                _volume: Some(log.clone()),
+            },
+            budget,
+            link,
+        )
+    }
+
+    /// Open a state machine with caller-managed directory ownership.
     pub fn open_shard(
         root: &Path,
         shard: ShardId,
         budget: BudgetConfig,
         link: Link,
     ) -> io::Result<(Self, ShardState)> {
-        let files = Files {
-            shard,
-            dir: snapshot_dir(root, shard)?,
-            publication: Default::default(),
-        };
+        Self::recover(
+            Files {
+                shard,
+                dir: snapshot_dir(root, shard)?,
+                publication: Default::default(),
+                _volume: None,
+            },
+            budget,
+            link,
+        )
+    }
+
+    fn recover(files: Files, budget: BudgetConfig, link: Link) -> io::Result<(Self, ShardState)> {
+        let shard = files.shard;
         if !files.dir.is_dir() {
             LocalDisk.create_dir(&files.dir)?;
         }

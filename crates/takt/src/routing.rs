@@ -1,19 +1,51 @@
 use super::*;
 use prost::Message;
-use std::collections::HashMap;
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use takt_proto::route::Route;
 use wire::cluster_service_client::ClusterServiceClient;
 
+// A redirect advances one destination only. A delayed discovery response
+// can still populate unrelated shards without rolling that destination back.
+#[derive(Clone, Copy)]
+struct Destination {
+    seed: usize,
+    epoch: u64,
+}
+
 #[derive(Default)]
 struct Table {
     epoch: u64,
     total: u32,
-    leaders: HashMap<u32, usize>,
-    pools: HashMap<String, usize>,
+    leaders: HashMap<u32, Destination>,
+    pools: HashMap<String, Destination>,
+}
+
+#[derive(PartialEq, Eq)]
+enum RouteUpdate {
+    Stale,
+    Unchanged,
+    Moved,
+}
+
+impl Table {
+    fn set_leader(&mut self, shard: u32, target: Destination) -> RouteUpdate {
+        if self.epoch > target.epoch
+            || self
+                .leaders
+                .get(&shard)
+                .is_some_and(|current| current.epoch > target.epoch)
+        {
+            return RouteUpdate::Stale;
+        }
+        match self.leaders.insert(shard, target) {
+            Some(old) if old.seed == target.seed => RouteUpdate::Unchanged,
+            _ => RouteUpdate::Moved,
+        }
+    }
 }
 
 struct Routes {
@@ -23,13 +55,15 @@ struct Routes {
     changes: tokio::sync::watch::Sender<()>,
 }
 
-#[derive(Clone)]
 /// Cloneable client with a shared topology cache and configured seed allowlist.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct RemoteClient(Arc<Routes>, pub(crate) u32);
+
 /// Control RPCs with typed routing and operation-specific replay rules.
 #[non_exhaustive]
 pub struct RoutedControl(RemoteClient);
+
 impl RemoteClient {
     /// Connect to one endpoint URI.
     pub async fn connect(addr: impl Into<String>) -> Result<Self> {
@@ -124,10 +158,19 @@ impl RemoteClient {
             return false;
         };
         let mut table = self.table();
-        if h.topology_epoch < table.epoch || h.shard_id != self.1 {
+        let epoch = h.topology_epoch;
+        if h.shard_id != self.1
+            || epoch < table.epoch
+            || table
+                .pools
+                .get(pool)
+                .is_some_and(|target| epoch < target.epoch)
+        {
             return false;
         }
-        table.pools.insert(pool.to_owned(), idx);
+        table
+            .pools
+            .insert(pool.to_owned(), Destination { seed: idx, epoch });
         true
     }
 
@@ -135,8 +178,7 @@ impl RemoteClient {
         self.table()
             .leaders
             .get(&self.1)
-            .copied()
-            .unwrap_or_default()
+            .map_or(0, |target| target.seed)
     }
 
     pub(crate) fn current(&self) -> RpcChannel {
@@ -144,7 +186,7 @@ impl RemoteClient {
     }
 
     pub(crate) fn owner(&self, pool: &str) -> RpcChannel {
-        let idx = self.table().pools.get(pool).copied();
+        let idx = self.table().pools.get(pool).map(|target| target.seed);
         self.channel(idx.unwrap_or_else(|| self.selected()))
     }
 
@@ -201,46 +243,49 @@ impl RemoteClient {
         let Some(id) = self.0.seeds.iter().position(|(s, _)| s == addr) else {
             return false;
         };
-        let mut table = self.table();
-        if epoch < table.epoch {
-            return false;
-        }
-        if table.leaders.insert(shard_id, id) != Some(id) {
+        let update = self
+            .table()
+            .set_leader(shard_id, Destination { seed: id, epoch });
+        if update == RouteUpdate::Moved {
             self.0.changes.send_replace(());
         }
-        true
+        update != RouteUpdate::Stale
     }
 
-    fn learn(&self, t: wire::ClusterTopology) {
-        let mut table = self.table();
-        if t.epoch < table.epoch {
-            return;
-        }
-        table.epoch = t.epoch;
-        table.total = t.total_shards.clamp(1, 128);
-        let nodes = t
+    fn learn(&self, topology: wire::ClusterTopology) {
+        let epoch = topology.epoch;
+        // Resolve addresses before locking. Only configured seeds are eligible.
+        let nodes: HashMap<_, _> = topology
             .nodes
             .iter()
-            .filter(|n| n.node_id != 0)
-            .filter_map(|n| {
+            .filter(|node| node.node_id != 0)
+            .filter_map(|node| {
                 self.0
                     .seeds
                     .iter()
-                    .position(|(s, _)| s == &n.client_addr)
-                    .map(|i| (n.node_id, i))
+                    .position(|(addr, _)| addr == &node.client_addr)
+                    .map(|seed| (node.node_id, Destination { seed, epoch }))
             })
-            .collect::<HashMap<_, _>>();
+            .collect();
+        let mut table = self.table();
+        if epoch < table.epoch {
+            return;
+        }
+        table.epoch = epoch;
+        table.total = topology.total_shards.clamp(1, 128);
         let mut changed = false;
-        for s in t.shards {
-            if let Some(&i) = nodes.get(&s.leader_node_id) {
-                changed |= table.leaders.insert(s.shard_id, i) != Some(i);
+        for route in topology.shards {
+            if let Some(&target) = nodes.get(&route.leader_node_id) {
+                changed |= table.set_leader(route.shard_id, target) == RouteUpdate::Moved;
             }
         }
-        table.pools = t
-            .pool_owners
-            .into_iter()
-            .filter_map(|(p, id)| nodes.get(&id).map(|&i| (p, i)))
-            .collect();
+        table.pools.retain(|_, target| target.epoch > epoch);
+        for (pool, owner) in topology.pool_owners {
+            if let Some(&target) = nodes.get(&owner) {
+                table.pools.entry(pool).or_insert(target);
+            }
+        }
+        drop(table);
         if changed {
             self.0.changes.send_replace(());
         }
@@ -619,5 +664,50 @@ mod tests {
             .await
             .unwrap();
         assert!(futures_util::FutureExt::now_or_never(stayed).is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_discovery_cannot_undo_a_newer_redirect() {
+        let client = undiscovered().await;
+        assert!(client.accept(1, 7, SECOND));
+        assert!(client.redirect_pool("p", &redirect(1)));
+        client.learn(wire::ClusterTopology {
+            epoch: 6,
+            total_shards: 2,
+            nodes: vec![
+                wire::NodeInfo {
+                    node_id: 1,
+                    client_addr: "127.0.0.1:1".into(),
+                    ..Default::default()
+                },
+                wire::NodeInfo {
+                    node_id: 2,
+                    client_addr: SECOND.into(),
+                    ..Default::default()
+                },
+            ],
+            shards: vec![
+                wire::ShardRoute {
+                    shard_id: 1,
+                    leader_node_id: 1,
+                    ..Default::default()
+                },
+                wire::ShardRoute {
+                    shard_id: 2,
+                    leader_node_id: 2,
+                    ..Default::default()
+                },
+            ],
+            pool_owners: [("p".to_owned(), 1)].into(),
+            ..Default::default()
+        });
+        assert_eq!(client.selected(), 1);
+        assert!(!client.accept(1, 6, "127.0.0.1:1"));
+        assert_eq!(client.group(2).selected(), 1);
+        assert_eq!(client.total(), 2);
+        assert_eq!(
+            client.table().pools.get("p").map(|target| target.seed),
+            Some(1)
+        );
     }
 }

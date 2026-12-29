@@ -291,3 +291,10 @@ or cancellation must use the submission key in a multi-shard cluster. Helpers
 without routing information fail closed when the topology has multiple shards.
 Policy writes use an explicit shard number. Handler diagnostics record safe
 error classifications only. Raw application errors can contain request data.
+
+During Rust worker shutdown the session continues to receive acknowledgements
+and cancellations while a pending send waits for capacity. A peer that stops
+making progress for three negotiated heartbeat intervals during drain is
+treated as disconnected. This bounds a stalled transport without imposing a
+fixed deadline on handlers whose stream remains responsive. The outcome of
+an unacknowledged completion remains ambiguous.

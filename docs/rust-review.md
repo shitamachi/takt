@@ -53,3 +53,24 @@ scrapes=$(mktemp -d "$TMPDIR/scrapes.XXXXXX")
 (cd sdks/go && TAKT_CONSOLE="$scrapes" go test -race -timeout 10m -count=1 -run '^TestConsole$' -v)
 python3 observability/verify.py "$scrapes"/*.prom
 ```
+
+## Follow-up review of fb5a016 and caa3f9c
+
+The review traced task ownership and cancellation across the actor, storage and SDK boundaries. Eight new regression tests reproduced failures on the original paths. The fixes cover the following cases.
+
+- A compound [governor](../crates/takt-governor/tests/governor.rs) request could consume a wakeup while waiting for another pool. The first pool now hands capacity to the next waiter. A failed half-open probe rearms existing waiters even when the blocking reason stays the same.
+- A completed wait could resume a replacement subscription. The actor matches Tokio task IDs and consumes cancelled joins. The [session pump](../crates/takt-cluster/src/hub/stream.rs) owns registration through disconnect so losing the registration reply cannot strand credits.
+- Rolling restarts exposed two server drain timeouts. Node drain now stops new registrations and topology watches, queues final completion acknowledgements and closes idle streams. The [session tests](../crates/takt-cluster/tests/session.rs) check the order of the last acknowledgement and EOF.
+- Cancelling embedded shutdown could detach a worker. The SDK keeps the join handle until completion. Remote stop interrupts discovery, route changes interrupt registration and stale discovery responses cannot undo newer redirects. The [worker tests](../crates/takt/src/worker/tests.rs) cover stalled reads and writes during drain. See [shutdown semantics](embedded-rust.md) before retrying unacknowledged work.
+- The [Raft writer](../crates/takt-storage/src/raft/log.rs) reserves queue space before collecting entries. The bound is 64 requests per writer and individual sizes vary. Cancellation before admission fails the callback. The writer owns an admitted callback until completion. A blocking snapshot publisher retains the volume lock even if its caller is cancelled.
+
+The [Go deployment fixture](../sdks/go/multi_test.go) registered process cleanup before creating temporary directories. Go runs cleanups in reverse order, so tests could pass while a live writer lost its directory. Cleanup now waits for every child process before the directory is removed.
+
+### Follow-up checks
+
+The commands under [Reproduce](#reproduce) ran on the same local machine. The Rust workspace passed 116 tests including 12 new regressions, with 1,024 proptest cases, 1,000 standalone seeds and 2,000 HA seeds. The rolling restart rerun logged no drain deadline warnings. Formatting, strict Clippy, rustdoc, Go vet and race tests, the CLI smoke test and all six UI tests passed.
+
+- After SIGKILL the next term dispatched in 917.54 ms and in 1,000.10 ms on the final Go rerun. The lagging voter installed snapshot index 5,563 in 397.67 ms. All three replicas agreed on SHA-256 `25c8648c17b06aa2f46b27b0986fb3d8875e64ba01b6d7a5d315bf23b0ef26bc` for 333,673 monitors in this run.
+- The standalone benchmark used 117.95 MiB live RSS and sampled up to 122.48 MiB under load. The 120 QPS estimate was 1.1104 GiB/day. Fresh process recovery with 10,000 tail frames took 0.2205 s. Snapshot commit p99 was 2.766 ms at 2,007 QPS and 4.124 ms at 5,014 QPS with zero drops and zero capture turns of 1 ms or more.
+- The readiness predicate allocated zero times. Loopback p99 was 75.834 µs over 1,000 requests.
+- The final 1-to-16 shard run went from 100.84 to 426.33 admissions/s (4.228×). The console returned 200 monitors in 0.568 ms. The slowest sampled management call took 6.825 ms. Three scrapes verified 3 dashboards, 28 targets and 29 panel metrics. The final Go, console and scaling logs contained no storage writer failures or server drain timeouts.

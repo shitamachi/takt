@@ -254,7 +254,8 @@ impl cluster_service_server::ClusterService for Discovery {
         };
         let (tx, rx) = mpsc::channel(4);
         let mut last = r.into_inner().since_epoch;
-        self.cluster.scope.background(async move {
+        let draining = self.cluster.scope.draining.clone();
+        let watch = async move {
             loop {
                 let epoch = *changes.borrow_and_update();
                 if epoch > last {
@@ -269,6 +270,10 @@ impl cluster_service_server::ClusterService for Discovery {
                     result = changes.changed() => if result.is_err() { break; },
                 }
             }
+        };
+        self.cluster.scope.background(async move {
+            // This also interrupts a send blocked by a slow subscriber.
+            draining.run_until_cancelled(watch).await;
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }

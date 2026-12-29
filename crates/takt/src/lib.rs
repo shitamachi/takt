@@ -163,7 +163,9 @@ impl EmbeddedEngine {
     /// Drain handlers and wait for the local storage writers to exit.
     pub async fn shutdown(mut self) -> Result<()> {
         self.stop.cancel();
-        let drain = if let Some(task) = self.task.take() {
+        // Retain ownership across the await. If the caller cancels shutdown,
+        // Drop must still be able to abort a worker stalled in a handler.
+        let drain = if let Some(task) = self.task.as_mut() {
             task.await.unwrap_or(Err(Error::Interrupted))
         } else {
             Ok(())
@@ -176,7 +178,7 @@ impl EmbeddedEngine {
 impl Drop for EmbeddedEngine {
     fn drop(&mut self) {
         self.stop.cancel();
-        if let Some(task) = self.task.take() {
+        if let Some(task) = &self.task {
             task.abort();
         }
     }

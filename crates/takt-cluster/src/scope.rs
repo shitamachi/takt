@@ -9,6 +9,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
+    // Close discovery streams and reject new registrations while active
+    // sessions can still submit completions and await durable replies.
+    pub draining: CancellationToken,
     pub cancel: CancellationToken,
     pub tasks: TaskTracker,
     failed: Arc<AtomicBool>,

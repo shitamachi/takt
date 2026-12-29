@@ -162,3 +162,60 @@ async fn full_wal_defers_dispatch_and_disconnect_until_snapshot_publication() {
     .unwrap();
     e.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelled_registration_retires_accepted_credits_without_a_heartbeat_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(Config::new(dir.path())).await.unwrap();
+    let (input, stream) = mpsc::channel(1);
+    input
+        .try_send(Ok(WorkerFrame {
+            payload: Some(W::Register(WorkerRegister {
+                worker_id: "client".into(),
+                kinds: vec!["task".into()],
+                max_credits: 16,
+                ..Default::default()
+            })),
+        }))
+        .unwrap();
+
+    // The actor accepts the registration while the RPC is not being polled.
+    let mut registration = Box::pin(engine.session_stream(ReceiverStream::new(stream)));
+    assert!(futures_util::FutureExt::now_or_never(registration.as_mut()).is_none());
+    let wait_for = async |count| {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.call(|actor| Ok(actor.hub.stats().2)).await.unwrap() != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for(16).await;
+    drop(registration);
+    wait_for(0).await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_wait_result_cannot_resume_a_replacement_subscription() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::open(Config::new(root.path())).await.unwrap();
+    engine
+        .call(|actor| {
+            let entity = Entity::Job(c::JobId(c::Uuid::from_u128(1)));
+            let stale = actor.waits.spawn(async move { entity });
+            let current = actor.waits.spawn(std::future::pending());
+            let id = current.id();
+            actor
+                .hub
+                .pending
+                .insert(entity, (Blocked::Jobs(KindId(0)), current));
+            actor.resume_waiter(stale.id(), entity);
+            assert_eq!(actor.hub.pending.get(&entity).unwrap().1.id(), id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+}

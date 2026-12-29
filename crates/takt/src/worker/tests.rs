@@ -116,3 +116,72 @@ async fn bad_report_does_not_strand_remaining_grants() {
     governor.close(key);
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelling_embedded_shutdown_does_not_detach_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Engine::open(EmbeddedConfig::new(dir.path())).await.unwrap();
+    let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending().await
+    });
+    let engine = EmbeddedEngine {
+        local: local.clone(),
+        task: Some(task),
+        stop: CancellationToken::new(),
+    };
+    // Poll through the first join, then cancel the shutdown future.
+    assert!(futures_util::FutureExt::now_or_never(engine.shutdown()).is_none());
+    tokio::time::timeout(Duration::from_secs(1), dropped)
+        .await
+        .unwrap()
+        .unwrap_err();
+    local.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_during_initial_discovery_does_not_wait_for_the_rpc_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seed = format!("http://{}", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let worker = RemoteWorker::seeds([seed.clone(), seed]);
+    let task = tokio::spawn(worker.run(stop.clone()));
+    let _connection = listener.accept().await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_millis(100), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_interrupts_stalled_transport_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Engine::open(EmbeddedConfig::new(dir.path())).await.unwrap();
+    for saturated in [false, true] {
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(16);
+        if saturated {
+            while tx.try_send(wire::WorkerFrame::default()).is_ok() {}
+        }
+        let session = Worker::default().drive(
+            Transport::Local(local.clone()),
+            stop.clone(),
+            tx,
+            Box::pin(tokio_stream::pending()),
+            100,
+        );
+        tokio::pin!(session);
+        assert!(futures_util::FutureExt::now_or_never(session.as_mut()).is_none());
+        stop.cancel();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_millis(500), session)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::Interrupted)));
+        assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+    local.shutdown().await.unwrap();
+}

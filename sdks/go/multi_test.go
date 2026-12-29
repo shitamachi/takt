@@ -56,6 +56,7 @@ func (d *deployment) stop(i int, grace bool) {
 		must(d.t, err)
 	case <-time.After(20 * time.Second):
 		_ = cmd.Process.Kill()
+		<-ch
 		d.t.Fatal("shutdown timeout")
 	}
 }
@@ -72,7 +73,6 @@ func deploy(t *testing.T, total int, policies string) *deployment {
 }
 func deployWithControl(t *testing.T, total int, policies, key string, prepare func([]string)) *deployment {
 	d := &deployment{t: t, bin: daemon(t), procs: make([]*exec.Cmd, 3)}
-	t.Cleanup(d.close)
 	a := endpoints(t, 9)
 	d.probes = a[6:]
 	tls := peerTLS(t)
@@ -105,6 +105,9 @@ members=[%s]
 	if prepare != nil {
 		prepare(d.dirs)
 	}
+	// Cleanup runs in reverse order. Reap every process before TempDir
+	// removes its live WAL and snapshot directory, even on partial startup.
+	t.Cleanup(d.close)
 	for i := range 3 {
 		d.boot(i)
 	}

@@ -17,6 +17,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
+
 /// Settings shared by standalone and replicated nodes.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -301,11 +302,17 @@ impl Engine {
         let tasks = scope.tasks.clone();
         tasks.spawn(async move {
             actor.run(rx, &scope.cancel).await;
-            actor.waits.shutdown().await;
-            if let Some(raft) = &actor.port.raft
-                && raft.shared.shutdown().await.is_err()
-            {
+            if !scope.cancel.is_cancelled() && actor.stopping.is_none() {
                 scope.fail();
+            }
+            actor.waits.shutdown().await;
+            if let Some(raft) = actor.port.raft.take() {
+                // Snapshot encoders can be waiting in blocking_recv. Release
+                // their replies before scheduling any teardown on that pool.
+                drop(raft.rx);
+                if raft.shared.shutdown().await.is_err() {
+                    scope.fail();
+                }
             }
             let done = actor.stopping.take();
             // Standalone storage joins its dedicated snapshot and WAL threads on drop.
@@ -368,6 +375,7 @@ impl Engine {
     /// Stop granting leases, allow existing streams to finish, then signal
     /// the caller. The caller sets the grace interval before forced shutdown.
     pub async fn drain(&self) -> Result<()> {
+        self.scope.draining.cancel();
         if let Some(groups) = &self.fleet {
             let results =
                 futures_util::future::join_all(groups.values().map(Self::drain_one)).await;
@@ -560,6 +568,9 @@ impl Actor {
         if self.hub.stats().1 == 0
             && let Some(done) = self.drain.take()
         {
+            // All final acknowledgements are already in the outbound queues.
+            // Drop senders so active and idle streams can drain them to EOF.
+            self.fence_sessions();
             let _ = done.send(Ok(()));
         }
         let mut wake = self.hub.next_timer();
@@ -586,7 +597,10 @@ impl Actor {
                 stop,
                 reply,
             } => {
-                let _ = reply.send(self.register(registration, output, stop).await);
+                // An abandoned reconnect must not evict a healthy session.
+                if !output.is_closed() && !reply.is_closed() {
+                    let _ = reply.send(self.register(registration, output, stop).await);
+                }
             }
             ActorCmd::Frames {
                 session_id,
@@ -600,7 +614,7 @@ impl Actor {
             }
             ActorCmd::Inspect(inspect) => inspect(self),
             ActorCmd::Mutate(mutate) => mutate(self).await,
-            ActorCmd::Drain(done) if self.quiescing => {
+            ActorCmd::Drain(done) if self.drain.is_some() => {
                 let _ = done.send(Err(CoreError::Conflict.into()));
             }
             ActorCmd::Drain(done) => {
@@ -664,7 +678,15 @@ impl Actor {
                     Some(command) => self.handle(command).await,
                     None => break,
                 },
-                Some(Ok(entity)) = self.waits.join_next(), if !self.waits.is_empty() => self.wake_entity(entity),
+                Some(result) = self.waits.join_next_with_id(), if !self.waits.is_empty() => {
+                    // A cancelled join must still finish this turn. Disabling
+                    // the branch on Err can strand a second, ready waiter.
+                    match result {
+                        Ok((id, entity)) => self.resume_waiter(id, entity),
+                        Err(error) if error.is_cancelled() => {}
+                        Err(_) => break,
+                    }
+                }
                 _ = async {
                     match wake {
                         Some(t) if t <= Instant::now() => tokio::task::yield_now().await,

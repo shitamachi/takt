@@ -461,3 +461,28 @@ async fn invalid_acquire_mode_and_missing_fence_are_counted() {
     assert!(e.probes.render().contains("takt_rpc_requests_total{service=\"governor\",method=\"acquire_batch\",code=\"InvalidArgument\"} 2"));
     e.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn node_drain_delivers_the_last_ack_and_ends_idle_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(&dir)).await.unwrap();
+    let mut active = Stream::start(&engine, "active").await;
+    submit(&engine, 1, 5000).await;
+    let dispatch = active.dispatch().await;
+    let idle = Stream::start(&engine, "idle").await;
+    let mut drain = std::pin::pin!(engine.drain());
+    assert!(timeout(SHORT, &mut drain).await.is_err());
+    active.complete(&dispatch, 1).await;
+    timeout(LONG, drain).await.unwrap().unwrap();
+    assert!(matches!(active.recv().await, E::CompleteAck(_)));
+    for mut stream in [active, idle] {
+        assert!(
+            timeout(Duration::from_secs(1), stream.frames.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(engine.governor.usage()[0].used, 0);
+    engine.shutdown().await.unwrap();
+}

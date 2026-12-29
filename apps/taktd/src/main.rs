@@ -186,7 +186,7 @@ async fn serve(
         } => {}
     }
     // Keep the engine alive while both listeners stop accepting connections
-    // and send GOAWAY. Idle topology watches can outlive the grace period.
+    // and send GOAWAY. A stalled peer can still outlive the grace period.
     stop.cancel();
     match timeout(Duration::from_secs(2), serving).await {
         Ok(result) => result,

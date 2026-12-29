@@ -1,6 +1,6 @@
 # Takt
 
-[简体中文](README.zh-CN.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
+[简体中文](README.zh-CN.md) · [Quickstart](docs/quickstart.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [v0.1.1 release checks](docs/v0.1.1.md)
 
 Takt is a pure-Rust, high-density durable scheduler and resource-governed distributed dispatch engine. Run it embedded inside a Tokio application, as a single daemon, or as a Multi-Raft replicated cluster. Workers advertise execution kinds and credits over a bidirectional gRPC stream; the engine commits a fenced lease before dispatch and rejects stale completions after leadership changes.
 
@@ -42,4 +42,4 @@ Open [the local console](http://127.0.0.1:7234) and run `target/release/takt-cli
 
 On a local Apple silicon host, 333,673 policy-driven monitors used 117.95 MiB live RSS in the storage benchmark, with 1.11 GiB/day logical WAL at 120 QPS and 0.22 s cold recovery (with 10,000 tail frames). In the three-process, 16-data-shard console test, a 200-row monitor page took 0.57 ms and aggregate admission scaled 4.23× from 1 to 16 shards. See [benchmarks](docs/benchmarks.md), [Rust review](docs/rust-review.md), and the [Phase 3 report](docs/phase3.md).
 
-The [RFCs](docs/rfc) describe the invariants, [Protobuf](proto/takt/v1/takt.proto) defines the wire contract, and [AGENTS.md](AGENTS.md) lists the engineering gates. Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+The [RFCs](docs/rfc) describe the invariants, [Protobuf](crates/takt-proto/proto/takt/v1/takt.proto) defines the wire contract, and [AGENTS.md](AGENTS.md) lists the engineering gates. Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

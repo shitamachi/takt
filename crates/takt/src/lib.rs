@@ -15,10 +15,9 @@
 //! ```no_run
 //! # async fn example(spec: takt::JobSpec) -> takt::Result<()> {
 //! let client = takt::RemoteClient::connect("http://127.0.0.1:7233").await?;
-//! let id = spec.id.clone();
-//! let key = spec.shard_key.clone();
+//! let job = takt::JobRef::from(&spec);
 //! client.submit_job(spec).await?;
-//! let view = client.job_with_key(&id, &key).await?;
+//! let view = client.get_job(job).await?;
 //! # let _ = view;
 //! # Ok(()) }
 //! ```
@@ -26,19 +25,42 @@
 #![warn(missing_debug_implementations, missing_docs)]
 
 use std::{pin::Pin, sync::Arc};
-pub use takt_cluster::{Config as EmbeddedConfig, Engine};
-use takt_sdk::bridge::{Frames, LocalBackend, LocalWorker, WorkerInput, start_local};
+pub use takt_cluster::{Config as EmbeddedConfig, Engine, Error as EngineError};
+use takt_sdk::bridge::{Frames, LocalBackend, WorkerConfig, WorkerInput, start_local};
 pub use takt_sdk::{
-    Bytes, Cadence, CallOutcome, CancellationToken, Error, ExecutionContext, ExecutionSpec,
-    GovernorClient, Grant, Handler, JobSpec, MonitorSpec, Outcome, RemoteClient, RemoteWorker,
-    ResourceCallDemand, ResourcePoolPolicy, Result, RoutedControl, RpcChannel, SchedulePolicy,
-    wire,
+    Bytes, Cadence, CallOutcome, CancellationToken, DataShardId, Error, ExecutionContext,
+    ExecutionSpec, GovernorClient, Grant, Handler, JobRef, JobSpec, LocalFailure, MonitorRef,
+    MonitorSpec, Outcome, RemoteClient, RemoteWorker, ResourceCallDemand, ResourcePoolPolicy,
+    Result, RoutedControl, RpcChannel, SchedulePolicy, wire,
 };
+pub use takt_storage::StorageError;
 use tonic::{Request, Status};
 use wire::control_service_server::ControlService;
 
-fn map_engine(error: takt_cluster::Error) -> Error {
-    Error::from(Status::from(error))
+fn map_engine(error: EngineError) -> Error {
+    use StorageError as Storage;
+    let kind = match error {
+        EngineError::Storage(Storage::Locked) => LocalFailure::Locked,
+        EngineError::Storage(Storage::Identity) => LocalFailure::Identity,
+        EngineError::Storage(Storage::Corrupted) => LocalFailure::Corrupted,
+        EngineError::Storage(Storage::Io(kind)) => LocalFailure::Io(kind),
+        EngineError::Storage(Storage::Fenced) => LocalFailure::Fenced,
+        EngineError::Storage(Storage::StoragePressure) => LocalFailure::StoragePressure,
+        EngineError::Storage(Storage::Busy | Storage::Interrupted) => LocalFailure::Busy,
+        EngineError::Storage(Storage::Invalid | Storage::TooLarge)
+        | EngineError::Governor(takt_governor::Error::Invalid) => LocalFailure::Invalid,
+        EngineError::Closed => LocalFailure::Closed,
+        _ => LocalFailure::Other,
+    };
+    Error::Local {
+        kind,
+        source: Box::new(error),
+    }
+}
+
+// Resource hints have the same public meaning in both transports.
+fn map_governor(error: takt_governor::Error) -> Error {
+    Error::from(Status::from(EngineError::from(error)))
 }
 
 struct LocalEngine(Engine);
@@ -62,7 +84,7 @@ impl LocalBackend for LocalEngine {
                 .governor
                 .acquire_batch(key, demands, wait)
                 .await
-                .map_err(|e| map_engine(takt_cluster::Error::from(e)))
+                .map_err(map_governor)
         })
     }
 
@@ -76,14 +98,11 @@ impl LocalBackend for LocalEngine {
         self.0
             .governor
             .report(key, pool, ticket, outcome)
-            .map_err(|e| map_engine(takt_cluster::Error::from(e)))
+            .map_err(map_governor)
     }
 
     fn release(&self, key: takt_governor::LeaseKey, pool: &str) -> Result<()> {
-        self.0
-            .governor
-            .release(key, pool)
-            .map_err(|e| map_engine(takt_cluster::Error::from(e)))
+        self.0.governor.release(key, pool).map_err(map_governor)
     }
 }
 
@@ -93,7 +112,7 @@ impl LocalBackend for LocalEngine {
 #[non_exhaustive]
 pub struct Builder {
     config: EmbeddedConfig,
-    worker: LocalWorker,
+    worker: WorkerConfig,
 }
 
 impl std::fmt::Debug for Builder {
@@ -147,13 +166,20 @@ impl Builder {
 
     /// Recover local storage and start any configured handlers.
     pub async fn build(self) -> Result<EmbeddedEngine> {
+        self.worker.validate()?;
         let local = Engine::open(self.config).await.map_err(map_engine)?;
         let stop = CancellationToken::new();
         let task = if self.worker.is_empty() {
             None
         } else {
             let backend: Arc<dyn LocalBackend> = Arc::new(LocalEngine(local.clone()));
-            let run = start_local(self.worker, backend, stop.clone()).await?;
+            let run = match start_local(self.worker, backend, stop.clone()).await {
+                Ok(run) => run,
+                Err(error) => {
+                    local.shutdown().await.map_err(map_engine)?;
+                    return Err(error);
+                }
+            };
             Some(tokio::spawn(run))
         };
         Ok(EmbeddedEngine { local, task, stop })
@@ -210,15 +236,10 @@ impl EmbeddedEngine {
         shard_id: u32,
         policy: SchedulePolicy,
     ) -> Result<wire::MutationReceipt> {
-        if shard_id == 0 {
-            return Err(Error::Invalid);
-        }
+        let shard = DataShardId::try_from(shard_id)?;
         Ok(self
             .local
-            .put_policy(Request::new(wire::PutPolicyRequest {
-                policy: Some(policy),
-                shard_id,
-            }))
+            .put_policy(Request::new(shard.policy_request(policy)))
             .await?
             .into_inner())
     }
@@ -258,13 +279,14 @@ impl EmbeddedEngine {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::MonitorDetail> {
+        self.get_monitor(MonitorRef::new(id, shard_key)).await
+    }
+
+    /// Read a monitor using its original identity and routing key.
+    pub async fn get_monitor(&self, entity: MonitorRef) -> Result<wire::MonitorDetail> {
         Ok(self
             .local
-            .get_monitor(Request::new(wire::GetMonitorRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-                consistency: wire::Consistency::Linearizable as i32,
-            }))
+            .get_monitor(Request::new(entity.read()))
             .await?
             .into_inner())
     }
@@ -289,12 +311,14 @@ impl EmbeddedEngine {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::MutationReceipt> {
+        self.cancel(JobRef::new(id, shard_key)).await
+    }
+
+    /// Cancel a job on the shard that accepted it.
+    pub async fn cancel(&self, entity: JobRef) -> Result<wire::MutationReceipt> {
         Ok(self
             .local
-            .cancel_job(Request::new(wire::CancelJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .cancel_job(Request::new(entity.cancel()))
             .await?
             .into_inner())
     }
@@ -310,13 +334,14 @@ impl EmbeddedEngine {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::JobView> {
+        self.get_job(JobRef::new(id, shard_key)).await
+    }
+
+    /// Read a job using its original identity and routing key.
+    pub async fn get_job(&self, entity: JobRef) -> Result<wire::JobView> {
         Ok(self
             .local
-            .get_job(Request::new(wire::GetJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-                consistency: wire::Consistency::Linearizable as i32,
-            }))
+            .get_job(Request::new(entity.read()))
             .await?
             .into_inner())
     }
@@ -329,10 +354,7 @@ impl EmbeddedEngine {
     ) -> Result<wire::MutationReceipt> {
         Ok(self
             .local
-            .acknowledge_failure(Request::new(wire::AcknowledgeJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .acknowledge_failure(Request::new(JobRef::new(id, shard_key).acknowledge()))
             .await?
             .into_inner())
     }
@@ -345,10 +367,7 @@ impl EmbeddedEngine {
     ) -> Result<wire::MutationReceipt> {
         Ok(self
             .local
-            .acknowledge_terminal(Request::new(wire::AcknowledgeJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .acknowledge_terminal(Request::new(JobRef::new(id, shard_key).acknowledge()))
             .await?
             .into_inner())
     }
@@ -368,122 +387,32 @@ impl Drop for EmbeddedEngine {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use takt_sdk::bridge::local_governor;
-    use tokio::sync::mpsc;
-    use tokio_stream::wrappers::ReceiverStream;
-    use wire::engine_frame::Payload as E;
 
-    fn token() -> wire::FencingToken {
-        wire::FencingToken {
-            shard_id: 1,
-            term: 1,
-            log_index: 1,
-            attempt: 1,
+    #[test]
+    fn storage_errors_retain_recovery_decisions_and_sources() {
+        use StorageError as Storage;
+        use std::{error::Error as _, io::ErrorKind};
+
+        for (error, expected) in [
+            (Storage::Corrupted, LocalFailure::Corrupted),
+            (Storage::Fenced, LocalFailure::Fenced),
+            (
+                Storage::Io(ErrorKind::PermissionDenied),
+                LocalFailure::Io(ErrorKind::PermissionDenied),
+            ),
+            (Storage::StoragePressure, LocalFailure::StoragePressure),
+            (Storage::Busy, LocalFailure::Busy),
+            (Storage::Interrupted, LocalFailure::Busy),
+            (Storage::TooLarge, LocalFailure::Invalid),
+            (Storage::Invalid, LocalFailure::Invalid),
+        ] {
+            let mapped = map_engine(EngineError::Storage(error));
+            assert!(matches!(mapped, Error::Local { kind, .. } if kind == expected));
+            assert!(matches!(
+                mapped.source().unwrap().downcast_ref::<EngineError>(),
+                Some(EngineError::Storage(actual)) if *actual == error
+            ));
         }
-    }
-
-    struct WaitCancel(CancellationToken);
-    impl Handler for WaitCancel {
-        type Error = Error;
-        async fn execute(&self, ctx: ExecutionContext, _: Bytes) -> Result<Outcome> {
-            ctx.cancellation().cancelled().await;
-            self.0.cancel();
-            Ok(Outcome::completed())
-        }
-    }
-
-    #[tokio::test]
-    async fn saturated_output_still_delivers_cancellation() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = EmbeddedEngine::builder()
-            .data_dir(dir.path())
-            .build()
-            .await
-            .unwrap();
-        let cancelled = CancellationToken::new();
-        let mut worker = LocalWorker::default();
-        worker.insert_handler("work", WaitCancel(cancelled.clone()));
-        let (output, _blocked) = mpsc::channel(1);
-        output.try_send(wire::WorkerFrame::default()).unwrap();
-        let (input, frames) = mpsc::channel(2);
-        let backend: Arc<dyn LocalBackend> = Arc::new(LocalEngine(engine.local.clone()));
-        let task = tokio::spawn(worker.drive_local(
-            backend,
-            CancellationToken::new(),
-            output,
-            Box::pin(ReceiverStream::new(frames)),
-            1,
-        ));
-        let dispatch = E::Dispatch(wire::EngineDispatch {
-            lease_id: 1,
-            kind: "work".into(),
-            fencing_token: Some(token()),
-            ..Default::default()
-        });
-        let cancel = E::Cancel(wire::EngineCancel {
-            lease_id: 1,
-            ..Default::default()
-        });
-        for payload in [dispatch, cancel] {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            input
-                .send(Ok(wire::EngineFrame {
-                    payload: Some(payload),
-                }))
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(1), cancelled.cancelled())
-            .await
-            .unwrap();
-        drop(input);
-        assert!(matches!(task.await.unwrap(), Err(Error::Interrupted)));
-        engine.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn bad_report_does_not_strand_remaining_grants() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut pool = ResourcePoolPolicy::rate_limited(1, 0, 0);
-        pool.acquire_on_charge = true;
-        let engine = EmbeddedEngine::builder()
-            .data_dir(dir.path())
-            .resource_pool("p", pool)
-            .build()
-            .await
-            .unwrap();
-        let key = takt_governor::LeaseKey {
-            id: 1,
-            token: takt_proto::decode::token(Some(token())).unwrap(),
-        };
-        let governor = &engine.local.governor;
-        governor
-            .reserve(
-                key,
-                tokio::time::Instant::now() + Duration::from_secs(5),
-                &[],
-            )
-            .unwrap();
-        let backend: Arc<dyn LocalBackend> = Arc::new(LocalEngine(engine.local.clone()));
-        let client = local_governor(backend, key, CancellationToken::new());
-        let demand = [ResourceCallDemand::scoped("p", 1)];
-        let mut grants = client.try_acquire(&demand).await.unwrap();
-        grants.insert(
-            0,
-            Grant {
-                pool: "unknown".into(),
-                ticket: 0,
-            },
-        );
-        assert!(
-            client
-                .report_all(&grants, CallOutcome::Healthy)
-                .await
-                .is_err()
-        );
-        assert!(client.try_acquire(&demand).await.is_ok());
-        governor.close(key);
-        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -505,37 +434,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap_err();
-        local.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drain_interrupts_stalled_transport_in_both_directions() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = Engine::open(EmbeddedConfig::new(dir.path())).await.unwrap();
-        let backend: Arc<dyn LocalBackend> = Arc::new(LocalEngine(local.clone()));
-        for saturated in [false, true] {
-            let stop = CancellationToken::new();
-            let (tx, _rx) = mpsc::channel(16);
-            if saturated {
-                while tx.try_send(wire::WorkerFrame::default()).is_ok() {}
-            }
-            let session = LocalWorker::default().drive_local(
-                backend.clone(),
-                stop.clone(),
-                tx,
-                Box::pin(tokio_stream::pending()),
-                100,
-            );
-            tokio::pin!(session);
-            assert!(futures_util::FutureExt::now_or_never(session.as_mut()).is_none());
-            stop.cancel();
-            let start = tokio::time::Instant::now();
-            let result = tokio::time::timeout(Duration::from_millis(500), session)
-                .await
-                .unwrap();
-            assert!(matches!(result, Err(Error::Interrupted)));
-            assert!(start.elapsed() >= Duration::from_millis(300));
-        }
         local.shutdown().await.unwrap();
     }
 }

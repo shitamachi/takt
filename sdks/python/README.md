@@ -1,90 +1,49 @@
-# Takt Python SDK (`takt-sdk`)
+# Takt Python SDK
 
-Official async Python SDK for [Takt](../../README.md) (`asyncio` + `grpcio`).
+An async client, worker and resource governor for Python 3.10+. The SDK uses
+`grpc.aio`, `protobuf` and `xxhash`. Run each client on one event loop.
 
-## Install
+## First job
 
-```sh
-pip install takt-sdk
-# or with uv:
-uv add takt-sdk
-```
-
-Requires Python 3.10+.
-
-## Features
-
-- **Pure-Python async (`asyncio` + `grpc.aio`)**: Zero Rust or C++ toolchain required to install.
-- **Exact XXH3-64 consistent shard routing**: Matches Rust (`takt-sdk`) and Go (`sdks/go`) shard placement byte-for-byte.
-- **Topology-aware HA & Multi-Raft client**: Per-shard and per-pool redirect epoch tracking, seed allow-list for credentials, safe retry rules, and linearizable reads.
-- **Credit-paced bidirectional Worker**: Shared single `WatchTopology` stream across all shards, decoupled outbound flow control so `Cancel` frames are never blocked by backpressure, exact `asyncio.Task` cancellation, and independent bidirectional drain timeouts.
-- **Zero-leak diagnostics**: Redacted `__repr__` / `__str__` across all SDK types so tokens, payloads, and checkpoints never leak into logs or tracebacks.
-
-## Quick Example
-
-```python
-import asyncio
-import os
-import uuid
-import takt
-from takt.v1 import takt_pb2 as v1
-
-
-async def handle_refresh(inv: takt.Invocation) -> takt.Outcome:
-    grants = await inv.governor.acquire_batch([takt.Demand.scoped("shared", 1)])
-    try:
-        await inv.governor.report_all(grants, takt.CallOutcome.HEALTHY)
-    except asyncio.CancelledError:
-        raise
-    return takt.Outcome.completed()
-
-
-async def main() -> None:
-    endpoint = os.environ.get("TAKT_ENDPOINT", "127.0.0.1:7233")
-    async with takt.Client(takt.Config(address=endpoint)) as client:
-        job_id = str(uuid.uuid4())
-        await client.submit_job(
-            v1.JobSpec(
-                id=job_id,
-                shard_key="demo",
-                namespace="example",
-                idempotency_key="py-demo-1",
-                work=v1.WorkPayload(kind="refresh"),
-                execution=v1.ExecutionSpec(
-                    timeout_ms=5000,
-                    max_failures=2,
-                    fixed=v1.FixedBackoff(),
-                ),
-                retention_hold=takt.RetentionHold.RECLAIMABLE,
-            )
-        )
-        stop = asyncio.Event()
-        worker = takt.Worker(
-            client=client,
-            worker_id="py-runner-1",
-            credits=4,
-            handlers={"refresh": handle_refresh},
-        )
-        task = asyncio.create_task(worker.run(stop))
-        while True:
-            view = await client.job_with_key(job_id, "demo")
-            if view.summary.phase == v1.JOB_PHASE_SUCCEEDED:
-                break
-            await asyncio.sleep(0.05)
-        stop.set()
-        await task
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-## Development & Tests
+Install a compatible release with `python -m pip install 'takt-sdk>=0.1.1,<0.2'`.
+To use a checkout instead, run `uv sync --locked` from `sdks/python`.
+Start a local `taktd` on its default ports and run the [quickstart](examples/quickstart.py).
 
 ```sh
-cd sdks/python
-uv sync
-uv run ruff check src tests
-uv run mypy src
-TAKTD_BIN=../../target/release/taktd uv run pytest -v
+uv run --locked python examples/quickstart.py
 ```
+
+The example submits a new job on every run, starts a worker, waits up to five
+seconds for success and drains the worker on every exit. Set `TAKT_ENDPOINT`
+to override `127.0.0.1:7233`. The example needs no configured resource pool.
+
+## Connecting and processing work
+
+Use `takt.Config(address=...)` for standalone and `takt.Config(seeds=[...])`
+for HA. Only configured addresses receive credentials. Choose a unique
+`worker_id` per concurrent worker and keep it stable during reconnects.
+Each data shard grants the configured credits independently. For example,
+four credits across sixteen shards permit up to 64 concurrent callbacks.
+
+A worker watches topology once across its shard sessions. Stop via the event
+passed to `worker.run(stop)` and await that task before closing the client.
+Pending registrations stop immediately. Registered sessions drain in-flight
+handlers and wait for completion acknowledgements. If a session loses
+transport progress, an unacknowledged operation may already have committed.
+Use idempotency keys for external effects.
+
+The [SDK guide](../../docs/python-sdk.md) covers routing, governor usage,
+cancellation and typed errors.
+
+## Development and release checks
+
+From the repository root with a built release daemon and `uv` installed, run
+
+```sh
+make python-check
+PYTHON_VERSION="3.10 3.11 3.12 3.13" sdks/python/check-release.sh
+```
+
+The release check builds a wheel and uses isolated environments for both the
+lowest and highest compatible runtime dependency versions. It checks the
+external example with mypy and runs two real jobs per environment.

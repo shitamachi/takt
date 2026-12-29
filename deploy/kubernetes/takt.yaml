@@ -111,7 +111,7 @@ spec:
             - {name: runtime, mountPath: /run/takt}
       containers:
         - name: taktd
-          image: takt:0.1.0
+          image: takt:0.1.1
           args: ["--config", "/run/takt/node.toml", "--allow-insecure-bind"]
           env:
             - name: TAKT_CONTROL_TOKEN

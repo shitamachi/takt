@@ -192,9 +192,13 @@ func (r *routes) accept(h *leaderHint, pool string) bool {
 	return true
 }
 
-func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
-	if t == nil {
-		return ""
+func validTopology(t *v1.ClusterTopology) bool {
+	return t.GetTotalShards() >= 1 && t.GetTotalShards() <= 128
+}
+
+func (r *routes) learn(t *v1.ClusterTopology) {
+	if !validTopology(t) {
+		return
 	}
 	known := make(map[uint64]*grpc.ClientConn, len(t.Nodes))
 	for _, n := range t.Nodes {
@@ -208,21 +212,17 @@ func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if t.Epoch < r.epoch {
-		return ""
+		return
 	}
 	r.epoch = t.Epoch
-	r.total = min(128, max(1, t.TotalShards))
+	r.total = t.TotalShards
 	moved := false
-	var selected string
 	for _, s := range t.Shards {
 		c := known[s.LeaderNodeId]
 		if c == nil {
 			continue
 		}
 		if cur, ok := r.byShard[s.ShardId]; ok && cur.epoch > t.Epoch {
-			if s.ShardId == shard && cur.conn != nil {
-				selected = cur.conn.Target()
-			}
 			continue
 		}
 		if r.byShard[s.ShardId].conn != c {
@@ -231,9 +231,6 @@ func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
 		r.byShard[s.ShardId] = routeTarget{conn: c, epoch: t.Epoch}
 		if s.ShardId == 1 {
 			r.leader = c
-		}
-		if s.ShardId == shard {
-			selected = c.Target()
 		}
 	}
 	for pool, cur := range r.byPool {
@@ -254,61 +251,63 @@ func (r *routes) learn(t *v1.ClusterTopology, shard uint32) string {
 	if moved {
 		r.notifyLocked()
 	}
-	return selected
 }
 
-func (r *routes) refresh(ctx context.Context) {
+// Select a single snapshot before publishing changes. A stale peer must
+// neither win a race with a newer reply nor cause a transient leader switch.
+func (r *routes) refresh(ctx context.Context) (*v1.ClusterTopology, error) {
 	query, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	done := make(chan struct{}, len(r.seeds))
+	type response struct {
+		top *v1.ClusterTopology
+		err error
+	}
+	replies := make(chan response, len(r.seeds))
 	for _, cc := range r.seeds {
 		go func() {
 			top, err := v1.NewClusterServiceClient(cc).GetTopology(query, &v1.Empty{})
-			switch status.Code(err) {
-			case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
-				r.mu.Lock()
-				r.total = max(1, r.total)
-				r.mu.Unlock()
-			}
-			r.learn(top, 1)
-			done <- struct{}{}
+			replies <- response{top, err}
 		}()
 	}
-	for range r.seeds {
-		select {
-		case <-done:
-		case <-query.Done():
-			return
-		}
-	}
-}
 
-func (r *routes) watch(ctx context.Context, cc *grpc.ClientConn, cancel context.CancelFunc, shard uint32) {
-	client := v1.NewClusterServiceClient(cc)
-	for attempt := 0; ctx.Err() == nil; attempt++ {
-		s, err := client.WatchTopology(ctx, &v1.WatchTopologyRequest{})
-		if err == nil {
-			for {
-				var top *v1.ClusterTopology
-				top, err = s.Recv()
-				if err != nil {
-					break
-				}
-				attempt = 0
-				if leader := r.learn(top, shard); leader != "" && leader != cc.Target() {
-					cancel()
-					return
-				}
+	var newest *v1.ClusterTopology
+	var failure error
+	var standalone bool
+	for range r.seeds {
+		reply := <-replies
+		if reply.err != nil {
+			switch status.Code(reply.err) {
+			case codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+				// A standalone server can still authenticate a session
+				// even when it does not support discovery.
+				standalone = true
 			}
+			if failure == nil {
+				failure = reply.err
+			}
+			continue
 		}
-		switch status.Code(err) {
-		case codes.Unimplemented, codes.Unauthenticated, codes.PermissionDenied:
-			return
+		if !validTopology(reply.top) {
+			failure = ErrInvalid
+			continue
 		}
-		if !backoff(ctx, attempt) {
-			return
+		if newest == nil || reply.top.Epoch > newest.Epoch {
+			newest = reply.top
 		}
 	}
+	if newest != nil {
+		r.learn(newest)
+		return newest, nil
+	}
+	if standalone {
+		r.mu.Lock()
+		r.total = max(1, r.total)
+		r.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, failure
 }
 
 // watchShared maintains a single topology watch stream for all shard sessions of a Worker.
@@ -328,7 +327,7 @@ func (r *routes) watchShared(ctx context.Context) {
 					break
 				}
 				attempt = 0
-				r.learn(top, 0)
+				r.learn(top)
 			}
 		}
 		switch status.Code(err) {
@@ -366,7 +365,7 @@ func (r *routes) Invoke(ctx context.Context, m string, req, reply any, o ...grpc
 			return err
 		}
 		if h, ok := err.(*leaderHint); ok {
-			if r.accept(h, pool) && h.shard == shard && n == 0 {
+			if h.shard == shard && r.accept(h, pool) && n == 0 {
 				continue
 			}
 		} else if status.Code(err) != codes.Unavailable {

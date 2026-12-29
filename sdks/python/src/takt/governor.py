@@ -60,7 +60,7 @@ class GovernorClient:
                     pool=d.pool,
                     tokens=d.tokens,
                     units=d.units,
-                    scoped=d.scoped,
+                    scoped=d.is_scoped,
                 )
                 for d in demands
             ],

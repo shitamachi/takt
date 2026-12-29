@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import random
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Any, TypeVar, cast
 
 import grpc
 
@@ -17,6 +17,8 @@ from takt.errors import (
     LeaderRedirect,
     NotLeaderError,
     RoutingRequiredError,
+    RpcError,
+    TaktError,
     map_rpc_error,
 )
 from takt.sharding import pool_name, target_shard
@@ -28,6 +30,25 @@ T = TypeVar("T")
 MAX_SEND_BYTES = 512 * 1024
 MAX_RECV_BYTES = 8 * 1024 * 1024
 MAX_WORKER_FRAME_BYTES = 512 * 1024
+_NO_DISCOVERY = (
+    grpc.StatusCode.UNIMPLEMENTED,
+    grpc.StatusCode.PERMISSION_DENIED,
+    grpc.StatusCode.UNAUTHENTICATED,
+)
+
+
+async def _until_stopped(work: Coroutine[Any, Any, None], stop: asyncio.Event) -> None:
+    """Keep the losing task owned until cancellation is complete."""
+    task = asyncio.create_task(work)
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        done, _ = await asyncio.wait({task, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            task.result()
+    finally:
+        stopped.cancel()
+        task.cancel()
+        await asyncio.gather(stopped, task, return_exceptions=True)
 
 
 @dataclass(frozen=True)
@@ -230,7 +251,7 @@ class Routes:
     def learn(self, topology: v1.ClusterTopology) -> bool:
         """Merge a ClusterTopology response without rolling back newer per-shard/pool redirects."""
         epoch = topology.epoch
-        if epoch < self._epoch:
+        if not 1 <= topology.total_shards <= 128 or epoch < self._epoch:
             return False
         nodes: dict[int, _Destination] = {}
         for node in topology.nodes:
@@ -241,7 +262,7 @@ class Routes:
                 nodes[node.node_id] = _Destination(seed_index=idx, epoch=epoch)
 
         self._epoch = epoch
-        self._total = min(128, max(1, topology.total_shards))
+        self._total = topology.total_shards
         moved = False
         for route in topology.shards:
             dest = nodes.get(route.leader_node_id)
@@ -270,35 +291,54 @@ class Routes:
             self._notify()
         return moved
 
-    async def refresh(self) -> None:
-        """Query GetTopology across all configured seeds concurrently."""
+    async def topology(self, timeout: float | None = None) -> v1.ClusterTopology:
+        """Return the freshest topology obtained within one discovery round."""
 
-        async def _query(ch: grpc.aio.Channel) -> None:
-            stub = rpc.ClusterServiceStub(ch)  # type: ignore[no-untyped-call]
+        async def query(index: int) -> v1.ClusterTopology | grpc.aio.AioRpcError:
+            stub = rpc.ClusterServiceStub(self._channel_at(index))  # type: ignore[no-untyped-call]
             try:
-                top = await stub.GetTopology(
-                    v1.Empty(),
-                    timeout=0.3,
-                    metadata=self.cluster_metadata(),
+                return cast(
+                    v1.ClusterTopology,
+                    await stub.GetTopology(
+                        v1.Empty(),
+                        timeout=0.3 if timeout is None else timeout,
+                        metadata=self.cluster_metadata(),
+                    ),
                 )
-                self.learn(top)
             except grpc.aio.AioRpcError as err:
-                if err.code() in (
-                    grpc.StatusCode.UNIMPLEMENTED,
-                    grpc.StatusCode.PERMISSION_DENIED,
-                    grpc.StatusCode.UNAUTHENTICATED,
-                ):
-                    self._total = max(1, self._total)
-            except Exception:
-                pass
+                return err
 
-        await asyncio.gather(*(_query(self._channel_at(i)) for i in range(len(self._targets))))
+        responses = await asyncio.gather(*(query(i) for i in range(len(self._targets))))
+        topologies = [
+            r for r in responses if isinstance(r, v1.ClusterTopology) and 1 <= r.total_shards <= 128
+        ]
+        if topologies:
+            best = max(topologies, key=lambda top: top.epoch)
+            self.learn(best)
+            return best
+        # An offline seed must not hide a reachable standalone server.
+        failures = [r for r in responses if isinstance(r, grpc.aio.AioRpcError)]
+        if failures:
+            error = max(failures, key=lambda err: err.code() in _NO_DISCOVERY)
+            raise map_rpc_error(error)
+        raise ConnectionError("cluster topology unavailable")
+
+    async def refresh(self) -> None:
+        """Best effort discovery. The session remains authoritative for authentication."""
+        try:
+            await self.topology()
+        except TaktError as error:
+            if isinstance(error, RpcError) and error.code in _NO_DISCOVERY:
+                self._total = max(1, self._total)
+
+    async def refresh_until_stopped(self, stop: asyncio.Event) -> None:
+        await _until_stopped(self.refresh(), stop)
 
     async def discover(self, stop: asyncio.Event) -> None:
         """Wait until HA topology shard count is discovered or stop is signalled."""
         attempt = 0
         while self.ha and not self.discovered and not stop.is_set():
-            await self.refresh()
+            await self.refresh_until_stopped(stop)
             if self.discovered or stop.is_set():
                 return
             await self.backoff(attempt, stop)
@@ -339,23 +379,18 @@ class Routes:
                 v1.WatchTopologyRequest(),
                 metadata=self.cluster_metadata(),
             )
-            cancel_watcher = asyncio.create_task(stop.wait())
-            try:
-                while not stop.is_set():
-                    read_task = asyncio.create_task(stream.read())
-                    done, _ = await asyncio.wait(
-                        {read_task, cancel_watcher},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if cancel_watcher in done:
-                        stream.cancel()
-                        read_task.cancel()
-                        return
-                    top = read_task.result()
+
+            async def receive(stream: grpc.aio.UnaryStreamCall[Any, Any]) -> None:
+                nonlocal attempt
+                while True:
+                    top = await stream.read()
                     if top is grpc.aio.EOF:
-                        break
+                        return
                     attempt = 0
                     self.learn(top)
+
+            try:
+                await _until_stopped(receive(stream), stop)
             except grpc.aio.AioRpcError as err:
                 if err.code() in (
                     grpc.StatusCode.UNIMPLEMENTED,
@@ -363,11 +398,8 @@ class Routes:
                     grpc.StatusCode.PERMISSION_DENIED,
                 ):
                     return
-            except asyncio.CancelledError:
-                stream.cancel()
-                raise
             finally:
-                cancel_watcher.cancel()
+                stream.cancel()
             seed_idx += 1
             if not await self.backoff(attempt, stop):
                 return
@@ -401,9 +433,11 @@ class Routes:
                 if not self.ha or attempt >= 32:
                     raise mapped from None
                 if isinstance(mapped, NotLeaderError):
-                    if self.accept_redirect(mapped.redirect, pool) and (
-                        pool != "" or mapped.shard_id == shard
-                    ) and attempt == 0:
+                    if (
+                        mapped.shard_id == shard
+                        and self.accept_redirect(mapped.redirect, pool)
+                        and attempt == 0
+                    ):
                         continue
                     await self.backoff(attempt)
                     await self.refresh()

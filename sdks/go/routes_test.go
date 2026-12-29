@@ -28,9 +28,7 @@ func (s *scriptedTopology) WatchTopology(_ *v1.WatchTopologyRequest, stream grpc
 		return nil // EOF
 	}
 	send := func(epoch, id uint64) error {
-		return stream.Send(&v1.ClusterTopology{Epoch: epoch,
-			Nodes:  []*v1.NodeInfo{{NodeId: 1, ClientAddr: s.endpoints[0]}, {NodeId: 2, ClientAddr: s.endpoints[1]}},
-			Shards: []*v1.ShardRoute{{ShardId: 1, LeaderNodeId: id}}})
+		return stream.Send(testTopology(s.endpoints[0], s.endpoints[1], epoch, id))
 	}
 	if err := send(5, 1); err != nil {
 		return err
@@ -41,7 +39,11 @@ func (s *scriptedTopology) WatchTopology(_ *v1.WatchTopologyRequest, stream grpc
 	if s.final != codes.OK {
 		return status.Error(s.final, "watch disabled")
 	}
-	return send(7, 2)
+	if err := send(7, 2); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
 }
 
 func TestWatchRequiresNewLeader(t *testing.T) {
@@ -59,13 +61,27 @@ func TestWatchRequiresNewLeader(t *testing.T) {
 			defer client.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			client.routes.watch(ctx, client.conn, cancel, 1)
+			client.routes.learn(testTopology(svc.endpoints[0], svc.endpoints[1], 4, 1))
+			changed := client.routes.waitChange()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				client.routes.watchShared(ctx)
+			}()
+			select {
+			case <-changed:
+				if code != codes.OK || client.routes.current() == client.conn {
+					t.Fatal("only a newer leader should cancel the session")
+				}
+				cancel()
+				<-done
+			case <-done:
+				if code == codes.OK || client.routes.current() != client.conn {
+					t.Fatal("unexpected topology after watch ended")
+				}
+			}
 			if svc.attempts.Load() != 3 || ctx.Err() == context.DeadlineExceeded {
 				t.Fatal("unexpected watch attempts", svc.attempts.Load(), ctx.Err())
-			}
-			changed := code == codes.OK
-			if changed != (ctx.Err() == context.Canceled) || changed != (client.routes.current() != client.conn) {
-				t.Fatal("only a newer leader should cancel the session")
 			}
 		})
 	}
@@ -89,7 +105,7 @@ func TestDelayedDiscoveryCannotUndoNewerRedirect(t *testing.T) {
 			{ShardId: 2, LeaderNodeId: 1},
 		},
 		PoolOwners: map[string]uint64{"shared": 1},
-	}, 0)
+	})
 
 	// Receive newer redirects at epoch 15 for shard 2 and pool "shared".
 	if !client.routes.accept(&leaderHint{shard: 2, addr: "127.0.0.1:19002", epoch: 15}, "") {
@@ -113,7 +129,7 @@ func TestDelayedDiscoveryCannotUndoNewerRedirect(t *testing.T) {
 			{ShardId: 2, LeaderNodeId: 1},
 		},
 		PoolOwners: map[string]uint64{"shared": 1},
-	}, 0)
+	})
 
 	if got := client.routes.connection(1, "").Target(); got != "127.0.0.1:19002" {
 		t.Fatalf("shard 1 should advance to node 2, got %s", got)

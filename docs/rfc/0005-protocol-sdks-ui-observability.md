@@ -1,7 +1,7 @@
 # RFC-0005: Wire Protocol (gRPC v1), First-Class Rust & Go SDKs, Web Console UI, and Observability
 
 - **Status**: Draft-Authoritative
-- **Authoritative Proto**: [`proto/takt/v1/takt.proto`](../../proto/takt/v1/takt.proto)
+- **Authoritative Proto**: [`crates/takt-proto/proto/takt/v1/takt.proto`](../../crates/takt-proto/proto/takt/v1/takt.proto)
 - **Surfaces**: `crates/takt-proto`, `crates/takt`, `sdks/go`, `ui/`, `observability/`
 
 ---
@@ -298,3 +298,31 @@ making progress for three negotiated heartbeat intervals during drain is
 treated as disconnected. This bounds a stalled transport without imposing a
 fixed deadline on handlers whose stream remains responsive. The outcome of
 an unacknowledged completion remains ambiguous.
+
+### v0.1.1 session and distribution clarifications
+
+A topology watch is advisory. A confirmed route change cancels the old
+stream, including setup. Before registration, caller cancellation aborts
+setup immediately. After registration, shutdown requests a graceful drain.
+Each Rust, Go and Python session checks inbound progress and pending
+outbound writes independently during both normal operation and drain.
+Three negotiated heartbeat periods without inbound frames or with a
+stalled pending write end the session. This also detects a half-open
+connection when the topology remains unchanged.
+
+Cancelling business work must leave delivery of its completion to the
+session until acknowledgement or explicit disconnection. A non-blocking
+Governor acquisition can still wait on transport and must observe
+invocation cancellation. A confirmed leader move interrupts the session
+even if neither I/O pump reports an error. Worker identity is stable
+across reconnects and distinct by default for separate remote workers.
+Credits apply to each shard stream independently.
+
+Topology reads may query any configured seed. Prefer the freshest valid
+response within the discovery deadline. A failed seed must not mask a
+successful response. Embedded engine startup and shutdown retain typed
+local errors so operators can distinguish lock contention from recovery
+or identity failures. The published protocol crate must contain its own
+schema. All bindings derive from the same contract. The authoritative file lives
+inside `crates/takt-proto/proto` for reproducible Cargo packaging. The
+repository's original path links to it for existing consumers.

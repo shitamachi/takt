@@ -10,7 +10,7 @@ repository = "https://github.com/shitamachi/takt"
 readme = "README.md"
 keywords = ["scheduling", "jobs", "raft", "distributed", "workers"]
 categories = ["asynchronous", "concurrency"]
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -30,10 +30,10 @@ tracing = "0.1"
 serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
 proptest = "1"
-tokio = { version = "1", features = ["rt-multi-thread","macros","time","sync","net","io-util","fs","signal","test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","time","sync","net","io-util","fs","signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tonic = { version = "0.14", features = ["tls-ring"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-ring"] }
 prost = "0.14"
 tempfile = "3"
 axum = "0.8"
@@ -43,13 +43,13 @@ subtle = "2"
 sha2 = "0.10"
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"
-takt-governor = { version = "0.1.0", path = "crates/takt-governor" }
-takt-proto = { version = "0.1.0", path = "crates/takt-proto" }
-takt-cluster = { version = "0.1.0", path = "crates/takt-cluster" }
-takt = { version = "0.1.0", path = "crates/takt" }
-takt-sdk = { version = "0.1.0", path = "sdks/rust" }
-takt-core = { version = "0.1.0", path = "crates/takt-core" }
-takt-storage = { version = "0.1.0", path = "crates/takt-storage" }
+takt-governor = { version = "0.1.1", path = "crates/takt-governor" }
+takt-proto = { version = "0.1.1", default-features = false, path = "crates/takt-proto" }
+takt-cluster = { version = "0.1.1", path = "crates/takt-cluster" }
+takt = { version = "0.1.1", path = "crates/takt" }
+takt-sdk = { version = "=0.1.1", path = "sdks/rust" }
+takt-core = { version = "0.1.1", path = "crates/takt-core" }
+takt-storage = { version = "0.1.1", path = "crates/takt-storage" }
 openraft = { version = "=0.10.2", default-features=false, features=["serde","tokio-rt","type-alias"] }
 futures-util = "0.3"
 arc-swap = "1"

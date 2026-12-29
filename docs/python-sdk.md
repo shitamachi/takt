@@ -1,75 +1,79 @@
 # Python SDK
 
-The official async Python SDK lives in [`sdks/python`](../sdks/python) (`takt-sdk` on PyPI, imported as `takt`, Python 3.10+). It is pure Python built on `asyncio`, `grpcio`, `protobuf`, and `xxhash` — no Rust or C++ toolchain is required.
+The [async Python SDK](../sdks/python) is distributed as `takt-sdk` and imported
+as `takt`. It requires Python 3.10+. Start with the [runnable quickstart](../sdks/python/examples/quickstart.py)
+against an unconfigured standalone daemon. It checks the final job phase,
+fails on timeout and awaits worker shutdown.
+
+## Routing and credentials
+
+- Use `Config(address="127.0.0.1:7233")` for standalone or `Config(seeds=[...])`
+  for HA and Multi-Raft. List all eligible leaders. The client only sends
+  credentials to explicitly configured addresses. For non-loopback endpoints
+  supply `TlsConfig(ca_pem=..., cert_pem=..., key_pem=...)`. Plaintext outside
+  loopback requires explicit `allow_insecure=True`.
+- One topology watch serves all shard sessions. A fresh route to another
+  leader interrupts an in-progress registration or an established stream.
+  `await client.topology()` queries seeds concurrently and selects the highest
+  epoch that responds within the discovery deadline.
+- Data placement uses `XXH3_64(UTF8(shard_key or entity_id)) % total_shards + 1`.
+  Pass the original key to `job_with_key`, `cancel_job_with_key`, `monitor_with_key`,
+  `ack_failure` and `ack_terminal`. The single-shard helpers `put_policy`, `job`,
+  `cancel_job` and `monitor` raise `RoutingRequiredError` on a known multi-shard
+  deployment.
+- Use the generated `v1.RETENTION_HOLD_RECLAIMABLE` and related constants
+  for typed `v1.JobSpec` constructors. Diagnostic representations of SDK
+  wrappers redact credentials, payloads and checkpoints. Raw protobuf
+  messages and user exceptions can contain caller data. Keep them out of logs.
+
+## Worker lifetime
+
+Choose a unique worker ID of 1–128 UTF-8 bytes. Each shard grants credits
+independently. A worker configured with four credits on sixteen shards can
+run 64 handlers. Handlers should yield to the event loop and propagate
+`asyncio.CancelledError` after releasing application resources.
+
+Set the stop event and await the worker before closing its client.
+Setup is interruptible during discovery, connection and registration.
+After registration, the worker sends Drain and awaits outstanding completions
+and acknowledgements. A Cancel targets only the handler for that lease.
+The session owns the completion even when the handler is cancelled before
+starting or while the writer is blocked.
+
+During normal service and drain, three negotiated heartbeat intervals
+without a received frame or with a blocked write interrupt the stream.
+A responsive session can finish a longer handler. An unexpected disconnect
+during service in HA mode triggers reconnection. A failed drain raises
+`SessionError`. Reconcile unacknowledged work by idempotency key before
+repeating external effects. Cancelling the worker task directly aborts
+the session and awaits its child tasks.
+
+## Governed calls
+
+For a configured acquire-on-charge pool named `shared`, an async handler can
+use the following pattern. Declared demands charge tokens against a slot
+reserved at dispatch. Scoped demands obtain their own units for one call.
 
 ```python
-import asyncio
-import os
-import uuid
 import takt
-from takt.v1 import takt_pb2 as v1
 
 
-async def refresh(inv: takt.Invocation) -> takt.Outcome:
+async def handle(inv: takt.Invocation) -> takt.Outcome:
     grants = await inv.governor.acquire_batch([takt.Demand.scoped("shared", 1)])
+    # Perform the governed operation here and classify its result.
     await inv.governor.report_all(grants, takt.CallOutcome.HEALTHY)
     return takt.Outcome.completed()
-
-
-async def main() -> None:
-    seeds = os.environ.get("TAKT_SEEDS", "127.0.0.1:17231,127.0.0.1:17232,127.0.0.1:17233").split(",")
-    async with takt.Client(
-        takt.Config(
-            seeds=seeds,
-            control_token=os.environ.get("TAKT_CONTROL_TOKEN"),
-            worker_token=os.environ.get("TAKT_WORKER_TOKEN"),
-        )
-    ) as client:
-        job_id = str(uuid.uuid4())
-        await client.submit_job(
-            v1.JobSpec(
-                id=job_id,
-                shard_key="group-a",
-                namespace="demo",
-                idempotency_key=f"refresh-{job_id}",
-                work=v1.WorkPayload(kind="refresh"),
-                execution=v1.ExecutionSpec(
-                    timeout_ms=5000,
-                    max_failures=2,
-                    fixed=v1.FixedBackoff(),
-                ),
-                retention_hold=takt.RetentionHold.RECLAIMABLE,
-            )
-        )
-        stop = asyncio.Event()
-        worker = takt.Worker(
-            client=client,
-            worker_id="py-runner-1",
-            credits=4,
-            handlers={"refresh": refresh},
-        )
-        task = asyncio.create_task(worker.run(stop))
-        try:
-            for _ in range(100):
-                view = await client.job_with_key(job_id, "group-a")
-                if view.summary.phase == v1.JOB_PHASE_SUCCEEDED:
-                    break
-                await asyncio.sleep(0.05)
-        finally:
-            stop.set()
-            await task
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
 ```
 
-## Operating rules
+In 0.1.1 the boolean field is `demand.is_scoped`. Prefer `Demand.scoped(...)`
+or `Demand.declared(...)` to direct construction. Invalid units or token
+counts raise `InvalidConfigError`. An empty `Outcome` is also rejected.
+`Outcome.proto` returns an independent protobuf copy.
 
-- Use `Config(address=...)` for standalone and `Config(seeds=[...])` for HA or Multi-Raft. Outside loopback, configure `TlsConfig(ca_pem=..., cert_pem=..., key_pem=...)` or set `allow_insecure=True`.
-- Consistent shard placement uses `XXH3_64(UTF8(shard_key or entity_id)) % total_shards + 1` — identical to the Rust and Go SDKs. Always pass the original `shard_key` to `job_with_key`, `cancel_job_with_key`, `monitor_with_key`, `ack_failure`, and `ack_terminal`.
-- Single-shard helpers (`put_policy`, `job`, `cancel_job`, `monitor`) raise `RoutingRequiredError` on a known multi-shard cluster.
-- Setting `stop` triggers graceful drain: the worker sends `WorkerDrain`, finishes in-flight handlers, waits for completion ACKs (bounded by three heartbeat intervals of silence in either direction), and closes cleanly. Incoming `Cancel` frames cancel the exact handler `asyncio.Task`.
-- All SDK types redact tokens, payloads, and checkpoints in `__repr__` and `__str__`.
+## Development
 
-Run `make generate-python` after editing `proto/takt/v1/takt.proto`, and verify with `make python-check`.
+Run `make generate-python` after schema changes and `make python-check`
+with a built daemon. The [release check](../sdks/python/check-release.sh)
+uses the actual wheel at both dependency bounds and verifies a typed
+external caller against the daemon. See the [Python README](../sdks/python/README.md)
+for version selection.

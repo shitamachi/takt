@@ -2,7 +2,7 @@
 use clap::{Parser, Subcommand};
 use std::{env, num::NonZeroU64, process::ExitCode};
 use takt_proto::v1::{
-    AddNodeRequest, ClusterTopology, DrainNodeRequest, Empty, GetAdmissionBudgetsRequest, NodeInfo,
+    AddNodeRequest, ClusterTopology, DrainNodeRequest, GetAdmissionBudgetsRequest, NodeInfo,
     RemoveNodeRequest, TransferLeadershipRequest, TriggerSnapshotRequest,
 };
 use takt_sdk::RemoteClient;
@@ -152,11 +152,9 @@ async fn run(command: Command) -> Result<(), &'static str> {
     match command {
         Command::Topology { shard } | Command::Shard(ShardCommand::Status { shard }) => {
             let topology = remote
-                .cluster(0)
-                .get_topology(Empty {})
+                .topology()
                 .await
-                .map_err(|_| "topology unavailable")?
-                .into_inner();
+                .map_err(|_| "topology unavailable")?;
             show_topology(topology, shard);
         }
         Command::TransferLeadership { shard: id, node } => {

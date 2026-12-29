@@ -79,19 +79,7 @@ class Client:
 
     async def topology(self, *, timeout: float | None = None) -> v1.ClusterTopology:
         """Fetch and cache the current cluster topology."""
-        req = v1.Empty()
-
-        async def _call(
-            ch: grpc.aio.Channel, md: tuple[tuple[str, str], ...]
-        ) -> v1.ClusterTopology:
-            stub = rpc.ClusterServiceStub(ch)  # type: ignore[no-untyped-call]
-            return cast(
-                v1.ClusterTopology, await stub.GetTopology(req, metadata=md, timeout=timeout)
-            )
-
-        top = await self._routes.invoke_unary(req, _call, safe=True, metadata_kind="cluster")
-        self._routes.learn(top)
-        return top
+        return await self._routes.topology(timeout)
 
     async def put_policy(
         self, policy: v1.SchedulePolicy, *, timeout: float | None = None

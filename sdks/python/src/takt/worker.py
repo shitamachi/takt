@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Any
 
 import grpc
@@ -12,18 +14,13 @@ import grpc
 from takt.client import Client
 from takt.errors import InvalidConfigError, SessionError, decode_redirect
 from takt.governor import GovernorClient
+from takt.routes import Routes
 from takt.types import Handler, Invocation, Outcome
 from takt.v1 import takt_pb2 as v1
 from takt.v1 import takt_pb2_grpc as rpc
 
-
-def _valid_frame(frame: v1.EngineFrame, registered: bool) -> bool:
-    which = frame.WhichOneof("payload")
-    if which == "registered":
-        return not registered
-    if which in ("dispatch", "cancel", "complete_ack", "heartbeat_ack"):
-        return registered
-    return False
+_HANDSHAKE_TIMEOUT = 15.0
+_MISSED_HEARTBEATS = 3
 
 
 def _session_error(err: grpc.aio.AioRpcError) -> Exception:
@@ -36,8 +33,14 @@ def _session_error(err: grpc.aio.AioRpcError) -> Exception:
     return SessionError(f"worker session closed ({err.code().name})")
 
 
+async def _cancel_and_join(tasks: list[asyncio.Task[Any]]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class Worker:
-    """Credit-paced async worker maintaining one direct stream per data shard."""
+    """Run a direct session per data shard, with independent credits per session."""
 
     def __init__(
         self,
@@ -62,327 +65,285 @@ class Worker:
     __str__ = __repr__
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Run all shard sessions until `stop` is set or a fatal error occurs."""
-        if not self._handlers or not (1 <= self._credits <= 4096):
-            raise InvalidConfigError("handlers must be non-empty and credits in 1..=4096")
+        """Run until stop or a fatal error. Drain registered siblings on failure."""
+        if not 1 <= len(self._worker_id.encode()) <= 128:
+            raise InvalidConfigError("worker_id must be 1..=128 bytes")
+        if not 1 <= len(self._handlers) <= 256 or any(
+            not 1 <= len(kind.encode()) <= 64 for kind in self._handlers
+        ):
+            raise InvalidConfigError("expected 1..=256 handlers with kinds of 1..=64 bytes")
+        if not 1 <= self._credits <= 4096:
+            raise InvalidConfigError("credits must be in 1..=4096")
         routes = self._client.routes
-        if routes.ha:
-            await routes.discover(stop)
-            if stop.is_set():
-                return
+        await routes.discover(stop)
+        if stop.is_set():
+            return
 
         child_stop = asyncio.Event()
-
-        async def _forward_stop() -> None:
-            await stop.wait()
-            child_stop.set()
-
-        stop_task = asyncio.create_task(_forward_stop())
-        watch_task = (
-            asyncio.create_task(routes.watch_shared(child_stop)) if routes.ha else None
-        )
-        shard_tasks = [
+        sessions = {
             asyncio.create_task(self._run_shard(shard, child_stop))
             for shard in range(1, routes.total + 1)
-        ]
-
-        first_error: BaseException | None = None
+        }
+        stop_task = asyncio.create_task(stop.wait())
+        tasks: set[asyncio.Task[Any]] = {*sessions, stop_task}
+        if routes.ha:
+            tasks.add(asyncio.create_task(routes.watch_shared(child_stop)))
+        first_error: Exception | None = None
         try:
-            pending = set(shard_tasks)
-            while pending:
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            while sessions:
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                sessions.difference_update(done)
                 for task in done:
-                    exc = task.exception()
-                    if exc is not None and first_error is None:
-                        first_error = exc
+                    if task is stop_task:
+                        child_stop.set()
+                        continue
+                    try:
+                        task.result()
+                    except Exception as err:
+                        if first_error is None:
+                            first_error = err
                         child_stop.set()
         finally:
             child_stop.set()
-            stop_task.cancel()
-            if watch_task is not None:
-                watch_task.cancel()
-            for task in shard_tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                stop_task,
-                *([] if watch_task is None else [watch_task]),
-                *shard_tasks,
-                return_exceptions=True,
-            )
-
+            await _cancel_and_join(list(tasks))
         if first_error is not None:
             raise first_error
 
     async def _run_shard(self, shard: int, stop: asyncio.Event) -> None:
         routes = self._client.routes
+        register = v1.WorkerRegister(
+            worker_id=self._worker_id,
+            shard_id=shard,
+            kinds=sorted(self._handlers),
+            max_credits=self._credits,
+        )
         attempt = 0
         while not stop.is_set():
-            if routes.ha and attempt > 0:
-                await routes.refresh()
-            target = routes.target_for(shard)
-            channel = routes.channel_for(shard)
+            session = _Session(self, register)
             try:
-                reset_attempt = await self._session(shard, target, channel, stop)
-                if reset_attempt:
-                    attempt = 0
+                await session.run(stop)
                 return
             except SessionError:
                 if not routes.ha or stop.is_set():
                     raise
+            if session.registered:
+                attempt = 0
             if not await routes.backoff(attempt, stop):
                 return
             attempt += 1
+            await routes.refresh_until_stopped(stop)
 
-    async def _session(
-        self,
-        shard: int,
-        target: str,
-        channel: grpc.aio.Channel,
-        stop: asyncio.Event,
-    ) -> bool:
-        routes = self._client.routes
-        stub = rpc.WorkerServiceStub(channel)  # type: ignore[no-untyped-call]
-        stream = stub.Session(metadata=routes.worker_metadata())
-
-        register = v1.WorkerRegister(
-            worker_id=self._worker_id,
-            shard_id=shard,
-            kinds=sorted(self._handlers.keys()),
-            max_credits=self._credits,
+    async def _invoke(self, dispatch: v1.EngineDispatch) -> Outcome:
+        inv = Invocation(
+            id=dispatch.entity_id,
+            kind=dispatch.kind,
+            namespace=dispatch.namespace,
+            entity_kind=dispatch.entity_kind,
+            lease_id=dispatch.lease_id,
+            window=dispatch.monitor_window,
+            revision=dispatch.monitor_revision,
+            deadline_ms=dispatch.deadline_ms,
+            payload_version=dispatch.payload_version,
+            payload=dispatch.payload,
+            checkpoint=dispatch.checkpoint,
+            governor=GovernorClient(self._client.routes, dispatch.lease_id, dispatch.fencing_token),
         )
         try:
-            await stream.write(v1.WorkerFrame(register=register))
+            result = await self._handlers[dispatch.kind](inv)
+            return result if isinstance(result, Outcome) else Outcome.retryable()
+        except Exception as err:
+            if self._on_handler_error is not None:
+                try:
+                    self._on_handler_error(dispatch.kind, err)
+                except Exception:
+                    raise InvalidConfigError("on_handler_error callback failed") from None
+            return Outcome.retryable()
+
+
+@dataclass(slots=True)
+class _Lease:
+    task: asyncio.Task[Outcome]
+    token: v1.FencingToken
+
+
+class _Drain(Enum):
+    RUNNING = auto()
+    REQUESTED = auto()
+    SENT = auto()
+
+
+class _Session:
+    """Own one stream and all its tasks through cancellation or acknowledged EOF."""
+
+    def __init__(self, worker: Worker, register: v1.WorkerRegister) -> None:
+        self._worker = worker
+        self._register = register
+        self._routes: Routes = worker._client.routes
+        channel = self._routes.channel_for(register.shard_id)
+        stub = rpc.WorkerServiceStub(channel)  # type: ignore[no-untyped-call]
+        self._stream = stub.Session(metadata=self._routes.worker_metadata())
+        self._heartbeat = 0.0
+        self._wake = asyncio.Event()
+        self._drain = _Drain.RUNNING
+        # Once the writer takes a result, retain only the ID until the ACK.
+        self._active: dict[int, _Lease | None] = {}
+        # Each lease contributes at most one ID until its completion is sent.
+        # The credit limit bounds both collections. No payload is copied here.
+        self._ready: deque[int] = deque()
+
+    @property
+    def registered(self) -> bool:
+        return self._heartbeat > 0
+
+    async def run(self, stop: asyncio.Event) -> None:
+        reader = asyncio.create_task(self._read())
+        writer = asyncio.create_task(self._write())
+        stopped = asyncio.create_task(stop.wait())
+        tasks: list[asyncio.Task[Any]] = [reader, writer, stopped]
+        if self._routes.ha:
+            target = self._routes.target_for(self._register.shard_id)
+            tasks.append(asyncio.create_task(self._watch_route(target)))
+        pending = set(tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if stopped in done:
+                    if not self.registered:
+                        return
+                    self._drain = _Drain.REQUESTED
+                    self._wake.set()
+                # A clean EOF after the last ACK wins a race with a late write.
+                if reader in done and not reader.cancelled():
+                    reader.result()
+                    return
+                for task in done:
+                    if task.cancelled():
+                        raise SessionError("stream interrupted")
+                    task.result()
         except grpc.aio.AioRpcError as err:
             redirect = decode_redirect(err.trailing_metadata())
-            if redirect is not None:
-                routes.accept_redirect(redirect)
+            if redirect is not None and redirect.shard_id == self._register.shard_id:
+                self._routes.accept_redirect(redirect)
             raise _session_error(err) from None
-
-        active: dict[int, asyncio.Task[None]] = {}
-        outbound: asyncio.Queue[v1.WorkerFrame] = asyncio.Queue(maxsize=64)
-        session_dead = asyncio.Event()
-        writer_error: list[Exception] = []
-        last_write = [time.monotonic()]
-        last_read = [time.monotonic()]
-        registered = False
-        draining = False
-        drain_sent = False
-        heartbeat_s = 5.0
-
-        async def _writer() -> None:
-            try:
-                while not session_dead.is_set():
-                    frame = await outbound.get()
-                    await stream.write(frame)
-                    last_write[0] = time.monotonic()
-            except grpc.aio.AioRpcError as err:
-                writer_error.append(_session_error(err))
-                session_dead.set()
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:
-                writer_error.append(SessionError(str(err)))
-                session_dead.set()
-
-        async def _route_watcher() -> None:
-            if not routes.ha:
-                return
-            while not session_dead.is_set():
-                ev = routes.change_event()
-                if routes.target_for(shard) != target:
-                    session_dead.set()
-                    stream.cancel()
-                    return
-                await ev.wait()
-
-        async def _heartbeat_loop() -> None:
-            while not session_dead.is_set():
-                await asyncio.sleep(heartbeat_s)
-                if session_dead.is_set():
-                    return
-                if draining:
-                    now = time.monotonic()
-                    silence = 3.0 * heartbeat_s
-                    if (now - last_read[0]) >= silence or (now - last_write[0]) >= silence:
-                        writer_error.append(SessionError("drain silence timeout"))
-                        session_dead.set()
-                        stream.cancel()
-                        return
-                if registered:
-                    hb = v1.WorkerFrame(
-                        heartbeat=v1.WorkerHeartbeat(inflight_lease_ids=list(active.keys()))
-                    )
-                    try:
-                        outbound.put_nowait(hb)
-                    except asyncio.QueueFull:
-                        pass
-
-        async def _run_handler(dispatch: v1.EngineDispatch) -> None:
-            handler = self._handlers[dispatch.kind]
-            inv = Invocation(
-                id=dispatch.entity_id,
-                kind=dispatch.kind,
-                namespace=dispatch.namespace,
-                entity_kind=dispatch.entity_kind,
-                lease_id=dispatch.lease_id,
-                window=dispatch.monitor_window,
-                revision=dispatch.monitor_revision,
-                deadline_ms=dispatch.deadline_ms,
-                payload_version=dispatch.payload_version,
-                payload=dispatch.payload,
-                checkpoint=dispatch.checkpoint,
-                governor=GovernorClient(routes, dispatch.lease_id, dispatch.fencing_token),
-            )
-            try:
-                outcome = await handler(inv)
-                if not isinstance(outcome, Outcome):
-                    outcome = Outcome.retryable()
-            except asyncio.CancelledError:
-                outcome = Outcome.retryable()
-            except Exception as err:
-                if self._on_handler_error is not None:
-                    self._on_handler_error(dispatch.kind, err)
-                outcome = Outcome.retryable()
-            if session_dead.is_set():
-                return
-            complete = v1.WorkerFrame(
-                complete=v1.WorkerComplete(
-                    lease_id=dispatch.lease_id,
-                    fencing_token=dispatch.fencing_token,
-                    outcome=outcome.proto,
-                    credit_replenish=1,
-                )
-            )
-            await outbound.put(complete)
-
-        writer_task = asyncio.create_task(_writer())
-        route_task = asyncio.create_task(_route_watcher())
-        hb_task = asyncio.create_task(_heartbeat_loop())
-        stop_wait = asyncio.create_task(stop.wait())
-        dead_wait = asyncio.create_task(session_dead.wait())
-
-        try:
-            while True:
-                read_task: asyncio.Task[Any] = asyncio.create_task(stream.read())
-                wait_set: set[asyncio.Task[Any]] = {read_task, dead_wait}
-                if not draining:
-                    wait_set.add(stop_wait)
-
-                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
-
-                if dead_wait in done:
-                    read_task.cancel()
-                    if writer_error:
-                        raise writer_error[0]
-                    raise SessionError("route moved or stream closed")
-
-                if stop_wait in done and not draining:
-                    if not registered:
-                        read_task.cancel()
-                        stream.cancel()
-                        return False
-                    draining = True
-                    now = time.monotonic()
-                    last_read[0] = now
-                    last_write[0] = now
-                    await outbound.put(v1.WorkerFrame(drain=v1.WorkerDrain()))
-                    drain_sent = True
-                    if read_task not in done:
-                        # Continue awaiting the pending read_task in the next iteration.
-                        try:
-                            frame = await self._await_read_or_dead(read_task, dead_wait)
-                        except grpc.aio.AioRpcError as err:
-                            raise self._handle_rpc_eof(err, stream, routes) from None
-                    else:
-                        frame = read_task.result()
-                else:
-                    frame = read_task.result()
-
-                if frame is grpc.aio.EOF:
-                    trailers = await stream.trailing_metadata()
-                    redirect = decode_redirect(trailers)
-                    if redirect is not None:
-                        routes.accept_redirect(redirect)
-                    if registered and drain_sent and not active:
-                        return True
-                    raise SessionError("stream closed with active or un-drained work")
-
-                last_read[0] = time.monotonic()
-                if not _valid_frame(frame, registered):
-                    raise SessionError("invalid engine frame ordering")
-
-                which = frame.WhichOneof("payload")
-                if which == "registered":
-                    registered = True
-                    ms = frame.registered.heartbeat_interval_ms
-                    if ms <= 0:
-                        raise SessionError("invalid heartbeat interval")
-                    heartbeat_s = max(0.001, ms / 1000.0)
-                    hb_task.cancel()
-                    hb_task = asyncio.create_task(_heartbeat_loop())
-                elif which == "cancel":
-                    lease_id = frame.cancel.lease_id
-                    if self._on_cancel is not None:
-                        self._on_cancel(lease_id)
-                    handler_task = active.get(lease_id)
-                    if handler_task is not None:
-                        handler_task.cancel()
-                elif which == "complete_ack":
-                    active.pop(frame.complete_ack.lease_id, None)
-                elif which == "dispatch":
-                    d = frame.dispatch
-                    if (
-                        d.kind not in self._handlers
-                        or d.lease_id in active
-                        or len(active) >= self._credits
-                    ):
-                        raise SessionError("invalid dispatch or credit overflow")
-                    active[d.lease_id] = asyncio.create_task(_run_handler(d))
-                elif which == "heartbeat_ack":
-                    pass
-        except grpc.aio.AioRpcError as err:
-            raise self._handle_rpc_eof(err, stream, routes) from None
+        except asyncio.TimeoutError:
+            raise SessionError("worker stream stalled") from None
+        except asyncio.InvalidStateError:
+            # grpc.aio.write raises InvalidStateError if the peer just closed.
+            raise SessionError("stream already closed") from None
         finally:
-            session_dead.set()
-            stream.cancel()
-            for task in list(active.values()):
-                task.cancel()
-            bg_tasks: tuple[asyncio.Task[Any], ...] = (
-                writer_task,
-                route_task,
-                hb_task,
-                stop_wait,
-                dead_wait,
-            )
-            for bg_task in bg_tasks:
-                bg_task.cancel()
-            await asyncio.gather(
-                *bg_tasks,
-                *active.values(),
-                return_exceptions=True,
-            )
+            self._stream.cancel()
+            # Stop the reader before taking the final set of handlers. A read
+            # may already have completed when its cancellation was requested.
+            try:
+                await _cancel_and_join(tasks)
+            finally:
+                await _cancel_and_join(
+                    [lease.task for lease in self._active.values() if lease is not None]
+                )
 
-    async def _await_read_or_dead(
-        self,
-        read_task: asyncio.Task[Any],
-        dead_wait: asyncio.Task[bool],
-    ) -> Any:
-        done, _ = await asyncio.wait(
-            {read_task, dead_wait}, return_when=asyncio.FIRST_COMPLETED
+    async def _watch_route(self, target: str) -> None:
+        while self._routes.target_for(self._register.shard_id) == target:
+            await self._routes.change_event().wait()
+        raise SessionError("leader changed")
+
+    def _dispatch(self, dispatch: v1.EngineDispatch) -> None:
+        lease_id = dispatch.lease_id
+        if (
+            dispatch.kind not in self._worker._handlers
+            or lease_id in self._active
+            or len(self._active) >= self._register.max_credits
+        ):
+            raise SessionError("invalid dispatch or credit overflow")
+
+        def completed(_: asyncio.Task[Outcome]) -> None:
+            # Also runs on cancellation before the first poll of the handler.
+            self._ready.append(lease_id)
+            self._wake.set()
+
+        task = asyncio.create_task(self._worker._invoke(dispatch))
+        self._active[lease_id] = _Lease(task, dispatch.fencing_token)
+        task.add_done_callback(completed)
+
+    async def _read(self) -> None:
+        while True:
+            timeout = _MISSED_HEARTBEATS * self._heartbeat or _HANDSHAKE_TIMEOUT
+            frame = await asyncio.wait_for(self._stream.read(), timeout)
+            if frame is grpc.aio.EOF:
+                if self._drain is _Drain.SENT and not self._active:
+                    return
+                raise SessionError("stream closed with active or un-drained work")
+
+            self._receive(frame)
+
+    def _receive(self, frame: v1.EngineFrame) -> None:
+        """Handle input without ever waiting for writable transport capacity."""
+        which = frame.WhichOneof("payload")
+        if not self.registered:
+            if which != "registered" or not frame.registered.heartbeat_interval_ms:
+                raise SessionError("invalid registration response")
+            self._heartbeat = frame.registered.heartbeat_interval_ms / 1000.0
+            self._wake.set()
+        elif which == "dispatch":
+            self._dispatch(frame.dispatch)
+        elif which == "cancel":
+            lease_id = frame.cancel.lease_id
+            lease = self._active.get(lease_id)
+            if lease is not None:
+                # Only the handler is cancellable. The writer owns delivery.
+                lease.task.cancel()
+            if self._worker._on_cancel is not None:
+                try:
+                    self._worker._on_cancel(lease_id)
+                except Exception:
+                    raise InvalidConfigError("on_cancel callback failed") from None
+        elif which == "complete_ack":
+            lease_id = frame.complete_ack.lease_id
+            if lease_id not in self._active or self._active[lease_id] is not None:
+                raise SessionError("unexpected completion acknowledgement")
+            del self._active[lease_id]
+        elif which != "heartbeat_ack":
+            raise SessionError("invalid engine frame ordering")
+
+    def _complete(self, lease_id: int) -> v1.WorkerFrame:
+        lease = self._active[lease_id]
+        if lease is None:
+            raise SessionError("duplicate completion")
+        outcome = Outcome.retryable() if lease.task.cancelled() else lease.task.result()
+        self._active[lease_id] = None
+        return v1.WorkerFrame(
+            complete=v1.WorkerComplete(
+                lease_id=lease_id,
+                fencing_token=lease.token,
+                outcome=outcome.proto,
+                credit_replenish=1,
+            )
         )
-        if dead_wait in done and read_task not in done:
-            read_task.cancel()
-            raise SessionError("session closed during drain")
-        return read_task.result()
 
-    def _handle_rpc_eof(
-        self,
-        err: grpc.aio.AioRpcError,
-        stream: grpc.aio.StreamStreamCall[v1.WorkerFrame, v1.EngineFrame],
-        routes: object,
-    ) -> Exception:
-        redirect = decode_redirect(err.trailing_metadata())
-        if redirect is not None and hasattr(routes, "accept_redirect"):
-            routes.accept_redirect(redirect)
-        return _session_error(err)
+    async def _write(self) -> None:
+        # Registration is supervised from the first write, including TCP setup.
+        register = v1.WorkerFrame(register=self._register)
+        await asyncio.wait_for(self._stream.write(register), _HANDSHAKE_TIMEOUT)
+        while not self.registered:
+            await self._wake.wait()
+        loop = asyncio.get_running_loop()
+        heartbeat_at = loop.time() + self._heartbeat
+        while True:
+            if self._drain is _Drain.REQUESTED:
+                self._drain = _Drain.SENT
+                frame = v1.WorkerFrame(drain=v1.WorkerDrain())
+            elif loop.time() >= heartbeat_at:
+                frame = v1.WorkerFrame(
+                    heartbeat=v1.WorkerHeartbeat(inflight_lease_ids=self._active.keys())
+                )
+            elif self._ready:
+                frame = self._complete(self._ready.popleft())
+            else:
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), heartbeat_at - loop.time())
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            await asyncio.wait_for(self._stream.write(frame), _MISSED_HEARTBEATS * self._heartbeat)
+            if frame.HasField("heartbeat"):
+                heartbeat_at = loop.time() + self._heartbeat

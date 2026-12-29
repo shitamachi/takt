@@ -182,6 +182,16 @@ async fn seeded_worker_rebinds_on_transfer() {
         .rev()
         .map(|n| format!("http://{}", n.client_addr))
         .collect::<Vec<_>>();
+    // A single data group has no shard 0. Exercise public discovery with
+    // an unreachable first seed and a real healthy voter in the second slot.
+    let failover = RemoteClient::connect_seeds(
+        std::iter::once("http://127.0.0.1:0".to_owned()).chain(seeds.iter().cloned()),
+    )
+    .await
+    .unwrap();
+    let top = failover.topology().await.unwrap();
+    assert_eq!(top.total_shards, 1);
+    assert_eq!(top.cluster_id, "test");
     let client = RemoteClient::connect_seeds(seeds.clone()).await.unwrap();
     let (tx, mut rx) = mpsc::channel(4);
     let stop = CancellationToken::new();

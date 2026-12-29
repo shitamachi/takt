@@ -14,6 +14,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["server"]
+server = ["tonic/server", "tonic/router"]
+
 [dependencies]
 xxhash-rust.workspace = true
 takt-core.workspace = true

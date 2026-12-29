@@ -267,6 +267,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bumpalo"
+version = "3.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -871,6 +877,17 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "js-sys"
+version = "0.3.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "lazy_static"
@@ -1935,13 +1952,14 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "takt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "takt-cluster",
  "takt-governor",
  "takt-proto",
  "takt-sdk",
+ "takt-storage",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -1950,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "takt-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "takt-proto",
@@ -1961,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "takt-cluster"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -1993,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "takt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2007,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "takt-governor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "takt-core",
@@ -2018,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "takt-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "protox",
@@ -2032,9 +2050,10 @@ dependencies = [
 
 [[package]]
 name = "takt-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
+ "proptest",
  "prost",
  "rand 0.9.5",
  "takt-core",
@@ -2046,11 +2065,12 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "takt-sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "openraft",
  "postcard",
@@ -2067,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "takt-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32c",
  "futures-util",
@@ -2086,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "taktd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "rust-embed",
@@ -2491,7 +2511,10 @@ version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
+ "getrandom 0.4.4",
+ "js-sys",
  "serde_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2556,6 +2579,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+dependencies = [
+ "cfg-if",
+ "rustversion",
+ "wasm-bindgen-macro",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-macro"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+dependencies = [
+ "quote",
+ "wasm-bindgen-macro-support",
+]
+
+[[package]]
+name = "wasm-bindgen-macro-support"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+dependencies = [
+ "bumpalo",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+dependencies = [
+ "unicode-ident",
 ]
 
 [[package]]

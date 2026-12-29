@@ -8,6 +8,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -341,3 +342,30 @@ members = [
         finally:
             for proc in procs:
                 _stop_daemon(proc)
+
+
+async def test_quickstart_reports_timeout_when_dispatch_is_disabled() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        proc, grpc_addr, _ = _start_daemon(
+            Path(tmp),
+            'grpc_addr = "127.0.0.1:0"\nhttp_addr = "127.0.0.1:0"\ndispatch = false\n',
+        )
+        try:
+            sample = Path(__file__).parents[1] / "examples" / "quickstart.py"
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                sample,
+                env={**os.environ, "TAKT_ENDPOINT": grpc_addr},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(child.communicate(), 12)
+                assert child.returncode != 0 and b"succeeded" not in stdout
+                assert b"job did not finish" in stderr
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+        finally:
+            _stop_daemon(proc)

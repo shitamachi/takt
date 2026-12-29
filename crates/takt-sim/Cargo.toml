@@ -25,6 +25,6 @@ tempfile.workspace = true
 takt-governor.workspace = true
 sha2.workspace = true
 postcard.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 takt-cluster.workspace = true
 takt-proto.workspace = true

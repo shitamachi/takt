@@ -3,6 +3,7 @@ package takt
 import (
 	"context"
 	"io"
+	"math"
 	"time"
 
 	v1 "github.com/shitamachi/takt/sdks/go/gen/takt/v1"
@@ -13,10 +14,12 @@ import (
 
 // Worker runs credit-paced bidirectional gRPC sessions across all data shards.
 type Worker struct {
-	Client   *Client
+	Client *Client
+	// ID is 1–128 bytes and must be unique among running workers.
 	ID       string
 	Handlers map[string]Handler
-	Credits  uint32
+	// Credits limits concurrent invocations on each shard stream (1–4096).
+	Credits uint32
 	// OnCancel observes the exact incoming Cancel frame before cancelling the handler context.
 	OnCancel func(leaseID uint64)
 	// OnHandlerError optionally observes handler errors before they are mapped to Retryable.
@@ -29,15 +32,16 @@ type event struct {
 }
 
 // Run connects to all data shards and follows leader changes via a shared topology watch.
-// Cancelling ctx sends Drain, waits for in-flight ACKs (bounded by three heartbeat intervals
-// of silence in either direction), and closes cleanly. Stream loss cancels all remaining
-// invocation contexts.
+// Cancelling ctx aborts registration or drains an established session until
+// its last acknowledgement. Three heartbeat intervals without inbound frames
+// or with a blocked send interrupt the stream and cancel its invocations.
 func (w Worker) Run(ctx context.Context) error {
-	if w.Client == nil || len(w.Handlers) == 0 || w.Credits == 0 || w.Credits > 4096 {
+	if w.Client == nil || w.Client.routes == nil || len(w.ID) == 0 || len(w.ID) > 128 ||
+		len(w.Handlers) == 0 || len(w.Handlers) > 256 || w.Credits == 0 || w.Credits > 4096 {
 		return ErrInvalid
 	}
-	for _, h := range w.Handlers {
-		if h == nil {
+	for kind, h := range w.Handlers {
+		if h == nil || len(kind) == 0 || len(kind) > 64 {
 			return ErrInvalid
 		}
 	}
@@ -58,9 +62,7 @@ func (w Worker) Run(ctx context.Context) error {
 	pool, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if w.Client.routes.ha {
-		watchCtx, stopWatch := context.WithCancel(pool)
-		defer stopWatch()
-		go w.Client.routes.watchShared(watchCtx)
+		go w.Client.routes.watchShared(pool)
 	}
 	count := w.Client.routes.count()
 	if count == 1 {
@@ -123,143 +125,151 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 		}()
 	}
 
-	stream, err := v1.NewWorkerServiceClient(conn).Session(streamCtx)
+	// Registration has no work to drain. Once Registered is accepted, the
+	// session loop owns shutdown and keeps the stream alive for final ACKs.
+	stopSetup := context.AfterFunc(ctx, closeStream)
+	stream, heartbeat, err := w.register(streamCtx, conn, shard)
+	if !stopSetup() {
+		return nil
+	}
 	if err != nil {
-		return sessionError(err)
+		return err
+	}
+	*attempt = 0
+	return w.drive(ctx, streamCtx, stream, heartbeat)
+}
+
+func (w Worker) register(ctx context.Context, conn *grpc.ClientConn, shard uint32) (v1.WorkerService_SessionClient, time.Duration, error) {
+	stream, err := v1.NewWorkerServiceClient(conn).Session(ctx)
+	if err != nil {
+		return nil, 0, sessionError(err)
 	}
 	r := &v1.WorkerRegister{WorkerId: w.ID, MaxCredits: w.Credits, ShardId: shard}
 	for k := range w.Handlers {
 		r.Kinds = append(r.Kinds, k)
 	}
-	if err := stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: r}}); err != nil {
-		if err == io.EOF {
-			_, err = stream.Recv()
-		}
-		return sessionError(err)
+	// When Send returns EOF, Recv still carries the final gRPC status.
+	if err := stream.Send(&v1.WorkerFrame{Payload: &v1.WorkerFrame_Register{Register: r}}); err != nil && err != io.EOF {
+		return nil, 0, sessionError(err)
 	}
+	first, err := stream.Recv()
+	if err != nil {
+		if hint := redirect(stream.Trailer()); hint != nil && hint.shard == shard {
+			w.Client.routes.accept(hint, "")
+		}
+		return nil, 0, sessionError(err)
+	}
+	ms := first.GetRegistered().GetHeartbeatIntervalMs()
+	if !validFrame(first, false) || ms == 0 || ms > math.MaxInt64/(3*uint64(time.Millisecond)) {
+		return nil, 0, ErrSession
+	}
+	return stream, time.Duration(ms) * time.Millisecond, nil
+}
 
-	events := make(chan event, 1)
-	go func() {
-		for {
-			f, err := stream.Recv()
+func receiveFrames(ctx context.Context, stream v1.WorkerService_SessionClient, events chan<- event) {
+	for {
+		f, err := stream.Recv()
+		select {
+		case events <- event{f, err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Exactly one Send can be in flight. Report each result before accepting
+// another frame so an outstanding write has a single, unambiguous deadline.
+func sendFrames(ctx context.Context, stream v1.WorkerService_SessionClient, frames <-chan *v1.WorkerFrame, sent chan<- error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case f := <-frames:
+			err := stream.Send(f)
 			select {
-			case events <- event{f, err}:
-			case <-streamCtx.Done():
+			case sent <- err:
+			case <-ctx.Done():
 				return
 			}
 			if err != nil {
 				return
 			}
 		}
-	}()
+	}
+}
 
-	// Decouple outbound sends so HTTP/2 backpressure never stalls Cancel or CompleteAck reads.
-	outbound := make(chan *v1.WorkerFrame, 64)
-	sendErr := make(chan error, 1)
-	wrote := make(chan struct{}, 1)
-	go func() {
-		for {
-			select {
-			case <-streamCtx.Done():
-				return
-			case f := <-outbound:
-				if err := stream.Send(f); err != nil {
-					select {
-					case sendErr <- err:
-					default:
-					}
-					return
-				}
-				select {
-				case wrote <- struct{}{}:
-				default:
-				}
-			}
-		}
-	}()
+type sessionPhase uint8
+
+const (
+	serving sessionPhase = iota
+	drainRequested
+	drainSent
+)
+
+func (w Worker) drive(ctx, streamCtx context.Context, stream v1.WorkerService_SessionClient, heartbeat time.Duration) error {
+	events := make(chan event, 1)
+	outbound := make(chan *v1.WorkerFrame)
+	sent := make(chan error)
+	go receiveFrames(streamCtx, stream, events)
+	go sendFrames(streamCtx, stream, outbound, sent)
 
 	done := make(chan *v1.WorkerComplete, w.Credits)
 	active := map[uint64]context.CancelFunc{}
-	heartbeat := 5 * time.Second
 	ticker := time.NewTicker(heartbeat)
 	defer ticker.Stop()
+	silence := 3 * heartbeat
+	readTimer := time.NewTimer(silence)
+	defer readTimer.Stop()
+	writeTimer := time.NewTimer(silence)
+	writeTimer.Stop()
+	defer writeTimer.Stop()
 
-	registered := false
-	draining := false
-	drainSent := false
+	phase := serving
+	stop := ctx.Done()
 	var pending *v1.WorkerFrame
-
-	var readTimer, writeTimer *time.Timer
-	var readCh, writeCh <-chan time.Time
-	resetTimer := func(t **time.Timer, ch *<-chan time.Time, d time.Duration) {
-		if *t == nil {
-			*t = time.NewTimer(d)
-			*ch = (*t).C
-			return
-		}
-		if !(*t).Stop() {
-			select {
-			case <-(*t).C:
-			default:
-			}
-		}
-		(*t).Reset(d)
-	}
-	defer func() {
-		if readTimer != nil {
-			readTimer.Stop()
-		}
-		if writeTimer != nil {
-			writeTimer.Stop()
-		}
-	}()
-
 	for {
-		if draining && !drainSent && pending == nil && registered {
+		if phase == drainRequested && pending == nil {
 			pending = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Drain{Drain: &v1.WorkerDrain{}}}
 		}
 
+		// Keep reading cancellation and ACK frames even under send backpressure.
 		var outCh chan<- *v1.WorkerFrame
-		if pending != nil {
-			outCh = outbound
-		}
 		var tickCh <-chan time.Time
 		var doneCh <-chan *v1.WorkerComplete
-		if registered && pending == nil {
+		if pending != nil {
+			outCh = outbound
+		} else {
 			tickCh = ticker.C
 			doneCh = done
 		}
-		var stopCh <-chan struct{}
-		if !draining {
-			stopCh = ctx.Done()
-		}
 
 		select {
-		case <-stopCh:
-			if !registered {
-				return nil
-			}
-			draining = true
-			silence := 3 * heartbeat
-			resetTimer(&readTimer, &readCh, silence)
-			resetTimer(&writeTimer, &writeCh, silence)
-		case <-readCh:
+		case <-streamCtx.Done():
+			// A leader move cancels both pumps. Neither owes a terminal event.
 			return ErrSession
-		case <-writeCh:
+		case <-stop:
+			stop = nil
+			phase = drainRequested
+		case <-readTimer.C:
 			return ErrSession
-		case <-sendErr:
+		case <-writeTimer.C:
 			return ErrSession
-		case <-wrote:
-			if draining {
-				resetTimer(&writeTimer, &writeCh, 3*heartbeat)
+		case err := <-sent:
+			writeTimer.Stop()
+			if err != nil && err != io.EOF {
+				return sessionError(err)
 			}
 		case outCh <- pending:
-			if _, ok := pending.Payload.(*v1.WorkerFrame_Drain); ok {
-				drainSent = true
+			writeTimer.Reset(silence)
+			if pending.GetDrain() != nil {
+				phase = drainSent
 			}
 			pending = nil
 		case <-tickCh:
-			hb := &v1.WorkerHeartbeat{}
+			hb := &v1.WorkerHeartbeat{InflightLeaseIds: make([]uint64, 0, len(active))}
 			for id := range active {
 				hb.InflightLeaseIds = append(hb.InflightLeaseIds, id)
 			}
@@ -268,30 +278,16 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 			pending = &v1.WorkerFrame{Payload: &v1.WorkerFrame_Complete{Complete: v}}
 		case e := <-events:
 			if e.err != nil {
-				if hint := redirect(stream.Trailer()); hint != nil {
-					w.Client.routes.accept(hint, "")
-				}
-				if registered && e.err == io.EOF && drainSent && len(active) == 0 {
+				if e.err == io.EOF && phase == drainSent && len(active) == 0 {
 					return nil
 				}
 				return sessionError(e.err)
 			}
-			if draining {
-				resetTimer(&readTimer, &readCh, 3*heartbeat)
-			}
-			if !validFrame(e.frame, registered) {
+			if !validFrame(e.frame, true) {
 				return ErrSession
 			}
+			readTimer.Reset(silence)
 			switch p := e.frame.Payload.(type) {
-			case *v1.EngineFrame_Registered:
-				registered = true
-				*attempt = 0
-				interval := time.Duration(p.Registered.HeartbeatIntervalMs) * time.Millisecond
-				if interval <= 0 {
-					return ErrSession
-				}
-				heartbeat = interval
-				ticker.Reset(heartbeat)
 			case *v1.EngineFrame_Cancel:
 				if w.OnCancel != nil {
 					w.OnCancel(p.Cancel.LeaseId)
@@ -309,40 +305,9 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 				active[d.LeaseId] = cancel
 				go func() {
 					defer cancel()
-					inv := Invocation{
-						ID:             d.EntityId,
-						Kind:           d.Kind,
-						Namespace:      d.Namespace,
-						EntityKind:     d.EntityKind,
-						Window:         d.MonitorWindow,
-						Revision:       d.MonitorRevision,
-						LeaseID:        d.LeaseId,
-						DeadlineMS:     d.DeadlineMs,
-						PayloadVersion: d.PayloadVersion,
-						Payload:        d.Payload,
-						Checkpoint:     d.Checkpoint,
-						Governor: &GovernorClient{
-							rpc:   v1.NewGovernorServiceClient(w.Client.routes),
-							id:    d.LeaseId,
-							token: d.FencingToken,
-						},
-					}
-					o, err := handler(run, inv)
-					if err != nil {
-						if w.OnHandlerError != nil {
-							w.OnHandlerError(d.Kind, err)
-						}
-						o = Retryable(nil)
-					} else if o.value == nil {
-						o = Retryable(nil)
-					}
+					completion := w.invoke(run, handler, d)
 					select {
-					case done <- &v1.WorkerComplete{
-						LeaseId:         d.LeaseId,
-						FencingToken:    d.FencingToken,
-						Outcome:         o.value,
-						CreditReplenish: 1,
-					}:
+					case done <- completion:
 					case <-streamCtx.Done():
 					}
 				}()
@@ -350,6 +315,42 @@ func (w Worker) session(ctx context.Context, conn *grpc.ClientConn, attempt *int
 				delete(active, p.CompleteAck.LeaseId)
 			}
 		}
+	}
+}
+
+func (w Worker) invoke(ctx context.Context, handler Handler, d *v1.EngineDispatch) *v1.WorkerComplete {
+	inv := Invocation{
+		ID:             d.EntityId,
+		Kind:           d.Kind,
+		Namespace:      d.Namespace,
+		EntityKind:     d.EntityKind,
+		Window:         d.MonitorWindow,
+		Revision:       d.MonitorRevision,
+		LeaseID:        d.LeaseId,
+		DeadlineMS:     d.DeadlineMs,
+		PayloadVersion: d.PayloadVersion,
+		Payload:        d.Payload,
+		Checkpoint:     d.Checkpoint,
+		Governor: &GovernorClient{
+			rpc:   v1.NewGovernorServiceClient(w.Client.routes),
+			id:    d.LeaseId,
+			token: d.FencingToken,
+		},
+	}
+	o, err := handler(ctx, inv)
+	if err != nil {
+		if w.OnHandlerError != nil {
+			w.OnHandlerError(d.Kind, err)
+		}
+		o = Retryable(nil)
+	} else if o.value == nil {
+		o = Retryable(nil)
+	}
+	return &v1.WorkerComplete{
+		LeaseId:         d.LeaseId,
+		FencingToken:    d.FencingToken,
+		Outcome:         o.value,
+		CreditReplenish: 1,
 	}
 }
 

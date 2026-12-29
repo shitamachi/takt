@@ -82,19 +82,16 @@ func (c *Client) Pools() v1.GovernorServiceClient {
 	return v1.NewGovernorServiceClient(c.routes)
 }
 
-// Cluster returns a ClusterServiceClient aimed at the current known leader for shard.
+// Cluster returns a raw client pinned to the current endpoint for shard.
+// Use Topology to query all seeds during a leadership change.
 func (c *Client) Cluster(shard uint32) v1.ClusterServiceClient {
 	return v1.NewClusterServiceClient(c.routes.connection(shard, ""))
 }
 
-// Topology queries the cluster topology from a known seed and updates the local routing cache.
+// Topology queries all configured seeds concurrently and returns the newest
+// response within the discovery timeout or ctx deadline, whichever comes first.
 func (c *Client) Topology(ctx context.Context) (*v1.ClusterTopology, error) {
-	top, err := c.Cluster(0).GetTopology(ctx, &v1.Empty{})
-	if err != nil {
-		return nil, err
-	}
-	c.routes.learn(top, 0)
-	return top, nil
+	return c.routes.refresh(ctx)
 }
 
 // Submit submits an idempotent job specification using its embedded shard key.

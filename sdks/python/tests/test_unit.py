@@ -216,3 +216,95 @@ async def test_report_all_reports_remaining_grants_after_error() -> None:
 async def _noop_handler(inv: takt.Invocation) -> takt.Outcome:
     _ = inv
     return takt.Outcome.completed()
+
+
+def test_demand_uses_typed_factories_and_validated_constructor() -> None:
+    assert takt.Demand.scoped("q").is_scoped is True
+    assert takt.Demand.scoped_call("q") == takt.Demand("q", 1, 1, True)
+    assert takt.Demand.declared("q") == takt.Demand("q", 1, 0, False)
+    for args in (
+        ("", 1, 0, False), ("q", 0, 1, True), ("q", 1, 1, False),
+        ("q", 1, 0, True), ("q", 1, -1, False), ("q", 2**32, 1, True),
+    ):
+        with pytest.raises(takt.InvalidConfigError):
+            takt.Demand(*args)
+
+
+def test_outcome_requires_and_preserves_oneof() -> None:
+    with pytest.raises(takt.InvalidConfigError):
+        takt.Outcome.from_proto(v1.Outcome())
+    original = v1.Outcome(completed=v1.OutcomeCompleted())
+    outcome = takt.Outcome.from_proto(original)
+    original.Clear()
+    outcome.proto.Clear()
+    assert outcome.proto.WhichOneof("kind") == "completed"
+
+
+@pytest.mark.parametrize("invalid", [None, 0, 129])
+async def test_topology_chooses_latest_valid_response(
+    monkeypatch: pytest.MonkeyPatch, invalid: int | None,
+) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    class Discovery:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        async def GetTopology(self, *_: Any, **kwargs: Any) -> v1.ClusterTopology:
+            assert kwargs["timeout"] == 0.125
+            if self.index == 0:
+                if invalid is None:
+                    raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+                return v1.ClusterTopology(epoch=15, total_shards=invalid)
+            if self.index == 2:
+                await asyncio.sleep(0)
+            return v1.ClusterTopology(
+                epoch=15 - self.index,
+                total_shards=1,
+                nodes=[v1.NodeInfo(node_id=1, client_addr=f"127.0.0.1:{self.index}")],
+                shards=[v1.ShardRoute(shard_id=1, leader_node_id=1)],
+            )
+
+    client = takt.Client(takt.Config(seeds=[f"127.0.0.1:{i}" for i in range(3)]))
+    monkeypatch.setattr(rpc, "ClusterServiceStub", Discovery)
+    monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+    try:
+        assert not client.routes.learn(v1.ClusterTopology(epoch=16, total_shards=129))
+        top = await client.topology(timeout=0.125)
+        assert top.epoch == 14
+        assert client.routes.target_for(1) == "127.0.0.1:1"
+    finally:
+        await client.close()
+
+
+async def test_offline_seed_does_not_mask_standalone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from takt.v1 import takt_pb2_grpc as rpc
+
+    class Discovery:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        async def GetTopology(self, *_: Any, **kwargs: Any) -> v1.ClusterTopology:
+            if self.index == 0:
+                raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE)
+            raise _FakeRpcError(grpc.StatusCode.UNIMPLEMENTED)
+
+    client = takt.Client(takt.Config(seeds=["127.0.0.1:1", "127.0.0.1:2"]))
+    try:
+        monkeypatch.setattr(rpc, "ClusterServiceStub", Discovery)
+        monkeypatch.setattr(client.routes, "_channel_at", lambda index: index)
+        await client.routes.refresh()
+        assert client.routes.discovered and client.routes.total == 1
+    finally:
+        await client.close()
+
+
+async def test_worker_checks_registration_before_discovery() -> None:
+    async with takt.Client(takt.Config(address="127.0.0.1:1")) as client:
+        for ident, kind, credits in (("", "k", 1), ("界" * 43, "k", 1), ("w", "", 1),
+                                     ("w", "k", 0), ("w", "k", 4097)):
+            worker = takt.Worker(
+                client=client, worker_id=ident, handlers={kind: _noop_handler}, credits=credits
+            )
+            with pytest.raises(takt.InvalidConfigError):
+                await worker.run(asyncio.Event())

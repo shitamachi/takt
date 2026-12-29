@@ -29,4 +29,8 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
+takt-proto = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
+uuid = { version = "1", features = ["v4"] }

@@ -20,3 +20,6 @@ tokio.workspace = true
 takt-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

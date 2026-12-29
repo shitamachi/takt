@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
+from takt.errors import InvalidConfigError
 from takt.v1 import takt_pb2 as v1
 
 if TYPE_CHECKING:
@@ -44,20 +45,29 @@ class Demand:
     pool: str
     tokens: int
     units: int
-    scoped: bool
+    is_scoped: bool
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.pool.encode()) <= 64:
+            raise InvalidConfigError("pool must be 1..=64 bytes")
+        if type(self.tokens) is not int or not 0 < self.tokens < 2**32:
+            raise InvalidConfigError("tokens must be a positive uint32")
+        if type(self.units) is not int or not 0 <= self.units < 2**32:
+            raise InvalidConfigError("units must be a uint32")
+        if self.is_scoped is not (self.units > 0):
+            raise InvalidConfigError("only scoped demands require positive units")
 
     @classmethod
-    def scoped_call(cls, pool: str, tokens: int = 1, units: int = 1) -> Demand:
+    def scoped(cls, pool: str, tokens: int = 1, units: int = 1) -> Demand:
         """Request concurrency units and rate tokens scoped to one call (acquire-on-charge)."""
-        return cls(pool=pool, tokens=tokens, units=units, scoped=True)
+        return cls(pool=pool, tokens=tokens, units=units, is_scoped=True)
 
     @classmethod
     def declared(cls, pool: str, tokens: int = 1) -> Demand:
         """Charge rate tokens against a concurrency slot reserved at dispatch time."""
-        return cls(pool=pool, tokens=tokens, units=0, scoped=False)
+        return cls(pool=pool, tokens=tokens, units=0, is_scoped=False)
 
-    # Convenience alias matching Go/Rust naming: Demand.scoped("pool", 1)
-    scoped = scoped_call  # type: ignore[assignment]
+    scoped_call = scoped
 
 
 @dataclass(frozen=True)
@@ -77,12 +87,17 @@ class Outcome:
     """Completion returned by a worker handler for one fenced attempt."""
 
     def __init__(self, proto: v1.Outcome) -> None:
-        self._proto = proto
+        if not proto.WhichOneof("kind"):
+            raise InvalidConfigError("outcome requires a kind")
+        self._proto = v1.Outcome()
+        self._proto.CopyFrom(proto)
 
     @property
     def proto(self) -> v1.Outcome:
-        """Underlying protobuf Outcome."""
-        return self._proto
+        """Return a copy so mutations cannot invalidate an in-flight result."""
+        result = v1.Outcome()
+        result.CopyFrom(self._proto)
+        return result
 
     def __repr__(self) -> str:
         return "takt.Outcome([redacted])"

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "takt-sdk"
-version = "0.1.0"
+version = "0.1.1"
 description = "Official async Python client and worker SDK for Takt"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -23,8 +23,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "grpcio>=1.68.0",
-    "protobuf>=5.28.0",
+    "grpcio>=1.86.1",
+    "protobuf>=7.35.1",
     "xxhash>=3.5.0",
 ]
 
@@ -35,7 +35,7 @@ Documentation = "https://github.com/shitamachi/takt/tree/main/sdks/python"
 
 [dependency-groups]
 dev = [
-    "grpcio-tools>=1.68.0",
+    "grpcio-tools==1.86.1",
     "mypy>=1.13.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",

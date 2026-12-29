@@ -1,8 +1,9 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = "../../proto/takt/v1/takt.proto";
+    let path = "proto/takt/v1/takt.proto";
     println!("cargo:rerun-if-changed={path}");
-    let descriptors = protox::compile([path], ["../../proto"])?;
+    let descriptors = protox::compile([path], ["proto"])?;
     tonic_prost_build::configure()
+        .build_server(cfg!(feature = "server"))
         .skip_debug([
             ".takt.v1.RaftEnvelope",
             ".takt.v1.FencingToken",

@@ -129,7 +129,7 @@ members=[%s]
 				return false
 			}
 		}
-		d.cli.routes.learn(top, 1)
+		d.cli.routes.learn(top)
 		balance = map[uint64]int{}
 		for _, s := range top.Shards {
 			if s.LeaderNodeId == 0 {

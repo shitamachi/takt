@@ -1,28 +1,29 @@
 //! Lightweight remote Rust client and worker SDK for Takt.
 //!
-//! This crate depends only on the wire contract and Tokio/Tonic transport —
-//! zero Raft, Axum, or storage engine dependencies. For an in-process embedded
-//! scheduler, use the `takt` crate, which re-exports this SDK alongside
-//! `EmbeddedEngine`.
+//! Client builds use shared core and governor types with the Tonic client
+//! transport. The SDK does not require Raft, Axum, or a storage engine. For
+//! an in-process scheduler, use the `takt` crate, which re-exports this SDK
+//! alongside `EmbeddedEngine`.
 //!
 //! Use the same routing key for the entire job lifecycle:
 //!
 //! ```no_run
 //! # async fn example(spec: takt_sdk::JobSpec) -> takt_sdk::Result<()> {
 //! let client = takt_sdk::RemoteClient::connect("http://127.0.0.1:7233").await?;
-//! let id = spec.id.clone();
-//! let key = spec.shard_key.clone();
+//! let job = takt_sdk::JobRef::from(&spec);
 //! client.submit_job(spec).await?;
-//! let view = client.job_with_key(&id, &key).await?;
+//! let view = client.get_job(job).await?;
 //! # let _ = view;
 //! # Ok(()) }
 //! ```
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations, missing_docs)]
+mod identity;
 mod routing;
 mod transport;
 mod worker;
 
+pub use identity::{DataShardId, JobRef, MonitorRef};
 pub use routing::{RemoteClient, RoutedControl};
 pub use takt_core::Bytes;
 pub use takt_governor::{
@@ -42,15 +43,49 @@ pub use worker::{ExecutionContext, GovernorClient, Handler, Outcome, RemoteWorke
 /// and handler ABI with `EmbeddedEngine` without pulling server crates into `takt-sdk`.
 #[doc(hidden)]
 pub mod bridge {
-    pub use crate::worker::{
-        Frames, LocalBackend, LocalWorker, WorkerInput, local_governor, start_local,
-    };
+    pub use crate::worker::{Frames, LocalBackend, WorkerConfig, WorkerInput, start_local};
+}
+
+/// Stable classification of failures while opening or shutting down a local engine.
+/// The original engine error is available through [std::error::Error::source].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LocalFailure {
+    /// Another engine owns the directory.
+    Locked,
+    /// The directory belongs to a different node or shard.
+    Identity,
+    /// Durable data could not be verified.
+    Corrupted,
+    /// I/O failed. Reopen and reconcile before retrying mutations.
+    Io(std::io::ErrorKind),
+    /// A write may already be durable. Reopen and reconcile it.
+    Fenced,
+    /// Storage has reached its admission limit.
+    StoragePressure,
+    /// The writer is busy or an operation was interrupted.
+    Busy,
+    /// Configuration or local input is invalid.
+    Invalid,
+    /// The engine or a supervised task stopped.
+    Closed,
+    /// A local failure without a more specific classification.
+    Other,
 }
 
 /// Typed failures. An interrupted mutation may already be committed.
 #[non_exhaustive]
 #[derive(thiserror::Error)]
 pub enum Error {
+    /// A local engine operation failed. Diagnostics never format the source.
+    #[error("local engine failed ({kind:?})")]
+    Local {
+        /// Recovery classification independent of the storage implementation.
+        kind: LocalFailure,
+        /// Original error for applications that need engine-specific details.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// No configured endpoint could serve the operation.
     #[error("connection failed")]
     Connection,
@@ -135,15 +170,6 @@ fn endpoint(s: impl Into<String>) -> Result<Endpoint> {
 }
 
 impl RemoteClient {
-    /// Fetch the cluster topology from the metadata shard leader or a seed.
-    pub async fn topology(&self) -> Result<wire::ClusterTopology> {
-        Ok(self
-            .cluster(0)
-            .get_topology(wire::Empty {})
-            .await?
-            .into_inner())
-    }
-
     /// Install a policy in a single-shard deployment.
     pub async fn put_policy(&self, policy: SchedulePolicy) -> Result<wire::MutationReceipt> {
         self.require_single().await?;
@@ -156,15 +182,10 @@ impl RemoteClient {
         shard_id: u32,
         policy: SchedulePolicy,
     ) -> Result<wire::MutationReceipt> {
-        if shard_id == 0 {
-            return Err(Error::Invalid);
-        }
+        let shard = DataShardId::try_from(shard_id)?;
         Ok(self
             .routed()
-            .put_policy(Request::new(wire::PutPolicyRequest {
-                policy: Some(policy),
-                shard_id,
-            }))
+            .put_policy(Request::new(shard.policy_request(policy)))
             .await?
             .into_inner())
     }
@@ -205,13 +226,14 @@ impl RemoteClient {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::MonitorDetail> {
+        self.get_monitor(MonitorRef::new(id, shard_key)).await
+    }
+
+    /// Read a monitor using its original identity and routing key.
+    pub async fn get_monitor(&self, entity: MonitorRef) -> Result<wire::MonitorDetail> {
         Ok(self
             .routed()
-            .get_monitor(Request::new(wire::GetMonitorRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-                consistency: wire::Consistency::Linearizable as i32,
-            }))
+            .get_monitor(Request::new(entity.read()))
             .await?
             .into_inner())
     }
@@ -237,12 +259,14 @@ impl RemoteClient {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::MutationReceipt> {
+        self.cancel(JobRef::new(id, shard_key)).await
+    }
+
+    /// Cancel a job on the shard that accepted it.
+    pub async fn cancel(&self, entity: JobRef) -> Result<wire::MutationReceipt> {
         Ok(self
             .routed()
-            .cancel_job(Request::new(wire::CancelJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .cancel_job(Request::new(entity.cancel()))
             .await?
             .into_inner())
     }
@@ -259,13 +283,14 @@ impl RemoteClient {
         id: impl Into<String>,
         shard_key: impl Into<String>,
     ) -> Result<wire::JobView> {
+        self.get_job(JobRef::new(id, shard_key)).await
+    }
+
+    /// Read a job using its original identity and routing key.
+    pub async fn get_job(&self, entity: JobRef) -> Result<wire::JobView> {
         Ok(self
             .routed()
-            .get_job(Request::new(wire::GetJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-                consistency: wire::Consistency::Linearizable as i32,
-            }))
+            .get_job(Request::new(entity.read()))
             .await?
             .into_inner())
     }
@@ -278,10 +303,7 @@ impl RemoteClient {
     ) -> Result<wire::MutationReceipt> {
         Ok(self
             .routed()
-            .acknowledge_failure(Request::new(wire::AcknowledgeJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .acknowledge_failure(Request::new(JobRef::new(id, shard_key).acknowledge()))
             .await?
             .into_inner())
     }
@@ -294,10 +316,7 @@ impl RemoteClient {
     ) -> Result<wire::MutationReceipt> {
         Ok(self
             .routed()
-            .acknowledge_terminal(Request::new(wire::AcknowledgeJobRequest {
-                id: id.into(),
-                shard_key: shard_key.into(),
-            }))
+            .acknowledge_terminal(Request::new(JobRef::new(id, shard_key).acknowledge()))
             .await?
             .into_inner())
     }
@@ -315,6 +334,8 @@ macro_rules! opaque_debug {
 }
 
 opaque_debug!(
+    JobRef,
+    MonitorRef,
     RpcChannel,
     RemoteClient,
     RoutedControl,
@@ -337,6 +358,14 @@ mod tests {
             epoch: 3,
             addr: "private-value".into(),
         };
-        assert!(!format!("{worker:?} {outcome:?} {redirect:?}").contains("private-value"));
+        let local = Error::Local {
+            kind: LocalFailure::Other,
+            source: Box::new(std::io::Error::other("private-value")),
+        };
+        let job = JobRef::new("private-value", "private-value");
+        let monitor = MonitorRef::new("private-value", "private-value");
+        let diagnostics =
+            format!("{worker:?} {outcome:?} {redirect:?} {local} {local:?} {job:?} {monitor:?}");
+        assert!(!diagnostics.contains("private-value"));
     }
 }

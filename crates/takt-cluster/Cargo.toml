@@ -29,7 +29,7 @@ tempfile.workspace = true
 takt-core.workspace = true
 takt-governor.workspace = true
 takt-storage.workspace = true
-takt-proto.workspace = true
+takt-proto = { workspace = true, features = ["server"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true

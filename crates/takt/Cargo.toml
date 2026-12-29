@@ -16,8 +16,9 @@ workspace = true
 
 [dependencies]
 takt-cluster.workspace = true
+takt-storage.workspace = true
 takt-governor.workspace = true
-takt-proto.workspace = true
+takt-proto = { workspace = true, features = ["server"] }
 takt-sdk.workspace = true
 tokio.workspace = true
 tonic.workspace = true

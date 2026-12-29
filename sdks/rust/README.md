@@ -1,30 +1,51 @@
-# Takt Rust SDK (`takt-sdk`)
+# Takt Rust SDK
 
-Lightweight remote Rust client and worker SDK for [Takt](../../README.md) with zero server, Raft, Axum, or storage dependencies.
-
-> Need an in-process embedded engine without opening any TCP socket? Use the [`takt`](../../crates/takt) crate, which re-exports `takt-sdk` alongside `EmbeddedEngine`.
+`takt-sdk` provides a remote client and a credit-paced worker for [Takt](https://github.com/shitamachi/takt).
+For an in-process scheduler, the `takt` crate re-exports the same client,
+`Handler` trait and worker types alongside `EmbeddedEngine`.
 
 ## Install
 
 ```toml
 [dependencies]
-takt-sdk = "0.1"
+takt-sdk = "0.1.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 ```
 
-## Features
+The normal dependency graph uses shared core and governor types, the protocol
+client and Tokio/Tonic. A standalone client build excludes OpenRaft, Axum and
+the storage engine. The SDK's own integration tests enable Tonic servers.
 
-- **Zero server dependencies**: Depends only on `takt-proto`, `tonic`, `tokio`, and core wire types — no `openraft`, `axum`, `zstd`, or `takt-storage`.
-- **Topology-aware routing**: Consistent XXH3-64 shard hashing, per-shard and per-pool redirect epoch tracking, automatic leader failover, and safe retry rules.
-- **Credit-paced bidirectional Worker**: Shared single `WatchTopology` stream across all shards, backpressure-safe cancellation via `tx.reserve()`, independent bidirectional drain timeouts, and redacted diagnostics.
-- **Strict Rust hygiene**: `#![forbid(unsafe_code)]`, `#![warn(missing_docs, missing_debug_implementations)]`, `#[non_exhaustive]` public errors/handles.
+## Route each job consistently
 
-## Quick Example
+```rust
+use takt_sdk::{JobRef, JobSpec, RemoteClient, wire::JobView};
 
-Run against a local `taktd` instance:
-
-```sh
-cargo run --locked -p takt-sdk --example remote
+async fn submit(client: &RemoteClient, spec: JobSpec) -> takt_sdk::Result<JobView> {
+    let job = JobRef::from(&spec);
+    client.submit_job(spec).await?;
+    client.get_job(job).await
+}
 ```
 
-See [examples/remote.rs](examples/remote.rs) and [docs/embedded-rust.md](../../docs/embedded-rust.md).
+Use `RemoteClient::connect_seeds` with the allowed cluster endpoints. A topology
+read queries the seeds concurrently and prefers the newest valid response.
+An empty shard key selects hashing by ID. Keep the key for later cancellation
+and acknowledgement. Use `MonitorRef` for monitor queries.
+
+## Run a worker
+
+From a checkout with a local daemon running, try
+`cargo run --locked -p takt-sdk --example remote`. Set `TAKT_ENDPOINT` to
+change the default URL of `http://127.0.0.1:7233`. The example submits a fresh
+job, waits for confirmed success and drains its worker before returning.
+
+Each worker shares its handlers and topology watch across shard sessions.
+Worker IDs are unique by default and stable across reconnects. Reusing an
+explicit ID replaces that worker on the same shard. Credits apply per stream.
+Handlers should observe `ExecutionContext::cancellation` and use idempotency
+keys for external effects. An interrupted completion can already be durable.
+
+See the [example](https://github.com/shitamachi/takt/blob/main/sdks/rust/examples/remote.rs)
+and [migration guide](https://github.com/shitamachi/takt/blob/main/docs/embedded-rust.md)
+for cancellation, error recovery and the v0.1.1 change to `Outcome::kind()`.

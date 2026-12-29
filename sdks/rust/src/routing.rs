@@ -252,7 +252,10 @@ impl RemoteClient {
         update != RouteUpdate::Stale
     }
 
-    fn learn(&self, topology: wire::ClusterTopology) {
+    fn learn(&self, topology: &wire::ClusterTopology) {
+        if DataShardId::try_from(topology.total_shards).is_err() {
+            return;
+        }
         let epoch = topology.epoch;
         // Resolve addresses before locking. Only configured seeds are eligible.
         let nodes: HashMap<_, _> = topology
@@ -272,17 +275,17 @@ impl RemoteClient {
             return;
         }
         table.epoch = epoch;
-        table.total = topology.total_shards.clamp(1, 128);
+        table.total = topology.total_shards;
         let mut changed = false;
-        for route in topology.shards {
+        for route in &topology.shards {
             if let Some(&target) = nodes.get(&route.leader_node_id) {
                 changed |= table.set_leader(route.shard_id, target) == RouteUpdate::Moved;
             }
         }
         table.pools.retain(|_, target| target.epoch > epoch);
-        for (pool, owner) in topology.pool_owners {
-            if let Some(&target) = nodes.get(&owner) {
-                table.pools.entry(pool).or_insert(target);
+        for (pool, owner) in &topology.pool_owners {
+            if let Some(&target) = nodes.get(owner) {
+                table.pools.entry(pool.clone()).or_insert(target);
             }
         }
         drop(table);
@@ -291,36 +294,40 @@ impl RemoteClient {
         }
     }
 
-    async fn refresh(&self) {
-        let mut queries = tokio::task::JoinSet::new();
-        for (_, conn) in &self.0.seeds {
-            let mut client = ClusterServiceClient::new(conn.clone());
-            queries.spawn(async move {
+    /// Query configured seeds concurrently and cache the newest valid topology.
+    ///
+    /// Single-shard deployments do not advertise a metadata shard. Bypassing
+    /// the cached route here lets discovery recover even if seed zero is down.
+    pub async fn topology(&self) -> Result<wire::ClusterTopology> {
+        let queries = self.0.seeds.iter().map(|(_, channel)| {
+            let mut client = ClusterServiceClient::new(channel.clone());
+            async move {
                 tokio::time::timeout(
                     Duration::from_millis(300),
                     client.get_topology(wire::Empty {}),
                 )
                 .await
-            });
-        }
-        while let Some(r) = queries.join_next().await {
-            match r {
-                Ok(Ok(Ok(response))) => {
-                    self.learn(response.into_inner());
-                }
-                Ok(Ok(Err(e)))
-                    if matches!(
-                        e.code(),
-                        tonic::Code::Unimplemented
-                            | tonic::Code::PermissionDenied
-                            | tonic::Code::Unauthenticated
-                    ) =>
-                {
-                    let mut t = self.table();
-                    t.total = t.total.max(1);
-                }
-                _ => {}
+                .map_err(|_| Error::Connection)?
+                .map(tonic::Response::into_inner)
+                .map_err(Error::from)
             }
+        });
+        let topology = newest_topology(futures_util::future::join_all(queries).await)?;
+        self.learn(&topology);
+        Ok(topology)
+    }
+
+    async fn refresh(&self) {
+        // Standalone nodes lack discovery. Session and control RPCs still
+        // decide authorization when discovery is unavailable to this role.
+        if let Err(Error::Rpc(
+            tonic::Code::Unimplemented
+            | tonic::Code::PermissionDenied
+            | tonic::Code::Unauthenticated,
+        )) = self.topology().await
+        {
+            let mut table = self.table();
+            table.total = table.total.max(1);
         }
     }
 
@@ -350,7 +357,7 @@ impl RemoteClient {
                         match stream.message().await {
                             Ok(Some(top)) => {
                                 attempt = 0;
-                                self.learn(top);
+                                self.learn(&top);
                             }
                             Ok(None) => break None,
                             Err(status) => break Some(status),
@@ -384,6 +391,36 @@ impl RemoteClient {
         // its actual group but require refresh before recomputing the key.
         Some(self.accept(h.shard_id, h.topology_epoch, &h.leader_addr) && h.shard_id == self.1)
     }
+}
+
+fn newest_topology(
+    responses: impl IntoIterator<Item = Result<wire::ClusterTopology>>,
+) -> Result<wire::ClusterTopology> {
+    let mut best = None;
+    let mut failure = Error::Connection;
+    for response in responses {
+        match response {
+            Ok(top) if DataShardId::try_from(top.total_shards).is_ok() => {
+                if best
+                    .as_ref()
+                    .is_none_or(|old: &wire::ClusterTopology| top.epoch > old.epoch)
+                {
+                    best = Some(top);
+                }
+            }
+            Ok(_) => failure = Error::Invalid,
+            Err(error)
+                if matches!(
+                    failure,
+                    Error::Connection | Error::Rpc(tonic::Code::Unavailable)
+                ) =>
+            {
+                failure = error;
+            }
+            Err(_) => {}
+        }
+    }
+    best.ok_or(failure)
 }
 
 async fn backoff(n: u32) {
@@ -494,6 +531,33 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     const SECOND: &str = "127.0.0.1:2";
+    #[test]
+    fn discovery_prefers_the_newest_valid_success_in_any_order() {
+        let response = |epoch, total_shards| {
+            Ok(wire::ClusterTopology {
+                epoch,
+                total_shards,
+                ..Default::default()
+            })
+        };
+        for epochs in [[4, 7], [7, 4]] {
+            let [a, b] = epochs;
+            let top = newest_topology([
+                Err(Error::Connection),
+                response(a, 2),
+                response(10, 0),
+                response(b, 2),
+                Err(Error::Rpc(tonic::Code::Unavailable)),
+            ])
+            .unwrap();
+            assert_eq!(top.epoch, 7);
+        }
+        assert!(matches!(
+            newest_topology([response(7, 129)]),
+            Err(Error::Invalid)
+        ));
+    }
+
     async fn undiscovered() -> RemoteClient {
         RemoteClient::connect_seeds(["http://127.0.0.1:1".into(), format!("http://{SECOND}")])
             .await
@@ -640,12 +704,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_watch_cannot_poison_the_topology_epoch() {
+        let client = undiscovered().await;
+        for total_shards in [0, 129] {
+            client.learn(&wire::ClusterTopology {
+                total_shards,
+                epoch: u64::MAX,
+                ..Default::default()
+            });
+        }
+        assert_eq!(client.table().total, 0);
+        assert!(client.accept(1, 1, SECOND));
+    }
+
+    #[tokio::test]
     async fn one_topology_update_only_interrupts_moved_sessions() {
         let client = undiscovered().await;
         let other = client.group(2);
         let (_, stayed) = client.session_target();
         let (_, moved) = other.session_target();
-        client.learn(wire::ClusterTopology {
+        client.learn(&wire::ClusterTopology {
             epoch: 1,
             total_shards: 2,
             nodes: vec![wire::NodeInfo {
@@ -671,7 +749,7 @@ mod tests {
         let client = undiscovered().await;
         assert!(client.accept(1, 7, SECOND));
         assert!(client.redirect_pool("p", &redirect(1)));
-        client.learn(wire::ClusterTopology {
+        client.learn(&wire::ClusterTopology {
             epoch: 6,
             total_shards: 2,
             nodes: vec![

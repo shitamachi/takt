@@ -1,6 +1,6 @@
 # Takt
 
-[English](README.md) · [快速开始](docs/quickstart.md#中文快速开始) · [架构](docs/architecture.md) · [基准](docs/benchmarks.md)
+[English](README.md) · [快速开始](docs/quickstart.md#中文快速开始) · [架构](docs/architecture.md) · [基准](docs/benchmarks.md) · [v0.1.1 发布验收](docs/v0.1.1.md)
 
 Takt 是纯 Rust 实现的高密度持久化调度与资源治理分布式派发引擎。可嵌入 Tokio 应用零网络运行，也可部署为单机守护进程或 Multi-Raft 复制集群。Worker 通过双向 gRPC 流声明任务类型与并发额度；引擎先持久化租约再派发，切主后严格拒绝过期的迟到完成。
 
@@ -40,4 +40,4 @@ target/release/taktd
 
 在本地 Apple 芯片主机上，333,673 个策略驱动 Monitor 的存储基准实测常驻内存 117.95 MiB，120 QPS 逻辑 WAL 约 1.11 GiB/天，含 10,000 条尾日志的冷恢复耗时 0.22 秒；三进程 16 分片下查询 200 条 Monitor 元数据耗时 0.57 ms，吞吐扩展 4.23×。详见[基准报告](docs/benchmarks.md)、[Rust 质量复审](docs/rust-review.md)与 [Phase 3 验收报告](docs/phase3.md)。
 
-[设计 RFC](docs/rfc) · [协议](proto/takt/v1/takt.proto) · [工程规范](AGENTS.md) · [Apache-2.0](LICENSE-APACHE) 或 [MIT](LICENSE-MIT) 双许可
+[设计 RFC](docs/rfc) · [协议](crates/takt-proto/proto/takt/v1/takt.proto) · [工程规范](AGENTS.md) · [Apache-2.0](LICENSE-APACHE) 或 [MIT](LICENSE-MIT) 双许可

@@ -166,7 +166,7 @@ impl<'a> TxOverlay<'a> {
     /// Validate one command in isolation. On failure the overlay still
     /// contains exactly the previously accepted prefix.
     pub fn stage(&mut self, cmd: Command) -> Result<StageResult, CoreError> {
-        self.plan_stage(cmd, false)
+        self.plan_stage(cmd, false, |_| Ok(()))
     }
 
     /// Symbol allocation within one decoded command, independent of the batch size.
@@ -175,10 +175,34 @@ impl<'a> TxOverlay<'a> {
             cmd,
             Command::InternKind(_) | Command::InternClass(_) | Command::InternExecution(_)
         ))?;
-        self.plan_stage(cmd, true)
+        self.plan_stage(cmd, true, |_| Ok(()))
     }
 
-    fn plan_stage(&mut self, cmd: Command, intern: bool) -> Result<StageResult, CoreError> {
+    /// Offer a fully validated dispatch token before merging its changes.
+    /// A refused reservation leaves the previously staged prefix untouched.
+    /// The caller owns accepted reservations until commit or abort.
+    pub fn try_dispatch(
+        &mut self,
+        entity: Entity,
+        reserve: impl FnOnce(FencingToken) -> bool,
+    ) -> Result<FencingToken, CoreError> {
+        match self.plan_stage(Command::Dispatch(entity), false, |result| {
+            let StageResult::Dispatched(token) = result else {
+                return Err(CoreError::Invalid);
+            };
+            reserve(*token).then_some(()).ok_or(CoreError::Capacity)
+        })? {
+            StageResult::Dispatched(token) => Ok(token),
+            _ => Err(CoreError::Invalid),
+        }
+    }
+
+    fn plan_stage(
+        &mut self,
+        cmd: Command,
+        intern: bool,
+        accept: impl FnOnce(&StageResult) -> Result<(), CoreError>,
+    ) -> Result<StageResult, CoreError> {
         if (intern && self.interns >= 256) || (!intern && self.count >= 64) {
             return Err(CoreError::BatchFull);
         }
@@ -189,6 +213,7 @@ impl<'a> TxOverlay<'a> {
             admission: false,
         };
         let result = patch.plan(cmd)?;
+        accept(&result)?;
         let Scratch {
             usage,
             changes,

@@ -257,7 +257,52 @@ async fn due_group_and_buffered_completions_share_durable_boundaries() {
     verify_batch(&e).await;
     e.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn local_reservations_commit_only_the_available_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.pools
+        .insert("cpu".into(), takt_governor::ResourcePoolPolicy::new(2));
+    let e = Engine::open(cfg).await.unwrap();
+    monitors_with_resources(
+        &e,
+        3,
+        5000,
+        vec![ResourceDemand {
+            resource: "cpu".into(),
+            units: 1,
+            ..Default::default()
+        }],
+    )
+    .await;
+    let mut stream = Stream::credits(&e, "limited", 3).await;
+    let first = stream.dispatch().await;
+    let second = stream.dispatch().await;
+    let index = first.fencing_token.unwrap().log_index;
+    assert_eq!(second.fencing_token.unwrap().log_index, index);
+    stream.quiet().await;
+    stream.complete(&first, 0).await;
+    assert!(matches!(stream.recv().await, E::CompleteAck(_)));
+    let last = stream.dispatch().await;
+    assert_ne!(last.entity_id, first.entity_id);
+    assert_ne!(last.entity_id, second.entity_id);
+    assert_eq!(last.fencing_token.unwrap().log_index, index + 2);
+    for frame in [second, last] {
+        stream.complete(&frame, 0).await;
+        assert!(matches!(stream.recv().await, E::CompleteAck(_)));
+    }
+    e.shutdown().await.unwrap();
+}
+
 async fn monitors(e: &Engine, count: u128, timeout_ms: u64) {
+    monitors_with_resources(e, count, timeout_ms, vec![]).await;
+}
+async fn monitors_with_resources(
+    e: &Engine,
+    count: u128,
+    timeout_ms: u64,
+    resources: Vec<ResourceDemand>,
+) {
     for i in 1..=count {
         let m = MonitorSpec {
             id: takt_core::Uuid::from_u128(i).to_string(),
@@ -267,6 +312,7 @@ async fn monitors(e: &Engine, count: u128, timeout_ms: u64) {
                 ..Default::default()
             }),
             execution: Some(ExecutionSpec {
+                resources: resources.clone(),
                 timeout_ms,
                 max_failures: 1,
                 backoff: Some(execution_spec::Backoff::Fixed(FixedBackoff {})),

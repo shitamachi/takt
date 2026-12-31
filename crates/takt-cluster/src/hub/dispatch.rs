@@ -119,6 +119,7 @@ impl Actor {
             return Ok(true);
         }
         let deadline = frame.deadline_ms;
+        let kind_name = frame.kind.clone();
         let mut batch = vec![(
             Flight {
                 entity,
@@ -131,7 +132,9 @@ impl Actor {
             frame,
         )];
         if remote.is_none()
-            && spec.resources.is_empty()
+            // Only batch reversible local reservations. Rate debits must
+            // not be spent speculatively by a suffix.
+            && spec.resources.iter().all(|d| d.tokens == 0)
             && let Blocked::Group(kind, class) = blocked
         {
             let free = self.hub.sessions.get(&session_id).map_or(0, |s| s.credit);
@@ -144,21 +147,23 @@ impl Actor {
                     break;
                 }
                 let entity = Entity::Monitor(monitor.id);
-                let Ok(StageResult::Dispatched(token)) = tx.stage(Command::Dispatch(entity)) else {
+                let Ok(id) = self.hub.next() else {
                     break;
                 };
-                let id = self.hub.next()?;
+                let Ok(token) = tx.try_dispatch(entity, |token| {
+                    // Drop any waiter immediately. The next turn will register
+                    // one for the head if the pool is still saturated.
+                    matches!(
+                        self.gov
+                            .reserve(LeaseKey { id, token }, until, &spec.resources),
+                        Ok(None)
+                    )
+                }) else {
+                    break;
+                };
                 let key = LeaseKey { id, token };
-                if let Err(e) = self.gov.reserve(key, until, &[]) {
-                    // The suffix is already staged. Discard the overlay and
-                    // retry with a fresh deadline, never commit an unowned lease.
-                    for (flight, _) in batch {
-                        self.gov.close(flight.key);
-                    }
-                    return Err(e.into());
-                }
                 let mut frame = monitor_frame(monitor);
-                frame.kind = view::kind(state, kind)?;
+                frame.kind.clone_from(&kind_name);
                 frame.deadline_ms = time.0.saturating_add(spec.timeout_ms);
                 batch.push((
                     Flight {

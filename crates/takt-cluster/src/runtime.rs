@@ -67,6 +67,7 @@ pub struct LocalConsensus {
     pub(crate) raft: Option<ha::RaftConsensus>,
     pub(crate) probes: Probes,
     pub(crate) batch_limit: usize,
+    pub(crate) completion_bytes: usize,
 }
 
 impl ConsensusPort for LocalConsensus {
@@ -162,6 +163,7 @@ impl LocalConsensus {
             probes,
             // Reserve frame/header headroom on small WALs. The writer still
             // checks the exact encoded length, including variable progress.
+            completion_bytes: cfg.storage.segment_bytes.saturating_sub(128).min(512 << 10) as usize,
             batch_limit: (cfg.storage.segment_bytes.saturating_sub(128) / 256).clamp(1, 64)
                 as usize,
         };
@@ -282,6 +284,7 @@ impl Engine {
                 store: None,
                 probes: probes.clone(),
                 batch_limit: 64,
+                completion_bytes: 512 << 10,
             }
         } else {
             LocalConsensus::open(&cfg, probes.clone()).await?

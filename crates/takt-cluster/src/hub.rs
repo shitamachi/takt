@@ -18,12 +18,15 @@ use tokio::{sync::mpsc, time::Instant};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use worker_frame::Payload as W;
 
-fn simple(w: &WorkerComplete) -> bool {
+// Bound immediately available completions by both count and variable
+// progress bytes. A single large checkpoint still goes to the writer alone.
+fn batch_cost(w: &WorkerComplete) -> Option<usize> {
     use outcome::Kind as K;
-    matches!(
-        w.outcome.as_ref().and_then(|o| o.kind.as_ref()),
-        Some(K::Completed(_) | K::Skipped(_) | K::PolicyResult(_) | K::Deferred(_))
-    )
+    match w.outcome.as_ref()?.kind.as_ref()? {
+        K::Completed(_) | K::Skipped(_) | K::PolicyResult(_) | K::Deferred(_) => Some(256),
+        K::Yield(y) if y.checkpoint.len() <= 4096 => Some(512 + y.checkpoint.len()),
+        _ => None,
+    }
 }
 
 pub(crate) type Output = std::result::Result<EngineFrame, Status>;

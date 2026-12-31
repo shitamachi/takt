@@ -541,3 +541,63 @@ async fn node_drain_delivers_the_last_ack_and_ends_idle_streams() {
     assert_eq!(engine.governor.usage()[0].used, 0);
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn classified_yields_share_a_commit_and_resume_the_same_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(config(&dir)).await.unwrap();
+    monitors(&e, 3, 5000).await;
+    let mut stream = Stream::credits(&e, "pages", 3).await;
+    let first = [
+        stream.dispatch().await,
+        stream.dispatch().await,
+        stream.dispatch().await,
+    ];
+    let mut saved = std::collections::HashMap::new();
+    for dispatch in &first {
+        let checkpoint = vec![dispatch.lease_id as u8; 4096];
+        saved.insert(
+            dispatch.entity_id.clone(),
+            (dispatch.monitor_window, checkpoint.clone()),
+        );
+        stream
+            .send(W::Complete(WorkerComplete {
+                lease_id: dispatch.lease_id,
+                fencing_token: dispatch.fencing_token,
+                outcome: Some(Outcome {
+                    kind: Some(outcome::Kind::Yield(OutcomeYield {
+                        checkpoint,
+                        admission_class: Some("publish".into()),
+                        ..Default::default()
+                    })),
+                }),
+                credit_replenish: 1,
+            }))
+            .await;
+    }
+    for dispatch in &first {
+        let E::CompleteAck(ack) = stream.recv().await else {
+            panic!("missing yield ack")
+        };
+        assert_eq!(ack.lease_id, dispatch.lease_id);
+        assert_eq!(
+            ack.position.unwrap().log_index,
+            dispatch.fencing_token.unwrap().log_index + 1
+        );
+    }
+    let resumed = [
+        stream.dispatch().await,
+        stream.dispatch().await,
+        stream.dispatch().await,
+    ];
+    for dispatch in &resumed {
+        let (window, checkpoint) = saved.remove(&dispatch.entity_id).unwrap();
+        assert_eq!(dispatch.monitor_window, window);
+        assert_eq!(dispatch.checkpoint.as_ref(), Some(&checkpoint));
+        stream.complete(dispatch, 0).await;
+    }
+    for _ in resumed {
+        assert!(matches!(stream.recv().await, E::CompleteAck(_)));
+    }
+    e.shutdown().await.unwrap();
+}

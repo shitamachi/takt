@@ -123,15 +123,18 @@ impl Actor {
                     self.credit(session_id, 0);
                 }
                 W::Complete(completion) => {
+                    let mut remaining = batch_cost(&completion)
+                        .and_then(|cost| self.port.completion_bytes.checked_sub(cost))
+                        .unwrap_or_default();
                     let mut batch = vec![completion];
-                    if batch.first().is_some_and(simple) {
-                        while batch.len() < self.port.batch_limit
-                            && let Some(W::Complete(completion)) = frames.next_if(
-                                |p| matches!(p, W::Complete(completion) if simple(completion)),
-                            )
-                        {
-                            batch.push(completion);
-                        }
+                    while batch.len() < self.port.batch_limit
+                        && let Some(W::Complete(next)) = frames.peek()
+                        && let Some(cost) = batch_cost(next)
+                        && cost <= remaining
+                        && let Some(W::Complete(next)) = frames.next()
+                    {
+                        remaining -= cost;
+                        batch.push(next);
                     }
                     self.complete_batch(session_id, batch).await?;
                 }
@@ -209,7 +212,7 @@ impl Engine {
                 let eof = std::future::poll_fn(|cx| {
                     use std::task::Poll;
                     while frames.len() < 64
-                        && matches!(frames.last(), Some(W::Complete(completion)) if simple(completion))
+                        && matches!(frames.last(), Some(W::Complete(completion)) if batch_cost(completion).is_some())
                     {
                         match std::pin::Pin::new(&mut input).poll_next(cx) {
                             Poll::Ready(Some(Ok(WorkerFrame { payload: Some(p) }))) => {

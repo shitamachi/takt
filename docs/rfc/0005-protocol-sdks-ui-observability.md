@@ -208,7 +208,9 @@ Strict low-cardinality label set (never put `monitor_id`, `job_id`, `exclusive_k
 | `takt_snapshot_duration_seconds` | Histogram | `shard`, `stage` | Async snapshot capture / compress / publish duration |
 | `takt_monitors_total` | Gauge | `shard`, `kind`, `condition` | O(1) incremental monitor counts |
 | `takt_monitors_due` | Gauge | `shard`, `kind` | Armed monitors currently overdue |
-| `takt_monitors_oldest_overdue_seconds` | Gauge | `shard`, `kind` | Age of oldest due monitor |
+| `takt_monitors_oldest_overdue_seconds` | Gauge | `shard`, `kind` | Age of oldest nonzero due timestamp, or zero if none |
+| `takt_monitors_immediate` | Gauge | `shard`, `kind` | Zero-time immediate deadlines included in due but excluded from ages |
+| `takt_monitors_overdue` | Gauge | `shard`, `kind`, `min_seconds` | Nonzero deadlines overdue by at least 60, 300, 900 or 1800 seconds (cumulative) |
 | `takt_jobs_total` | Gauge | `shard`, `phase` | O(1) job counts by phase |
 | `takt_jobs_held_total` | Gauge | `shard`, `hold` | Unacknowledged failure/terminal holds |
 | `takt_admission_budget_unfinished` | Gauge | `shard`, `budget` | Current occupancy vs `takt_admission_budget_limit` |

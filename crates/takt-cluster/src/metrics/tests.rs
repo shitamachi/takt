@@ -22,7 +22,7 @@ fn cached_ticks_do_not_allocate_and_still_publish_changes() {
             spec: MonitorSpec {
                 id: MonitorId(Uuid::from_u128(u128::from(i) + 1)),
                 enabled: true,
-                initial_due: Timestamp(5),
+                initial_due: Timestamp(if i == 64 { 0 } else { 5 }),
                 reset_first_window: None,
                 cadence: Cadence::CompletionDriven {
                     min_spacing_ms: std::num::NonZeroU64::MIN,
@@ -56,6 +56,19 @@ fn cached_ticks_do_not_allocate_and_still_publish_changes() {
     let rendered = p.render();
     assert!(rendered.contains("takt_monitors_due{shard=\"1\",kind=\"<other>\"} 6"));
     assert!(!rendered.contains("kind69"));
+    s.advance_clock(Timestamp(300_005));
+    gauges.tick(&p, &s, &hub);
+    let rendered = p.render();
+    for (name, extra, value) in [
+        ("immediate", "", 1),
+        ("oldest_overdue_seconds", "", 300),
+        ("overdue", r#",min_seconds="300""#, 5),
+        ("overdue", r#",min_seconds="900""#, 0),
+    ] {
+        assert!(rendered.contains(&format!(
+            r#"takt_monitors_{name}{{shard="1",kind="<other>"{extra}}} {value}"#
+        )));
+    }
 }
 
 #[test]

@@ -65,6 +65,15 @@ impl Deadlines {
             None => 0,
         }
     }
+    // Zero, when present, is the leftmost leaf. Its successor is the
+    // minimum of its sibling subtree. Only one path can contain zero.
+    pub fn first_positive(&self) -> Option<Timestamp> {
+        match &self.children {
+            Some(pair) => pair.0.first_positive().or_else(|| pair.1.first()),
+            None => self.first().filter(|t| t.0 != 0),
+        }
+    }
+
     pub fn first(&self) -> Option<Timestamp> {
         match &self.children {
             Some(pair) => pair.0.first(),
@@ -86,6 +95,7 @@ mod tests {
             for &v in &all{tree.adjust(Timestamp(v),1);}
             while let Some(v)=all.pop(){
                 tree.adjust(Timestamp(v),-1);
+                prop_assert_eq!(tree.first_positive(),all.iter().copied().filter(|&n| n>0).min().map(Timestamp));
                 prop_assert_eq!(tree.first(),all.iter().min().copied().map(Timestamp));
                 prop_assert_eq!(tree.through(Timestamp(v)),all.iter().filter(|&&n|n<=v).count());
             }

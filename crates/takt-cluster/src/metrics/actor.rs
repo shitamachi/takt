@@ -11,7 +11,11 @@ pub(crate) struct ActorGauges {
     budgets: Vec<[Gauge; 2]>,
 }
 
+const MIN_SECONDS: [u64; 4] = [60, 300, 900, 1800];
+
 struct MonitorGauges {
+    immediate: Gauge,
+    overdue: [Gauge; MIN_SECONDS.len()],
     due: Gauge,
     oldest: Gauge,
     conditions: [Gauge; 16],
@@ -84,12 +88,20 @@ impl ActorGauges {
                 update(t, limit);
             }
         }
-        for (kind, counts, due, old) in state.monitor_totals() {
+        for backlog in state.monitor_backlogs() {
+            let kind = backlog.kind;
             if !self.monitors.contains_key(kind) {
                 let l = add(probes.labels(), "kind", kind);
                 self.monitors.insert(
                     kind.to_owned(),
                     MonitorGauges {
+                        immediate: probes.gauge("takt_monitors_immediate", l.clone()),
+                        overdue: MIN_SECONDS.map(|seconds| {
+                            probes.gauge(
+                                "takt_monitors_overdue",
+                                add(l.clone(), "min_seconds", seconds.to_string()),
+                            )
+                        }),
                         due: probes.gauge("takt_monitors_due", l.clone()),
                         oldest: probes.gauge("takt_monitors_oldest_overdue_seconds", l.clone()),
                         conditions: std::array::from_fn(|i| {
@@ -102,12 +114,18 @@ impl ActorGauges {
                 );
             }
             if let Some(gauge) = self.monitors.get(kind) {
-                update(&gauge.due, due as u64);
+                update(&gauge.due, backlog.due as u64);
+                update(&gauge.immediate, backlog.immediate as u64);
+                for (bucket, seconds) in gauge.overdue.iter().zip(MIN_SECONDS) {
+                    update(bucket, backlog.overdue_by(seconds * 1000) as u64);
+                }
                 update(
                     &gauge.oldest,
-                    old.map_or(0, |t| state.now().0.saturating_sub(t.0) / 1000),
+                    backlog
+                        .oldest_timed
+                        .map_or(0, |t| state.now().0.saturating_sub(t.0) / 1000),
                 );
-                for (gauge, n) in gauge.conditions.iter().zip(counts) {
+                for (gauge, n) in gauge.conditions.iter().zip(backlog.conditions) {
                     update(gauge, n as u64);
                 }
             }

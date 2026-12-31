@@ -35,6 +35,6 @@ pub use seed::SeedBuilder;
 use state::{Advance, Change};
 pub use state::{
     CommittedBatch, CommittedDelta, Conditions, Definition, METRIC_KINDS, MetricsReader,
-    ShardMetricsSnapshot, ShardState,
+    MonitorBacklog, ShardMetricsSnapshot, ShardState,
 };
 pub use tx::TxOverlay;

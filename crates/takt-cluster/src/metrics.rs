@@ -200,6 +200,8 @@ impl Probes {
             "takt_snapshot_failures",
             "takt_monitors_total",
             "takt_monitors_due",
+            "takt_monitors_immediate",
+            "takt_monitors_overdue",
             "takt_monitors_oldest_overdue_seconds",
             "takt_jobs_total",
             "takt_jobs_held_total",

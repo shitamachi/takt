@@ -252,6 +252,27 @@ pub struct ShardState {
     pub(crate) cut: Option<SnapshotCut>,
 }
 
+/// A borrowed, per-kind view of armed deadlines at one shard clock tick.
+pub struct MonitorBacklog<'a> {
+    pub kind: &'a str,
+    pub conditions: [usize; 16],
+    pub due: usize,
+    pub immediate: usize,
+    pub oldest_timed: Option<Timestamp>,
+    now: Timestamp,
+    deadlines: &'a Deadlines,
+}
+
+impl MonitorBacklog<'_> {
+    /// Count dated deadlines whose age is at least `millis`. Immediate
+    /// continuations have no wall-clock origin and cannot be aged.
+    pub fn overdue_by(&self, millis: u64) -> usize {
+        self.deadlines
+            .through(Timestamp(self.now.0.saturating_sub(millis)))
+            - self.immediate
+    }
+}
+
 impl ShardState {
     pub fn topology(&self) -> Option<&Bytes> {
         self.topology.as_ref()
@@ -524,13 +545,19 @@ impl ShardState {
     pub fn monitor_totals(
         &self,
     ) -> impl Iterator<Item = (&str, [usize; 16], usize, Option<Timestamp>)> {
-        self.monitor_counts.iter().map(|(k, b)| {
-            (
-                self.metric_kind(*k),
-                b.counts,
-                b.deadlines.through(self.now),
-                b.deadlines.first().filter(|t| *t <= self.now),
-            )
+        self.monitor_backlogs()
+            .map(|b| (b.kind, b.conditions, b.due, b.oldest_timed))
+    }
+
+    pub fn monitor_backlogs(&self) -> impl Iterator<Item = MonitorBacklog<'_>> {
+        self.monitor_counts.iter().map(|(k, b)| MonitorBacklog {
+            kind: self.metric_kind(*k),
+            conditions: b.counts,
+            due: b.deadlines.through(self.now),
+            immediate: b.deadlines.through(Timestamp(0)),
+            oldest_timed: b.deadlines.first_positive().filter(|t| *t <= self.now),
+            now: self.now,
+            deadlines: &b.deadlines,
         })
     }
 

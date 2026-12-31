@@ -115,7 +115,7 @@ impl ActorGauges {
             }
             if let Some(gauge) = self.monitors.get(kind) {
                 update(&gauge.due, backlog.due as u64);
-                update(&gauge.immediate, backlog.immediate as u64);
+                update(&gauge.immediate, backlog.immediate() as u64);
                 for (bucket, seconds) in gauge.overdue.iter().zip(MIN_SECONDS) {
                     update(bucket, backlog.overdue_by(seconds * 1000) as u64);
                 }

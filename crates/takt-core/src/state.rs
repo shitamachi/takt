@@ -257,13 +257,18 @@ pub struct MonitorBacklog<'a> {
     pub kind: &'a str,
     pub conditions: [usize; 16],
     pub due: usize,
-    pub immediate: usize,
+    immediate: usize,
     pub oldest_timed: Option<Timestamp>,
     now: Timestamp,
     deadlines: &'a Deadlines,
 }
 
 impl MonitorBacklog<'_> {
+    /// Zero-time deadlines included in the total due count.
+    pub fn immediate(&self) -> usize {
+        self.immediate
+    }
+
     /// Count dated deadlines whose age is at least `millis`. Immediate
     /// continuations have no wall-clock origin and cannot be aged.
     pub fn overdue_by(&self, millis: u64) -> usize {
